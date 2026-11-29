@@ -60,9 +60,23 @@ def iso_day(value):
     return str(d)
 
 
+def _as_cst(value):
+    stamp = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    return stamp.replace(tzinfo=CST) if stamp.tzinfo is None else stamp.astimezone(CST)
+
+
 def ledger_hash(cfg):
     rows=[{k:p.get(k) for k in ('code','type','quantity','cost')} for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0]
-    state={'cash':cfg.get('cash'),'positions':sorted(rows,key=lambda p:p['code'])}
+    raw_frozen=cfg.get('frozen_cash',0)
+    if raw_frozen is None:
+        frozen=0.0
+    elif isinstance(raw_frozen,bool):
+        frozen=raw_frozen
+    elif isinstance(raw_frozen,(int,float)):
+        frozen=float(raw_frozen)
+    else:
+        frozen=raw_frozen
+    state={'cash':cfg.get('cash'),'frozen_cash':frozen,'positions':sorted(rows,key=lambda p:p['code'])}
     checked=cfg.get('trade_reconciliation',{}).get('broker_asof')
     if checked:state['trade_reconciliation']=checked
     return hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest()
@@ -112,11 +126,40 @@ def _account_view(output,cfg,account,now):
     # Displaying the journal never certifies that prices remain fresh.
     account['verified']=bool(account.get('verified') and not account['needs_reconcile'])
     trades=_lines(Path(output)/'manual_trade_log.jsonl')+cfg.get('reconciled_trades',[])
-    account['opens_today']=len({x.get('code') for x in trades
-                                if x.get('side')=='buy' and x.get('date')==str(now.date())} |
-                               {str(p['code']) for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0
-                                and cfg.get('trade_plans',{}).get(str(p['code']),{}).get('buy_date')==str(now.date())
-                                and cfg.get('trade_plans',{}).get(str(p['code']),{}).get('actual_entry')})
+    today_str=str(now.date())
+    t_book=read(Path(output)/'t_ledger.json',{})
+    t_cycles=t_book.get('cycles',[]) if isinstance(t_book,dict) else []
+    t_buyback_ids={str(leg.get('broker_fill_id')) for c in t_cycles if isinstance(c,dict)
+                   for leg in (c.get('fills') or []) if isinstance(leg,dict) and leg.get('broker_fill_id')}
+    t_buyback_keys=set()
+    for c in t_cycles:
+        if not isinstance(c,dict) or c.get('date')!=today_str:continue
+        c_code=str(c.get('code','')).zfill(6)
+        for leg in (c.get('fills') or []):
+            if not isinstance(leg,dict):continue
+            try:
+                qty=int(leg.get('quantity',0));px=round(float(leg.get('price',0)),4)
+                if qty>0 and px>0:t_buyback_keys.add((c_code,today_str,qty,px))
+            except (TypeError,ValueError):pass
+    def _is_t_buyback(trade):
+        if trade.get('purpose')=='t_buyback' or trade.get('t_buyback') is True or trade.get('source_kind')=='actual_t_ledger':
+            return True
+        ident=str(trade.get('id') or trade.get('fill_id') or '')
+        if ident and ident in t_buyback_ids:
+            return True
+        if trade.get('purpose')=='v1_open' or trade.get('trigger')=='v1_entry':
+            return False
+        try:
+            key=(str(trade.get('code','')).zfill(6),trade.get('date'),int(trade.get('quantity',0)),round(float(trade.get('price',0)),4))
+            return key in t_buyback_keys
+        except (TypeError,ValueError):
+            return False
+    account['opens_today']=len({str(x.get('code','')).zfill(6) for x in trades
+                                if isinstance(x,dict) and x.get('side')=='buy' and x.get('date')==today_str
+                                and not _is_t_buyback(x)} |
+                               {str(p['code']).zfill(6) for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0
+                                and cfg.get('trade_plans',{}).get(str(p['code']).zfill(6),cfg.get('trade_plans',{}).get(str(p['code']),{})).get('buy_date')==today_str
+                                and cfg.get('trade_plans',{}).get(str(p['code']).zfill(6),cfg.get('trade_plans',{}).get(str(p['code']),{})).get('actual_entry')})
     reviews=read(Path(output)/'strategy_reviews.json',[])
     losses=0
     for review in reversed(reviews):
@@ -191,9 +234,9 @@ def observe(output,cfg,equity,*,verified=False,at=None,reconcile=False):
             a={'initialized':True,'initial_equity':equity,'initialized_at':now.isoformat(),'high_water':equity,
                'flow_ids_at_start':[x['id'] for x in flows],'net_external_flow':0.0}
         flow_ids=set(a.get('flow_ids_at_start',[]))
-        initialized_at=datetime.fromisoformat(a['initialized_at'])
+        initialized_at=_as_cst(a['initialized_at'])
         flow=sum(float(x['amount']) for x in flows if x['id'] not in flow_ids
-                 and ('executed_at' not in x or datetime.fromisoformat(x['executed_at'])>=initialized_at))
+                 and ('executed_at' not in x or _as_cst(x['executed_at'])>=initialized_at))
         adjusted=equity-flow; high=max(float(a['high_water']),adjusted)
         dd=max(0,high-adjusted)
         a.update(verified=True,equity=round(equity,2),adjusted_equity=round(adjusted,2),
@@ -212,12 +255,14 @@ def add_flow(output,cfg,body):
     day=iso_day(body.get('date')); a=get_account(output,cfg)
     if not a.get('initialized'):raise ValueError('先用完整真实行情初始化 V1，历史转账不计入新体系')
     if day<a['initialized_at'][:10]:raise ValueError('只能记录 V1 初始化后的净外部转账')
-    if any(x['date']==day and x['amount']==amount for x in cfg.get('reconciled_cashflows',[])):
-        raise ValueError('同日同额资金流水已存在，请核对实际流水编号')
     entry={'id':secrets.token_hex(8),'date':day,'amount':amount,'note':str(body.get('note',''))[:300],
            'recorded_at':datetime.now(CST).isoformat()}
     with locked(output):
-        path=Path(output)/'strategy_cashflows.json';flows=read(path,[]);flows.append(entry);write(path,flows)
+        path=Path(output)/'strategy_cashflows.json';flows=read(path,[])
+        existing=flows+cfg.get('reconciled_cashflows',[])
+        if any(x.get('date')==day and abs(float(x.get('amount',0))-amount)<1e-8 for x in existing if isinstance(x,dict)):
+            raise ValueError('同日同额资金流水已存在，请核对实际流水编号')
+        flows.append(entry);write(path,flows)
         a=read(Path(output)/'strategy_account.json');a.update(needs_reconcile=True,verified=False);write(Path(output)/'strategy_account.json',a)
     return entry
 

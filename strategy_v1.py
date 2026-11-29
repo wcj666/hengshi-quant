@@ -4,7 +4,7 @@ import math
 from trade_levels import config_plan, make_levels, num
 from pnl_engine import calculate as calculate_pnl
 from strategy_defaults import V1_DEFAULTS
-from v1_execution import entry_economics
+from v1_execution import entry_economics, execution_fee
 
 
 def enabled(cfg):
@@ -232,8 +232,10 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         if not reasons and levels and valid and equity and price:
             entry=levels['reference'];stop=levels['stop_loss'];distance=entry-stop
             sector_value=sector_values.get(_sector(plan),0)
+            known_entry_fee=execution_fee(kind,'buy',entry*100,execution_costs) if execution_costs else None
+            initial_cash_fee=known_entry_fee if known_entry_fee is not None else fee
             limits={
-                '可用现金':(cash-fee)/entry,
+                '可用现金':(cash-initial_cash_fee)/entry,
                 f"单只仓位{settings['max_position_pct']:g}%":equity*settings['max_position_pct']/100/entry,
                 f"总仓位{settings['max_exposure_pct']:g}%":(equity*settings['max_exposure_pct']/100-exposure)/entry,
                 f"行业仓位{settings['max_sector_pct']:g}%":(equity*settings['max_sector_pct']/100-sector_value)/entry,
@@ -246,14 +248,15 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
             while quantity>=100:
                 tested_quantity=quantity
                 economics=entry_economics(kind,quantity,entry,stop,levels['take_profit_1'],fee,execution_costs)
-                entry_cost=max(fee,economics['expected_entry_fee'] or 0)
+                entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
                 if (economics['total_planned_risk']<=min(settings['per_trade_risk'],available)
                         and entry*quantity+entry_cost<=cash+1e-8):
                     break
                 quantity-=100
             if tested_quantity is not None:
                 if quantity<100:
-                    if entry*tested_quantity+max(fee,economics['expected_entry_fee'] or 0)>cash+1e-8:
+                    entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
+                    if entry*tested_quantity+entry_cost>cash+1e-8:
                         reasons.append('按预计入场费用核算后可用现金不足一手')
                     if economics['total_planned_risk']>settings['per_trade_risk']:
                         reasons.append('计入预计费用与滑点后单笔风险额度不足一手')

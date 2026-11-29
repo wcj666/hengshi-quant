@@ -13,8 +13,9 @@ from replay_parameters import load_account_profile
 from strategy_runtime import CST, write
 from strategy_defaults import BACKTEST_ENGINE_FILES
 
+# Only hash core strategy, replay, T-engine and validation files so UI/journal edits do not void verified evidence.
 FILES = tuple(dict.fromkeys((*BACKTEST_ENGINE_FILES, 'trade_signals.py', 't_engine.py',
-                            't_runtime.py', 'action_center.py', 'alert_journal.py', 'replay_parameters.py',
+                            't_runtime.py', 'replay_parameters.py',
                             'v1_validation.py', 'reminder_validation.py', 't_history_replay.py', 'reminder_policy.py')))
 KINDS = {'v1_entry': 'breakout', 'take_profit_1': 'take_profit_1',
          'take_profit_2': 'take_profit_2', 'sell_ready': 'sell_ready', 'sell_watch': 'sell_ready'}

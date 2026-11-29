@@ -115,5 +115,10 @@ class ReminderPolicyTests(unittest.TestCase):
             policy.publish_evidence(self.output, cfg, bundle, result, now=now)
         self.assertEqual(policy.load_policy(self.output, cfg, now=now)['status'], 'pending')
 
+    def test_version_hash_excludes_ui_and_journal_modules(self):
+        self.assertNotIn('action_center.py', policy.FILES)
+        self.assertNotIn('alert_journal.py', policy.FILES)
+        self.assertIn('price_review.py', policy.FILES)
+
 
 if __name__ == '__main__': unittest.main()

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from price_review import structure_levels
 from replay_parameters import ASSET_KINDS, broker_terms, load_account_profile, normalize_rules
 from risk_engine import compute
 from strategy_defaults import BACKTEST_ENGINE_FILES, SIMULATED_COSTS, SIM_PARTICIPATION
@@ -169,11 +170,26 @@ class Replay:
         self.rules = normalize_rules(rules)
         self.settings = strategy_prefs({'strategy_v1': self.rules})
         self.opens_today = 0
+        self._structure_cache = {}
+
+    def structure_for(self, code, index):
+        if index <= 0:
+            return None
+        prior_day = self.calendar[index - 1]
+        key = (code, prior_day)
+        if key not in self._structure_cache:
+            daily = self.histories[code]
+            prefix = daily.loc[(daily['date'] <= prior_day) & daily['complete']]
+            if len(prefix) >= 60 and prefix.iloc[-1]['date'] == prior_day:
+                self._structure_cache[key] = structure_levels(prefix)
+            else:
+                self._structure_cache[key] = None
+        return self._structure_cache[key]
 
     @staticmethod
     def daily_frame(records, fields):
         frame = pd.DataFrame.from_records(records) if records else pd.DataFrame(columns=fields)
-        if records and 'complete' in frame:
+        if records:
             frame['complete'] = [row.get('complete', True) for row in records]
         return frame
 
@@ -394,7 +410,14 @@ class Replay:
         if ('take_profit_1' not in self.disabled_profit_targets and remaining > 0
                 and bar['high'] >= position.plan['take_profit_1']):
             return 'take_profit_1', remaining
-        if self.rules['exit_mode'] == 'time_first':
+        if self.rules['exit_mode'] == 'price_first':
+            levels = self.structure_for(position.code, index)
+            if levels is not None:
+                if bar['close'] < levels['support']:
+                    return 'structure_support', position.quantity
+                if levels['weakness_armed'] and bar['close'] < levels['ma20']:
+                    return 'structure_weakness', position.quantity
+        elif self.rules['exit_mode'] == 'time_first':
             age = index - self.calendar.index(position.bought_on) + 1
             if age >= 10:
                 return 'time_10', position.quantity
@@ -441,11 +464,11 @@ class Replay:
             self.block_reminder(reminder, 't_plus_one')
             return
         reference = bar['open']
-        price = try_price(reference, position.kind, 'sell', self.cost_model['slippage_rate'])
-        if reference <= session['lower_limit'] or price <= session['lower_limit']:
+        if reference <= session['lower_limit']:
             self.note(day, code, 'exit_price_limit', at=now.isoformat(), detail=reason)
             self.block_reminder(reminder, 'exit_price_limit')
             return
+        price = max(session['lower_limit'], try_price(reference, position.kind, 'sell', self.cost_model['slippage_rate']))
         if reason in PROFIT_TARGETS and price < position.plan[reason]:
             self.note(day, code, 'target_not_executable_at_next_open', at=now.isoformat(), detail=reason)
             self.block_reminder(reminder, 'target_not_executable_at_next_open')
@@ -558,9 +581,11 @@ class Replay:
             self.mark(closing_prices)
             previous = current
         reasons_recorded = {code for date, code, _ in self.seen_decisions if date == day}
+        suspended_held = bool(self.positions.keys() & suspended)
         for code in setups:
             if code != opened_code and code not in reasons_recorded:
-                reason = 'daily_entry_limit' if opened_code else 'trigger_not_filled'
+                reason = ('daily_entry_limit' if opened_code else
+                          'held_position_suspended' if suspended_held else 'trigger_not_filled')
                 self.note(day, code, reason, at=execution_time(day, '14:45').isoformat())
         for code in setups:
             reminder = self.reminders.get((code, day, 'breakout'))

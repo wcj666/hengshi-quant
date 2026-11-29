@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from collections import Counter
 import csv
+from datetime import date
 import json
-from math import expm1, fsum, isfinite, log
+from math import expm1, fsum, isfinite, log, sqrt
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -37,7 +38,7 @@ def _drawdowns(initial_cash, equities):
 
 
 def _annualized_pct(end_equity, initial_cash, sessions):
-    if sessions < 2 or end_equity is None:
+    if sessions < 20 or end_equity is None:
         return None
     if end_equity == 0:
         return -100.0
@@ -48,6 +49,64 @@ def _annualized_pct(end_equity, initial_cash, sessions):
     except OverflowError:
         return None
     return round(rate, 4) if isfinite(rate) else None
+
+
+def _sharpe_ratio(initial_cash, equities):
+    if len(equities) < 20:
+        return None
+    returns = []
+    prev = initial_cash
+    for equity in equities:
+        if prev <= 0:
+            return None
+        returns.append((equity - prev) / prev)
+        prev = equity
+    mean = fsum(returns) / len(returns)
+    variance = fsum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
+    if variance <= 0 or not isfinite(variance):
+        return None
+    ratio = (mean / sqrt(variance)) * sqrt(252)
+    return round(ratio, 4) if isfinite(ratio) else None
+
+
+def _calmar_ratio(annualized_pct, max_drawdown_pct):
+    if annualized_pct is None or max_drawdown_pct is None or max_drawdown_pct <= 0:
+        return None
+    ratio = annualized_pct / max_drawdown_pct
+    return round(ratio, 4) if isfinite(ratio) else None
+
+
+def _avg_holding_days(closed_trades, equity_curve):
+    index_by_date = {row["date"]: idx for idx, row in enumerate(equity_curve)
+                     if isinstance(row.get("date"), str)}
+    durations = []
+    for trade in closed_trades:
+        opened, closed = trade.get("opened_on"), trade.get("closed_on")
+        if not isinstance(opened, str) or not isinstance(closed, str):
+            continue
+        if opened in index_by_date and closed in index_by_date:
+            span = index_by_date[closed] - index_by_date[opened] + 1
+            if span >= 1:
+                durations.append(span)
+                continue
+        try:
+            span = (date.fromisoformat(closed) - date.fromisoformat(opened)).days + 1
+            if span >= 1:
+                durations.append(span)
+        except ValueError:
+            continue
+    return round(fsum(durations) / len(durations), 2) if durations else None
+
+
+def _avg_exposure_pct(equity_curve):
+    ratios = []
+    for row in equity_curve:
+        equity = _known_equity(row)
+        cash = row.get("cash")
+        if equity is None or equity <= 0 or not isinstance(cash, (int, float)) or isinstance(cash, bool) or not isfinite(cash):
+            return None
+        ratios.append(max(0.0, equity - cash) / equity * 100)
+    return round(fsum(ratios) / len(ratios), 2) if ratios else None
 
 
 def _fill_metrics(fills):
@@ -117,6 +176,11 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
     net_pnl = end_equity - initial_cash if end_equity is not None else None
     fill_metrics = _fill_metrics(fills)
     mean_equity = fsum(equities) / len(equities) if complete else None
+    annualized = _annualized_pct(end_equity, initial_cash, len(equities)) if complete else None
+    sharpe = _sharpe_ratio(initial_cash, equities) if complete else None
+    calmar = _calmar_ratio(annualized, max_drawdown_pct) if complete else None
+    avg_holding = _avg_holding_days(closed_trades, equity_curve)
+    avg_exposure = _avg_exposure_pct(equity_curve) if complete else None
     by_asset_type = {}
     for kind in ("stock", "etf"):
         asset_fills = [fill for fill in fills if fill["type"] == kind]
@@ -131,9 +195,13 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
         "end_equity": round(end_equity, 2) if end_equity is not None else None,
         "net_pnl": round(net_pnl, 2) if net_pnl is not None else None,
         "return_pct": round(net_pnl / initial_cash * 100, 4) if net_pnl is not None else None,
-        "annualized_return_pct": _annualized_pct(end_equity, initial_cash, len(equities)) if complete else None,
+        "annualized_return_pct": annualized,
+        "sharpe_ratio": sharpe,
+        "calmar_ratio": calmar,
         "max_drawdown": max_drawdown,
         "max_drawdown_pct": max_drawdown_pct,
+        "avg_holding_days": avg_holding,
+        "avg_exposure_pct": avg_exposure,
         "turnover_pct": round(fill_metrics["traded_notional"] / mean_equity * 100, 4) if mean_equity else None,
         **fill_metrics,
         **_closed_metrics(closed_trades),
@@ -142,7 +210,11 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
         "rejection_counts": dict(sorted(Counter(item["reason"] for item in rejections).items())),
         "risk_blocker_counts": dict(Counter(blocker for item in rejections for blocker in item.get("blockers", [])).most_common()),
         "metric_notes": {
-            "annualized_return_pct": "按每年252个交易日折算，至少两个交易日且估值完整。",
+            "annualized_return_pct": "按每年252个交易日折算，至少20个交易日且估值完整，避免极短样本失真外推。",
+            "sharpe_ratio": "按日末净值日收益率年化（252日，无风险利率按0），至少20个交易日且波动率非零。",
+            "calmar_ratio": "年化收益率除以最大回撤比例，至少20个交易日且最大回撤大于0。",
+            "avg_holding_days": "已平仓交易的平均持有交易日数（买入日计第1日）。",
+            "avg_exposure_pct": "回放区间内日末权益仓位占比的算术均值，用于观察资金利用率。",
             "max_drawdown": "按日末净值与期初现金计算，无法观察日内回撤。金额和比例各自取最大值。",
             "turnover_pct": "累计买入和卖出成交额之和除以平均日末净值。",
             "fee_total": "所有成交的佣金、印花税与过户费，已从现金扣除。",

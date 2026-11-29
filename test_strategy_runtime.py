@@ -136,4 +136,45 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(risk['valid']);self.assertIsNotNone(risk['equity']);self.assertIsNone(risk['existing_planned_stress'])
         self.assertEqual(risk['available_new_risk'],0)
 
+    def test_frozen_cash_change_triggers_reconcile_without_polluting_hwm(self):
+        runtime.observe(self.out, self.cfg, 60000, verified=True)
+        self.cfg['frozen_cash'] = 500.0
+        a = runtime.observe(self.out, self.cfg, 60500, verified=True)
+        self.assertTrue(a['needs_reconcile'])
+        self.assertFalse(a['verified'])
+        self.assertEqual(a['high_water'], 60000)
+
+    def test_t_buyback_excluded_from_opens_today(self):
+        today = str(self.now.date())
+        runtime.write(self.out / 't_ledger.json', {
+            'availability': {},
+            'cycles': [{
+                'code': '600010', 'date': today,
+                'fills': [{'broker_fill_id': 'fill-t-1', 'quantity': 200, 'price': 10.5}],
+            }],
+        })
+        self.cfg['reconciled_trades'] = [
+            {'id': 'fill-t-1', 'code': '600010', 'side': 'buy', 'date': today, 'quantity': 200, 'price': 10.5},
+            {'id': 'fill-t-2', 'code': '600011', 'side': 'buy', 'date': today, 'quantity': 100, 'price': 8.0, 'purpose': 't_buyback'},
+        ]
+        a = runtime.get_account(self.out, self.cfg, self.now)
+        self.assertEqual(a['opens_today'], 0)
+        self.cfg['reconciled_trades'].append(
+            {'id': 'fill-v1', 'code': '600012', 'side': 'buy', 'date': today, 'quantity': 100, 'price': 12.0}
+        )
+        a = runtime.get_account(self.out, self.cfg, self.now)
+        self.assertEqual(a['opens_today'], 1)
+
+    def test_cashflow_naive_timestamp_and_local_duplicate_guard(self):
+        runtime.observe(self.out, self.cfg, 60000, verified=True)
+        today = str(self.now.date())
+        self.cfg['reconciled_cashflows'] = [
+            {'id': 'cf-naive', 'date': today, 'amount': 1000.0, 'executed_at': f'{today}T10:00:00'}
+        ]
+        a = runtime.observe(self.out, self.cfg, 61000, verified=True, reconcile=True)
+        self.assertTrue(a['verified'])
+        runtime.add_flow(self.out, self.cfg, {'date': today, 'amount': 2000.0})
+        with self.assertRaisesRegex(ValueError, '已存在'):
+            runtime.add_flow(self.out, self.cfg, {'date': today, 'amount': 2000.0})
+
 if __name__=='__main__':unittest.main()

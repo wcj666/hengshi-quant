@@ -205,6 +205,24 @@ class V1RiskTests(unittest.TestCase):
         cfg['trade_plans']['600001']=fixed();cfg['cash']=2010
         self.assertEqual(run(cfg)['sizing'][0]['max_buy_shares'],0)
 
+    def test_known_broker_entry_fee_aligns_cash_check_with_backtest(self):
+        from v1_execution import normalize_execution_costs
+        cfg = configuration()
+        cfg['cash'] = 2006.0
+        cfg['frozen_cash'] = 20000.0
+        cfg['trade_plans']['600001'] = fixed(20, 19.0, '工业')
+        costs = normalize_execution_costs({'stock': {'commission_per_10k': 2.5, 'minimum_commission': 5.0}})
+        # Without known broker terms, 20 CNY round-trip reserve blocks 2006 CNY cash.
+        without_terms = compute(cfg, {}, fresh=True,
+                                watch_quotes=[{'code': '600001', 'name': '候选', 'price': 20.0, 'asset_type': 'stock'}],
+                                strategy_account=account())
+        self.assertEqual(without_terms['sizing'][0]['max_buy_shares'], 0)
+        # With known broker terms (entry fee ~5.02 CNY), 2006 CNY cash allows 100 shares while risk still keeps 20 CNY floor.
+        with_terms = compute(cfg, {}, fresh=True,
+                             watch_quotes=[{'code': '600001', 'name': '候选', 'price': 20.0, 'asset_type': 'stock'}],
+                             strategy_account=account(), execution_costs=costs)
+        self.assertEqual(with_terms['sizing'][0]['max_buy_shares'], 100)
+
     def test_legacy_mode_keeps_cost_percent_levels_and_sizing(self):
         cfg=configuration();cfg.pop('strategy_v1');cfg['baseline_equity']=60000
         cfg['trade_plans']={}

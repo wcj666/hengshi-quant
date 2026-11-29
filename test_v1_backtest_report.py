@@ -19,9 +19,30 @@ class SummaryTests(unittest.TestCase):
         self.assertTrue(report["valuations_complete"])
         self.assertEqual(report["net_pnl"], 1000)
         self.assertEqual(report["return_pct"], 1)
-        self.assertAlmostEqual(report["annualized_return_pct"], ((1.01 ** (252 / 3)) - 1) * 100, places=3)
+        self.assertIsNone(report["annualized_return_pct"])
+        self.assertIsNone(report["sharpe_ratio"])
+        self.assertIsNone(report["calmar_ratio"])
         self.assertEqual(report["max_drawdown"], 2000)
         self.assertEqual(report["max_drawdown_pct"], 2)
+        self.assertIsNotNone(report["avg_exposure_pct"])
+
+    def test_twenty_sessions_compute_annualized_sharpe_calmar_holding_and_exposure(self):
+        equities = [100000 + (i + 1) * 200 - (500 if i == 10 else 0) for i in range(20)]
+        curve = [day(f"2026-01-{i + 1:02d}", eq) for i, eq in enumerate(equities)]
+        trades = [
+            {"type": "stock", "opened_on": "2026-01-02", "closed_on": "2026-01-06",
+             "net_pnl": 300, "gross_pnl": 320, "net_r": 2.0},
+            {"type": "etf", "opened_on": "2026-01-10", "closed_on": "2026-01-12",
+             "net_pnl": 100, "gross_pnl": 110, "net_r": 0.7},
+        ]
+        report = summarize(100000, curve, [], trades, {}, [])
+        expected_ann = (((equities[-1] / 100000) ** (252 / 20)) - 1) * 100
+        self.assertAlmostEqual(report["annualized_return_pct"], expected_ann, places=3)
+        self.assertIsNotNone(report["sharpe_ratio"])
+        self.assertGreater(report["sharpe_ratio"], 0)
+        self.assertAlmostEqual(report["calmar_ratio"], report["annualized_return_pct"] / report["max_drawdown_pct"], places=3)
+        self.assertEqual(report["avg_holding_days"], 4.0)
+        self.assertGreater(report["avg_exposure_pct"], 90)
 
     def test_missing_mark_prevents_risk_metrics_without_filling_forward(self):
         curve = [day("2026-01-05", 98000, ["600406"]), day("2026-01-06", 101000)]

@@ -66,7 +66,16 @@ def completed_history(history, now=None, *, amount=False):
         return None, '日K格式无效'
 
 
-def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=None, *, now=None):
+def _limit_factor(asset_type, name, price_limit_pct=None):
+    pct = _number(price_limit_pct)
+    if pct is not None:
+        return Decimal('1') + Decimal(str(pct)) / Decimal('100')
+    if asset_type == 'etf' and any(keyword in str(name) for keyword in ('科创', '创业', '双创')):
+        return Decimal('1.20')
+    return Decimal('1.10')
+
+
+def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=None, *, now=None, price_limit_pct=None):
     """Fixed T-3..T-1 pullback, complete signal-day bars and fixed Ecap levels.
 
     Amount must already be in RMB; it is never inferred from volume. Financial,
@@ -115,10 +124,11 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     amount20 = float(x.amount.iloc[-20:].mean())
     minimum = 10_000_000 if asset_type == 'etf' else 100_000_000
     check('20日成交额', amount20 >= minimum, f'可核验20日平均成交额须至少{minimum:,.0f}元')
-    # Main-board 10% is only a conservative rejection rule. Ex-rights and special
-    # listing/ETF limits require the separately recorded corporate-action review.
+    # Main-board 10% and STAR/ChiNext-tracking ETF 20% are conservative rejection
+    # rules; ex-rights and special limits still require corporate-action review.
+    limit_factor = _limit_factor(asset_type, name, price_limit_pct)
     def limit_hit(i):
-        target = float((Decimal(str(c.iloc[i-1])) * Decimal('1.10') / Decimal(str(tick))).to_integral_value(rounding=ROUND_HALF_UP) * Decimal(str(tick)))
+        target = float((Decimal(str(c.iloc[i-1])) * limit_factor / Decimal(str(tick))).to_integral_value(rounding=ROUND_HALF_UP) * Decimal(str(tick)))
         return c.iloc[i] >= target - tick * 0.1
     hit = limit_hit(len(x)-1)
     consecutive = limit_hit(len(x)-2) and limit_hit(len(x)-3)
@@ -128,12 +138,14 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     stop = _floor(float(pull.low.min()) - 0.2 * atr, tick)
     trigger = float(Decimal(str(h.iloc[-1])) + Decimal(str(tick)))
     ecap = _floor(float(h.iloc[-1]) + 0.25 * atr, tick)
-    d = ecap - stop
+    d_dec = Decimal(str(ecap)) - Decimal(str(stop))
+    d = float(d_dec)
     check('固定价格区间', 0 < stop < trigger <= ecap and 0 < d / ecap <= 0.06,
           '固定触发区间须非空，初始结构止损距离不得超过Ecap的6%')
     result['levels'] = {'trigger_price': trigger, 'entry_price': ecap, 'stop_loss': stop,
-                        'take_profit_1': round(ecap + 2*d, 8), 'take_profit_2': round(ecap + 3*d, 8),
-                        'initial_stop': stop, 'initial_risk_per_share': round(d, 8), 'tick_size': tick}
+                        'take_profit_1': float(Decimal(str(ecap)) + 2 * d_dec),
+                        'take_profit_2': float(Decimal(str(ecap)) + 3 * d_dec),
+                        'initial_stop': stop, 'initial_risk_per_share': d, 'tick_size': tick}
     result['evidence'] = {'signal_high': float(h.iloc[-1]), 'signal_close': float(c.iloc[-1]),
                           'atr14': atr, 'pullback_low': float(pull.low.min()),
                           'pullback_dates': [d.isoformat() for d in pull.date],

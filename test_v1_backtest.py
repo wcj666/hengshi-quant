@@ -208,6 +208,37 @@ class ReplayTests(TestCase):
             path.write_text('{')
             self.assertEqual(client.get('/api/backtest/validation').status_code, 409)
 
+    def test_price_first_triggers_structure_support_exit_when_stop_is_lower(self):
+        bundle = demo_bundle()
+        daily = bundle['securities'][INDEX]['daily']
+        # Lift pre-pullback lows in the 20-day window so 20-day support (11.23) sits strictly above S0 (11.21).
+        for row in daily[-23:-6]:
+            row['low'] = max(row['low'], 11.24)
+            row['open'] = max(row['open'], 11.24)
+            row['close'] = max(row['close'], 11.24)
+            row['high'] = max(row['high'], 11.29)
+        sell_day = session(bundle, SECOND)
+        for bar in sell_day['minutes']:
+            if bar['time'] >= '09:45':
+                bar.update(open=11.22, high=11.22, low=11.22, close=11.22)
+        result = run_backtest(bundle, START, SECOND, disabled_profit_targets=('take_profit_1', 'take_profit_2'))
+        self.assertEqual([f['reason'] for f in result['fills']], ['breakout', 'structure_support'])
+
+    def test_slippage_above_lower_limit_clamps_instead_of_false_limit_down_block(self):
+        bundle = demo_bundle()
+        buy_day = session(bundle, START)
+        row = next(bar for bar in buy_day['minutes'] if bar['time'] == '10:00')
+        row['low'] = 11.10
+        sell_day = session(bundle, SECOND)
+        lower = sell_day['lower_limit']
+        near_limit = round(lower + 0.01, 2)
+        sell_day['open'] = near_limit
+        for bar in sell_day['minutes']:
+            bar.update(open=near_limit, high=near_limit, low=near_limit, close=near_limit)
+        result = run_backtest(bundle, START, SECOND)
+        self.assertEqual([f['reason'] for f in result['fills']], ['breakout', 'stop_loss'])
+        self.assertEqual(result['fills'][1]['price'], lower)
+
 
 if __name__ == '__main__':
     main()

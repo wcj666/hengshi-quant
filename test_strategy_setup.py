@@ -9,6 +9,7 @@ import pandas as pd
 from strategy_setup import build_setup, exit_review, evaluate_entry
 from swing_analysis import analyze_swing
 from trade_signals import build_signals
+from v1_screen import build_screen
 
 CN = ZoneInfo('Asia/Shanghai')
 now = datetime(2026, 11, 10, 10, tzinfo=CN)
@@ -85,6 +86,50 @@ with patch('risk_engine.compute', return_value=computed) as calculate:
     later = now.replace(day=11)
     assert not evaluate_entry(cfg, '600406', {**quote, 'source_timestamp': later.isoformat()},
                               {**snapshot, 'fetch_finished_at': later.isoformat()}, now=later)['allowed']
+
+    # Market scan candidates only become executable through the same live gate.
+    scan_meta = {'mode': 'live', 'scan_ok': True, 'verified_asof': setup['signal_date'],
+                 'v1_screen': {'market_gate': 'pass', 'scanned_count': 3, 'universe_count': 5}}
+    records = [{'股票代码': '600406', '股票名称': 'V1候选', '日期': setup['signal_date'], '收盘': 24,
+                '涨跌幅%': 1, 'V1形态通过': 'True', 'V1形态证据': json.dumps(setup)}]
+    records.extend([{**records[0], '股票代码': '600407', 'V1形态通过': 'False'},
+                    {**records[0], '股票代码': '600408', '日期': '2026-11-06'}])
+    screened_snapshot = {**snapshot, 'quotes': [{**quote, 'code': '600406'}]}
+    screened = build_screen(cfg, scan_meta, records, screened_snapshot, expected_day=setup['signal_date'], now=now)
+    assert screened['status'] == 'scan_incomplete'
+    assert screened['eligible_count'] == screened['executable_count'] == 1
+    assert screened['rows'][0]['max_buy_shares'] == 100 and screened['rows'][0]['expires_at']
+    shut = build_screen(cfg, scan_meta, records, {**screened_snapshot, 'market_session': False},
+                        expected_day=setup['signal_date'], now=now)
+    assert shut['eligible_count'] == 1 and shut['executable_count'] == 0
+    assert shut['rows'][0]['max_buy_shares'] is None
+    without_plan = build_screen({**cfg, 'trade_plans': {}}, scan_meta, records, screened_snapshot,
+                                expected_day=setup['signal_date'], now=now)
+    assert without_plan['rows'][0]['entry_status'] == '待生成并审核计划'
+    rejected = {**scan_meta, 'v1_screen': {'market_gate': 'blocked', 'coverage_complete': True}}
+    assert build_screen(cfg, rejected, records, screened_snapshot, expected_day=setup['signal_date'], now=now)['status'] == 'market_blocked'
+    assert build_screen(cfg, scan_meta, records, screened_snapshot, expected_day='2026-11-10', now=now)['rows'] == []
+
+    # Non-leveraged equity ETFs are accepted by v1_screen, while bond/leveraged ETFs are excluded.
+    etf_setup = build_setup(x, benchmark, asset_type='etf', name='沪深300ETF', now=now)
+    assert etf_setup['eligible'], etf_setup
+    etf_records = [
+        {'股票代码': '510300', '股票名称': '沪深300ETF', '日期': etf_setup['signal_date'], '收盘': 24,
+         '涨跌幅%': 1, 'V1形态通过': 'True', 'V1形态证据': json.dumps(etf_setup)},
+        {'股票代码': '511010', '股票名称': '国债债券ETF', '日期': etf_setup['signal_date'], '收盘': 24,
+         '涨跌幅%': 1, 'V1形态通过': 'True', 'V1形态证据': json.dumps(etf_setup)},
+    ]
+    etf_screen = build_screen(cfg, scan_meta, etf_records, screened_snapshot, expected_day=etf_setup['signal_date'], now=now)
+    assert [row['code'] for row in etf_screen['rows']] == ['510300']
+
+    # STAR/ChiNext-tracking ETFs use a 20% limit-up rule instead of falsely rejecting at 10%.
+    star_x = x.copy()
+    star_x.loc[139, 'close'] = round(star_x.loc[138, 'close'] * 1.11, 3)
+    star_x.loc[139, 'high'] = round(star_x.loc[139, 'close'] + 0.01, 3)
+    star_etf = build_setup(star_x, benchmark, asset_type='etf', name='科创50ETF', now=now)
+    assert not any(c['name'] == '不追涨停' and not c['passed'] for c in star_etf['checks'])
+    main_etf = build_setup(star_x, benchmark, asset_type='etf', name='沪深300ETF', now=now)
+    assert any(c['name'] == '不追涨停' and not c['passed'] for c in main_etf['checks'])
 
 position = {'code': '600406', 'type': 'stock', 'quantity': 100, 'cost': 20}
 exit_plan = {'entry_price': 20, 'stop_loss': 19, 'initial_stop_loss': 19,
