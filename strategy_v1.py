@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from trade_levels import config_plan, make_levels, num
 from pnl_engine import calculate as calculate_pnl
+from portfolio_risk_overlay import combine_risk_scaling, drawdown_scale
 from strategy_defaults import V1_DEFAULTS
 from v1_execution import entry_economics, execution_fee
 
@@ -193,6 +194,15 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         blockers.append(f"已达每日新开{settings['max_daily_opens']}只上限")
     if remaining is not None and (remaining<=0 or (planned_stress is not None and planned_stress>=remaining)):
         blockers.append('账户剩余计划风险预算不足')
+    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
+    dd_info=drawdown_scale(used,account.get('consecutive_losses',0),settings,
+                           enabled=raw_v1.get('drawdown_scaling') is True)
+    account_overlay=combine_risk_scaling(
+        settings, regime_info=account.get('market_regime'), dd_info=dd_info,
+        regime_sizing=raw_v1.get('regime_sizing') is True,
+    )
+    if account_overlay['blocked']:
+        blockers.extend(account_overlay['notes'])
     if blockers:available=0.
     blockers=list(dict.fromkeys(blockers))
     over_budget=bool(unknown_stops or not account_verified or breaches or remaining is not None and
@@ -212,8 +222,11 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                          'position_count':count,'sector_exposure':sector_exposure,
                          'unknown_stops':unknown_stops,'unknown_sectors':unknown_sectors,
                          'single_excess':single_excess,'account':account,'account_verified':account_verified,
+                         'drawdown_scale':dd_info,'risk_overlay':account_overlay,
                          'budget_occupancy':round(used+planned_stress,2) if used is not None and planned_stress is not None else None}}
     held={row['code']:row for row in rows}
+    corr_guard=raw_v1.get('correlation_guard') is True
+    corr_action=raw_v1.get('correlation_action','halve')
     for item in watch_quotes or []:
         code=str(item['code']).zfill(6);price=num(item.get('price'));plan=config_plan(cfg,code)
         kind=asset_type_for(code,item);levels=make_levels(cfg,code,price=price,asset_type=kind)
@@ -227,6 +240,16 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
             if trigger is None:reasons.append('缺少固定触发下沿')
             elif trigger>levels['reference']:reasons.append('触发下沿高于Ecap，计划区间为空')
             elif price<trigger:reasons.append('现价尚未达到固定触发下沿')
+        item_overlay=combine_risk_scaling(
+            settings, regime_info=account.get('market_regime'), dd_info=dd_info,
+            corr_info=item.get('correlation') if corr_guard else None,
+            regime_sizing=raw_v1.get('regime_sizing') is True,
+            correlation_action=corr_action,
+        )
+        if item_overlay['blocked']:
+            reasons.extend(item_overlay['notes'])
+        eff_per_trade_risk=item_overlay['per_trade_risk']
+        eff_exposure_pct=item_overlay['max_exposure_pct']
         quantity=0;fee=_fees(plan,settings)
         economics={};notional=None;tested_quantity=None
         if not reasons and levels and valid and equity and price:
@@ -237,9 +260,9 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
             limits={
                 '可用现金':(cash-initial_cash_fee)/entry,
                 f"单只仓位{settings['max_position_pct']:g}%":equity*settings['max_position_pct']/100/entry,
-                f"总仓位{settings['max_exposure_pct']:g}%":(equity*settings['max_exposure_pct']/100-exposure)/entry,
+                f"总仓位{eff_exposure_pct:g}%":(equity*eff_exposure_pct/100-exposure)/entry,
                 f"行业仓位{settings['max_sector_pct']:g}%":(equity*settings['max_sector_pct']/100-sector_value)/entry,
-                '单笔风险':(settings['per_trade_risk']-fee)/distance,
+                '单笔风险':(eff_per_trade_risk-fee)/distance,
                 '剩余账户风险':(available-fee)/distance,
             }
             shares=min(limits.values())
@@ -249,7 +272,7 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                 tested_quantity=quantity
                 economics=entry_economics(kind,quantity,entry,stop,levels['take_profit_1'],fee,execution_costs)
                 entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
-                if (economics['total_planned_risk']<=min(settings['per_trade_risk'],available)
+                if (economics['total_planned_risk']<=min(eff_per_trade_risk,available)
                         and entry*quantity+entry_cost<=cash+1e-8):
                     break
                 quantity-=100
@@ -258,7 +281,7 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                     entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
                     if entry*tested_quantity+entry_cost>cash+1e-8:
                         reasons.append('按预计入场费用核算后可用现金不足一手')
-                    if economics['total_planned_risk']>settings['per_trade_risk']:
+                    if economics['total_planned_risk']>eff_per_trade_risk:
                         reasons.append('计入预计费用与滑点后单笔风险额度不足一手')
                     if economics['total_planned_risk']>available:
                         reasons.append('计入预计费用与滑点后剩余账户风险不足一手')
@@ -271,6 +294,8 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         net_rr=economics.get('reward_risk')
         summary['sizing'].append({'code':code,'name':item.get('name',code),'price':price,
              'max_buy_shares':quantity,'levels':levels,'fee_reserve':fee,
+             'effective_per_trade_risk':eff_per_trade_risk,'effective_max_exposure_pct':eff_exposure_pct,
+             'risk_overlay_notes':item_overlay['notes'],
              'price_risk':None,'total_planned_risk':None,**economics,
              'reward_risk':round(net_rr,4) if net_rr is not None else None,
              'tested_quantity':tested_quantity,'max_notional':notional,

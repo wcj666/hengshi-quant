@@ -11,16 +11,45 @@ from t_engine import _settings as t_parameters
 ASSET_KINDS = ('stock', 'etf')
 
 
+def _opt_float(raw, key, low, high, default=None):
+    value = raw.get(key) if isinstance(raw, dict) else None
+    if value in (None, '') or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if low <= num <= high else default
+
+
 def strategy_rules(cfg):
     raw = cfg.get('strategy_v1')
+    raw_dict = raw if isinstance(raw, dict) else {}
     execution = cfg.get('execution_preferences')
+    trailing_mode = raw_dict.get('trailing_mode')
+    if trailing_mode not in ('fixed', 'atr', 'ma10'):
+        trailing_mode = 'fixed'
+    corr_action = raw_dict.get('correlation_action')
+    if corr_action not in ('halve', 'block', 'warn'):
+        corr_action = 'halve'
     return {
         **strategy_prefs(cfg),
         'enabled': enabled(cfg),
-        'exit_mode': 'price_first' if isinstance(raw, dict) and raw.get('exit_mode') == 'price_first'
+        'exit_mode': 'price_first' if raw_dict.get('exit_mode') == 'price_first'
                      else 'time_first',
         'execution_mode': 'exit_only' if isinstance(execution, dict) and execution.get('mode') == 'exit_only'
                           else 'normal',
+        'drawdown_scaling': raw_dict.get('drawdown_scaling') is True,
+        'regime_sizing': raw_dict.get('regime_sizing') is True,
+        'correlation_guard': raw_dict.get('correlation_guard') is True,
+        'max_pair_correlation': _opt_float(raw_dict, 'max_pair_correlation', 0.5, 0.95, 0.75),
+        'correlation_action': corr_action,
+        'min_close_position': _opt_float(raw_dict, 'min_close_position', 0.0, 1.0, None),
+        'require_positive_rs': raw_dict.get('require_positive_rs') is True,
+        'rank_by_strength': raw_dict.get('rank_by_strength') is True,
+        'breakeven_r': _opt_float(raw_dict, 'breakeven_r', 0.5, 5.0, None),
+        'trailing_mode': trailing_mode,
+        'trailing_atr_mult': _opt_float(raw_dict, 'trailing_atr_mult', 1.0, 5.0, 2.0),
     }
 
 

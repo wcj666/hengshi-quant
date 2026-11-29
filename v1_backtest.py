@@ -5,13 +5,14 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 import hashlib
 import json
 from pathlib import Path
 
 import pandas as pd
 
+from portfolio_risk_overlay import correlation_check, market_regime
 from price_review import structure_levels
 from replay_parameters import ASSET_KINDS, broker_terms, load_account_profile, normalize_rules
 from risk_engine import compute
@@ -118,11 +119,22 @@ class Position:
     tp1_sold: int = 0
     stop_signal_at: str | None = None
     sell_fills: list[int] = field(default_factory=list)
+    highest_price: float = 0.0
+    atr14: float = 0.0
+    tick_size: float = 0.01
+    breakeven_price: float | None = None
+    trailing_stop: float | None = None
 
     @property
     def stop(self):
-        stop = self.plan['stop_loss']
-        return max(stop, self.entry_price) if self.tp1_sold else stop
+        levels = [self.plan['stop_loss']]
+        if self.tp1_sold:
+            levels.append(self.entry_price)
+        if self.breakeven_price is not None:
+            levels.append(self.breakeven_price)
+        if self.tp1_sold and self.trailing_stop is not None:
+            levels.append(self.trailing_stop)
+        return max(levels)
 
     @property
     def first_target_quantity(self):
@@ -171,6 +183,8 @@ class Replay:
         self.settings = strategy_prefs({'strategy_v1': self.rules})
         self.opens_today = 0
         self._structure_cache = {}
+        self._regime_cache = {}
+        self._ma10_cache = {}
 
     def structure_for(self, code, index):
         if index <= 0:
@@ -185,6 +199,29 @@ class Replay:
             else:
                 self._structure_cache[key] = None
         return self._structure_cache[key]
+
+    def ma10_for(self, code, index):
+        if index <= 0:
+            return None
+        prior_day = self.calendar[index - 1]
+        key = (code, prior_day)
+        if key not in self._ma10_cache:
+            daily = self.histories[code]
+            prefix = daily.loc[(daily['date'] <= prior_day) & daily['complete']]
+            if len(prefix) >= 10 and prefix.iloc[-1]['date'] == prior_day:
+                self._ma10_cache[key] = float(prefix['close'].tail(10).mean())
+            else:
+                self._ma10_cache[key] = None
+        return self._ma10_cache[key]
+
+    def consecutive_losses(self):
+        losses = 0
+        for row in reversed(self.closed_trades):
+            if row['net_pnl'] < 0:
+                losses += 1
+            else:
+                break
+        return losses
 
     @staticmethod
     def daily_frame(records, fields):
@@ -255,6 +292,7 @@ class Replay:
         active_codes = universe[signal_day] if universe is not None else self.symbols
         clock = execution_time(signal_day, '15:05')
         benchmark = self.benchmark.loc[self.benchmark['date'] <= signal_day]
+        self._regime_cache[signal_day] = market_regime(benchmark)
         setups = {}
         for code in active_codes:
             if code in self.positions:
@@ -270,13 +308,18 @@ class Replay:
             if review and datetime.fromisoformat(review['recorded_at'].replace('Z', '+00:00')) > clock:
                 review = {}
             setup = build_setup(prefix, benchmark, asset_type=item['type'],
-                                name=review.get('name', code), now=clock)
+                                name=review.get('name', code), now=clock,
+                                min_close_position=self.rules.get('min_close_position'),
+                                require_positive_rs=self.rules.get('require_positive_rs', False))
             if setup['signal_date'] != signal_day:
                 self.note(self.calendar[index], code, 'signal_data_missing',
                           detail='信号日或基准日线未确认完整')
                 self.missing_execution_data.add((self.calendar[index], code))
             elif setup.get('eligible'):
                 setups[code] = setup
+        if self.rules.get('rank_by_strength'):
+            return dict(sorted(setups.items(),
+                               key=lambda x: (-x[1]['evidence']['composite_score'], -x[1]['evidence']['amount20'], x[0])))
         return dict(sorted(setups.items(), key=lambda x: (-x[1]['evidence']['amount20'], x[0])))
 
     def review_for(self, code, setup, now):
@@ -311,6 +354,19 @@ class Replay:
         return fill
 
     def risk_quantity(self, code, kind, plan, prices, price, equity, index):
+        signal_day = plan.get('signal_date') or (self.calendar[index - 1] if index > 0 else None)
+        corr_info = None
+        if self.rules.get('correlation_guard') and self.positions and signal_day:
+            cand_hist = self.histories[code].loc[self.histories[code]['date'] <= signal_day]
+            held_hists = {
+                held_code: self.histories[held_code].loc[self.histories[held_code]['date'] <= signal_day]
+                for held_code in self.positions
+            }
+            bench_hist = self.benchmark.loc[self.benchmark['date'] <= signal_day]
+            corr_info = correlation_check(
+                cand_hist, held_hists, benchmark_frame=bench_hist,
+                max_pair_corr=self.rules.get('max_pair_correlation', 0.75),
+            )
         cfg = {
             'baseline_equity': self.initial_cash,
             'max_additional_loss': self.settings['loss_budget'],
@@ -324,10 +380,13 @@ class Replay:
         }
         account = dict(initialized=True, verified=True, needs_reconcile=False, opens_today=self.opens_today,
                        paused=self.budget_locked or index <= self.pause_through, high_water=self.high_water,
-                       drawdown=money(self.high_water - equity), adjusted_equity=equity, net_external_flow=0.0)
+                       drawdown=money(self.high_water - equity), adjusted_equity=equity, net_external_flow=0.0,
+                       consecutive_losses=self.consecutive_losses(),
+                       market_regime=self._regime_cache.get(signal_day))
         result = compute(cfg, prices, fresh=True, strategy_account=account,
                          execution_costs=self.execution_costs,
-                         watch_quotes=[dict(code=code, price=price, asset_type=kind, name=plan['name'])])
+                         watch_quotes=[dict(code=code, price=price, asset_type=kind, name=plan['name'],
+                                            correlation=corr_info)])
         return result['sizing'][0], result['available_new_risk']
 
     def buy(self, index, label, code, setup, session, previous, bar, prices):
@@ -379,13 +438,14 @@ class Replay:
             self.block_reminder(reminder, 'risk_blocked')
             return False
         qty = min(sized['max_buy_shares'], round_lot(previous['volume'] * self.cost_model['prior_minute_participation']))
+        eff_per_trade_risk = sized.get('effective_per_trade_risk', self.settings['per_trade_risk'])
         while qty >= 100:
             economics = entry_economics(kind, qty, price, levels['stop_loss'], levels['take_profit_1'],
                                         self.settings['fee_reserve'], self.execution_costs)
             buy_fee = economics['expected_entry_fee']
             risk = economics['total_planned_risk']
             reward_risk = economics['reward_risk']
-            if (qty * price + buy_fee <= self.cash and risk <= min(self.settings['per_trade_risk'], available_risk)
+            if (qty * price + buy_fee <= self.cash and risk <= min(eff_per_trade_risk, available_risk)
                     and reward_risk is not None and reward_risk + 1e-10 >= self.settings['min_reward_risk']):
                 trade = self.record_fill(code, kind, 'buy', qty, reference, price, now, label, 'breakout',
                                          signal_at=now.isoformat(), signal_date=setup['signal_date'])
@@ -394,7 +454,12 @@ class Replay:
                              entry_cap=cap, trigger_price=trigger, review_recorded_at=review['recorded_at'],
                              review_sources=review['sources'])
                 self.fill_reminder(reminder, trade)
-                self.positions[code] = Position(code, kind, plan, day, price, buy_fee, risk, qty, qty)
+                self.positions[code] = Position(
+                    code, kind, plan, day, price, buy_fee, risk, qty, qty,
+                    highest_price=price,
+                    atr14=float(setup['evidence'].get('atr14', 0.0)),
+                    tick_size=float(levels.get('tick_size', 0.001 if kind == 'etf' else 0.01)),
+                )
                 return True
             qty -= 100
         self.note(day, code, 'round_lot_cost_or_depth', at=at)
@@ -410,6 +475,10 @@ class Replay:
         if ('take_profit_1' not in self.disabled_profit_targets and remaining > 0
                 and bar['high'] >= position.plan['take_profit_1']):
             return 'take_profit_1', remaining
+        if position.tp1_sold > 0 and self.rules.get('trailing_mode') == 'ma10':
+            ma10 = self.ma10_for(position.code, index)
+            if ma10 is not None and ma10 > position.entry_price and bar['close'] < ma10:
+                return 'trailing_ma10', position.quantity
         if self.rules['exit_mode'] == 'price_first':
             levels = self.structure_for(position.code, index)
             if levels is not None:
@@ -566,6 +635,23 @@ class Replay:
                     position.stop_signal_at = stamp.isoformat()
                     if position.bought_on == day:
                         self.note(day, code, 't_plus_one', at=position.stop_signal_at, detail='止损已触发，等待可卖')
+                # Update peak price, breakeven lock and post-TP1 ATR trailing stop after checking the current bar's stop.
+                position.highest_price = max(position.highest_price, bar['high'])
+                be_r = self.rules.get('breakeven_r')
+                if be_r is not None and position.breakeven_price is None:
+                    r_share = position.entry_price - position.plan['stop_loss']
+                    if r_share > 0 and position.highest_price >= position.entry_price + be_r * r_share:
+                        tick_dec = Decimal(str(position.tick_size))
+                        be_px = float(((Decimal(str(position.entry_price)) * Decimal('1.002')) / tick_dec)
+                                      .to_integral_value(rounding=ROUND_HALF_UP) * tick_dec)
+                        position.breakeven_price = max(position.entry_price, be_px)
+                if (position.tp1_sold > 0 and self.rules.get('trailing_mode') == 'atr'
+                        and position.atr14 > 0):
+                    tick_dec = Decimal(str(position.tick_size))
+                    raw_trail = position.highest_price - self.rules.get('trailing_atr_mult', 2.0) * position.atr14
+                    trail_px = float((Decimal(str(raw_trail)) / tick_dec).to_integral_value(rounding=ROUND_FLOOR) * tick_dec)
+                    if trail_px > position.entry_price:
+                        position.trailing_stop = max(position.trailing_stop or 0.0, trail_px)
                 candidate = self.exit_candidate(position, bar, index)
                 if candidate:
                     kind, quantity = candidate

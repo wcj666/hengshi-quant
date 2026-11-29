@@ -60,7 +60,39 @@ def _settings(cfg):
         'max_fraction': min(T_DEFAULTS['max_fraction'], maximum),
         'stock_deviation_pct': max(.3, _positive(raw.get('stock_deviation_pct')) or T_DEFAULTS['stock_deviation_pct']),
         'etf_deviation_pct': max(.15, _positive(raw.get('etf_deviation_pct')) or T_DEFAULTS['etf_deviation_pct']),
+        'adaptive_atr': raw.get('adaptive_atr') is True,
+        'strong_trend_guard': raw.get('strong_trend_guard') is True,
     }
+
+
+def _effective_deviation_pct(kind, prefs, quote, plan, price):
+    base = prefs['etf_deviation_pct'] if kind == 'etf' else prefs['stock_deviation_pct']
+    if not prefs.get('adaptive_atr') or not price:
+        return base
+    atr_pct = _positive((quote or {}).get('atr_pct'))
+    if atr_pct is None:
+        atr = _positive((quote or {}).get('atr14')) or _positive(((plan or {}).get('setup_evidence') or {}).get('atr14'))
+        if atr is not None:
+            atr_pct = atr / price * 100.0
+    if atr_pct is None:
+        return base
+    return max(base, round(0.35 * atr_pct, 3))
+
+
+def _strong_trend_blocked(kind, prefs, quote, data, price):
+    if not prefs.get('strong_trend_guard') or not price or not data:
+        return None
+    prev_close = _positive((quote or {}).get('previous_close'))
+    if not prev_close:
+        return None
+    gain_pct = (price / prev_close - 1.0) * 100.0
+    threshold = 2.0 if kind == 'etf' else 3.5
+    high, low = data.get('high'), data.get('low')
+    span = (high - low) if (high is not None and low is not None) else 0.0
+    pos = (price - low) / span if span > 0 else 0.0
+    if gain_pct >= threshold and pos >= 0.85:
+        return f'当日单边强势拉升（+{gain_pct:.2f}% 且逼近日内高点），暂停逆势高抛防卖飞'
+    return None
 
 
 def _minutes(data,clock):
@@ -302,11 +334,16 @@ def _explain(row,position,cfg,risk,quote,minutes,ledger,clock,session):
             check('接回风控',not row['blockers'],'；'.join(row['blockers']) or '现金、仓位、固定止损和账户风险核验通过')
         return
     price=row['price'];vwap=data['vwap'];prices=data['prices']
-    deviation=prefs['etf_deviation_pct'] if kind=='etf' else prefs['stock_deviation_pct']
+    plan=(cfg.get('trade_plans') or {}).get(code) or {}
+    deviation=_effective_deviation_pct(kind, prefs, quote, plan, price)
+    row['effective_deviation_pct']=deviation
     peak=max(prices[-12:]);fall=data['consecutive'] and prices[-3]>prices[-2]>prices[-1] and price<=prices[-1] and price<sum(prices[-5:])/5
     row['deviation_pct']=round((price/vwap-1)*100,3)
     check('冲高至均价上方',peak>=vwap*(1+deviation/100) and price>vwap,
           f'最近12分钟需冲高至均价上方{deviation:g}%，当前偏离均价{row["deviation_pct"]:+.3f}%')
+    trend_block=_strong_trend_blocked(kind, prefs, quote, data, price)
+    if prefs.get('strong_trend_guard'):
+        check('非单边强拉防卖飞', not trend_block, trend_block or '未见单边逼空强拉，允许做T观察')
     check('冲高后回落',fall,'需连续3个已完成分钟逐步回落，最新价不高于末分钟且低于5分钟平均价')
     if capacity and capacity>=100:
         if 'minimum_gross' not in row:
@@ -329,8 +366,12 @@ def _explain(row,position,cfg,risk,quote,minutes,ledger,clock,session):
     # No actual T sale means there is no executable buyback task.
     row['target_buy']=None
     if row['phase']=='wait':
-        row['status']='暂不做T：当前低于分时均价' if price<=vwap else '等待冲高回落确认'
-        row['reason']='；'.join(x['detail'] for x in checks if x['passed'] is not True)
+        if trend_block:
+            row['status']='单边强势防卖飞，暂不做T'
+            row['reason']=trend_block
+        else:
+            row['status']='暂不做T：当前低于分时均价' if price<=vwap else '等待冲高回落确认'
+            row['reason']='；'.join(x['detail'] for x in checks if x['passed'] is not True)
 
 
 def _buyback_blockers(cfg,position,quote,risk,cycle,ledger,quantity,price,fee):
@@ -480,7 +521,13 @@ def build_t_observations(cfg,quotes,risk,minute_by_code,ledger,now=None,market_s
         if cap<100:row.update(phase='too_small',status='底仓不足，默认不做T',reason='保留至少2/3底仓并按100股/份取整，当前底仓不足以分出一手做T');continue
         quantity=min(cap,(a//100)*100) if a is not None else None
         if quantity is not None and quantity<100:row.update(phase='blocked',status='当日可卖不足一手',reason='股票及股票ETF不能把当天新买入数量当作可卖底仓');continue
-        deviation=prefs['etf_deviation_pct'] if kind=='etf' else prefs['stock_deviation_pct']
+        plan=(cfg.get('trade_plans') or {}).get(code) or {}
+        deviation=_effective_deviation_pct(kind, prefs, quote, plan, price)
+        row['effective_deviation_pct']=deviation
+        trend_block=_strong_trend_blocked(kind, prefs, quote, data, price)
+        if trend_block:
+            row.update(phase='wait',status='单边强势防卖飞，暂不做T',reason=trend_block)
+            continue
         peak=max(prices[-12:]);fall=data['consecutive'] and prices[-3]>prices[-2]>prices[-1] and price<=prices[-1] and price<sum(prices[-5:])/5
         target_buy=vwap;row.update(target_buy=round(target_buy,4),target_sell=price)
         if quantity is not None:

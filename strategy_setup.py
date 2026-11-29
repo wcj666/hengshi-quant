@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import pandas as pd
+from portfolio_risk_overlay import market_regime
 from quote_health import parse_provider_time
 
 CN = ZoneInfo('Asia/Shanghai')
@@ -75,7 +76,8 @@ def _limit_factor(asset_type, name, price_limit_pct=None):
     return Decimal('1.10')
 
 
-def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=None, *, now=None, price_limit_pct=None):
+def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=None, *, now=None,
+                price_limit_pct=None, min_close_position=None, require_positive_rs=False):
     """Fixed T-3..T-1 pullback, complete signal-day bars and fixed Ecap levels.
 
     Amount must already be in RMB; it is never inferred from volume. Financial,
@@ -121,6 +123,20 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     prev5 = float(v.iloc[-6:-1].mean())
     check('信号日重新转强', c.iloc[-1] > h.iloc[-2] and c.iloc[-1] > ma5.iloc[-1] and v.iloc[-1] >= 1.2 * prev5,
           '信号收盘须突破前一日最高价、站回MA5且成交量至少为前5日均量1.2倍')
+    day_span = float(h.iloc[-1]) - float(low.iloc[-1])
+    close_pos = (float(c.iloc[-1]) - float(low.iloc[-1])) / day_span if day_span > 0 else 1.0
+    sec_ret20 = (float(c.iloc[-1]) / float(c.iloc[-21]) - 1.0) * 100.0 if len(c) >= 21 and float(c.iloc[-21]) > 0 else 0.0
+    bench_ret20 = (float(bc.iloc[-1]) / float(bc.iloc[-21]) - 1.0) * 100.0 if len(bc) >= 21 and float(bc.iloc[-21]) > 0 else 0.0
+    rs_excess20 = round(sec_ret20 - bench_ret20, 4)
+    vol_contraction = round(1.0 - pv3 / pv5, 4) if pv5 > 0 else 0.0
+    composite_score = round(rs_excess20 + 10.0 * vol_contraction + 5.0 * close_pos, 4)
+    regime_info = market_regime(b)
+    if min_close_position is not None:
+        check('收盘位置强度', close_pos >= float(min_close_position),
+              f'信号日收盘须位于当日振幅上部（≥{float(min_close_position):.0%}），过滤长上影假突破')
+    if require_positive_rs:
+        check('相对强度RS', rs_excess20 > 0,
+              f'标的近20日须跑赢沪深300（当前超额 {rs_excess20:+.2f}%）')
     amount20 = float(x.amount.iloc[-20:].mean())
     minimum = 10_000_000 if asset_type == 'etf' else 100_000_000
     check('20日成交额', amount20 >= minimum, f'可核验20日平均成交额须至少{minimum:,.0f}元')
@@ -151,6 +167,11 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
                           'pullback_dates': [d.isoformat() for d in pull.date],
                           'pullback_volume3': pv3, 'prior_volume5': pv5,
                           'signal_volume_ratio5': float(v.iloc[-1]) / prev5,
+                          'close_position': round(close_pos, 4),
+                          'rs_20_excess_pct': rs_excess20,
+                          'volume_contraction': vol_contraction,
+                          'composite_score': composite_score,
+                          'market_regime': regime_info,
                           'amount20': amount20, 'benchmark_date': b.date.iloc[-1].isoformat(),
                           'benchmark_close': float(bc.iloc[-1]), 'benchmark_ma20': float(bm20.iloc[-1]),
                           'completed_bars': len(x), 'price_limit_review_required': True}
@@ -186,11 +207,24 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
     price_first=cfg.get('strategy_v1',{}).get('exit_mode')=='price_first'
     days = _calendar(trading_dates, clock.date())
     age = len([d for d in days if buy <= d <= clock.date()]) if days and buy in days and buy <= clock.date() else None
+    raise_to = actual if sold > 0 and actual and (not stop or stop < actual) else None
+    breakeven_r = _number(cfg.get('strategy_v1', {}).get('breakeven_r'))
+    breakeven_armed = False
+    if breakeven_r and actual and initial_stop and actual > initial_stop:
+        peak = max(v for v in (current, _number(plan.get('peak_price'))) if v is not None) if (current or _number(plan.get('peak_price'))) else None
+        if peak is not None and peak >= actual + breakeven_r * (actual - initial_stop):
+            breakeven_armed = True
+            tick = _number(plan.get('tick_size')) or (0.001 if position.get('type') == 'etf' else 0.01)
+            be_price = float(((Decimal(str(actual)) * Decimal('1.002')) / Decimal(str(tick))).to_integral_value(rounding=ROUND_HALF_UP) * Decimal(str(tick)))
+            if not stop or stop < be_price:
+                raise_to = max(raise_to or 0.0, be_price)
     result = {'action': 'hold', 'trigger': None, 'reason': '继续按已记录的固定计划复核。',
               'quantity': 0, 'days_held': age, 'pending': [], 'blockers': [],
-              'stop_loss': effective, 'raise_stop_to': actual if sold > 0 and actual and (not stop or stop < actual) else None,
+              'stop_loss': effective, 'raise_stop_to': raise_to, 'breakeven_armed': breakeven_armed,
               'broker_sellable_required': True, 'sellable': None,
               'note': '仅复核提醒；可卖数量、T+1、停牌、跌停及实际成交必须在券商核验。'}
+    if breakeven_armed and raise_to and (not stop or stop < raise_to):
+        result['pending'].append(f'浮盈已达 {breakeven_r:g}R，建议将固定止损上移至保本价 {raise_to:.3f}')
     if not quantity:
         return result
     if not stop:
