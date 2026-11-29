@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 import fcntl
 from hashlib import sha256
 import json
@@ -12,6 +12,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from quote_health import parse_provider_time
+from sell_execution import sell_quantity
 from strategy_runtime import write
 
 CN = ZoneInfo('Asia/Shanghai')
@@ -119,6 +120,8 @@ def notification_policy(signal):
         return {'native': True, 'repeatable': False}
     if signal.get('validation_status') == 'pending':
         return {'native': signal.get('held') is True, 'repeatable': False}
+    if signal.get('sell_execution_blocker'):
+        return {'native': True, 'repeatable': False}
     if signal.get('followup') is True and signal.get('shares') is None:
         return {'native': True, 'repeatable': False}
     strong = signal.get('priority') == 'high' or bool(side)
@@ -156,7 +159,8 @@ def capture_rows(events, signals, quotes, plans, *, now, source, config_hash):
         }
         for key in ('followup', 'root_alert_id', 'parent_alert_id', 'remaining_target',
                     'original_target', 'filled_before', 'followup_status', 'ledger_notice', 'source_kind',
-                    'cycle_id', 'closeout', 'expires_at', 'validation_status', 'validation_reason', 'validation_base_id'):
+                    'cycle_id', 'closeout', 'expires_at', 'validation_status', 'validation_reason', 'validation_base_id',
+                    'executable_shares', 'sell_execution_blocker'):
             if key in event:
                 row[key] = event[key]
         result.append(row)
@@ -419,9 +423,7 @@ def followup_signals(output, signals, positions, availability, trades=(), *, now
         elif available == 0:
             blockers.append('券商确认剩余可卖数量为0，等待新的可卖核验')
         elif not blockers:
-            quantity = min(remaining, position['quantity'], available)
-            if quantity != position['quantity']:
-                quantity = quantity // 100 * 100
+            quantity = sell_quantity(remaining, position['quantity'], available, position.get('type'))
             if not quantity:
                 quantity = None
                 blockers.append('剩余目标不足一手且不是全部持仓，待人工复核')
@@ -510,7 +512,7 @@ def _minutes_comparison(report, row):
     }
 
 
-def load_journal(output, trades=(), *, now=None):
+def load_journal(output, trades=(), *, now=None, codes=None):
     clock = _clock(now)
     folder = journal_dir(output)
     report = _read_json(Path(output) / 'v1_backtest' / 'result.json', optional=True)
@@ -521,6 +523,8 @@ def load_journal(output, trades=(), *, now=None):
     for day in days:
         rows = sorted(_day_rows(folder, day).values(), key=lambda row: row['at'], reverse=True)
         for row in rows:
+            if codes is not None and row.get('code') not in codes:
+                continue
             fills = _linked_fills(row, trades)
             quantity = sum(fill['quantity'] for fill in fills)
             expired = day < clock.date().isoformat() or (day == clock.date().isoformat() and clock.time() >= time(15))
@@ -643,12 +647,14 @@ def _notification_label(row):
     return '桌面通知未提交' if row.get('latest_native', row.get('native')) else '无桌面通知'
 
 
-def load_close_review(output, day, trades=(), *, now=None):
+def load_close_review(output, day, trades=(), *, now=None, codes=None):
     now = _clock(now)
     day = close_review_day(day, now)
     summary = dict.fromkeys(REVIEW_LABELS, 0)
     result = []
     for row in sorted(_day_rows(journal_dir(output), day).values(), key=lambda item: item['at']):
+        if codes is not None and row.get('code') not in codes:
+            continue
         linked, unlinked = _review_fills(row, trades, now)
         filled = sum(fill['quantity'] for fill in linked)
         status, reason = _review_status(row, filled, unlinked)
@@ -665,7 +671,7 @@ def load_close_review(output, day, trades=(), *, now=None):
     return {'summary': {**summary, 'total': len(result)}, 'rows': result}
 
 
-def record_close_review(output, ident, day, outcome, reason, trades=(), *, now=None):
+def record_close_review(output, ident, day, outcome, reason, trades=(), *, now=None, codes=None):
     now = _clock(now)
     day = close_review_day(day, now)
     if not isinstance(ident, str) or not ID.fullmatch(ident):
@@ -678,7 +684,8 @@ def record_close_review(output, ident, day, outcome, reason, trades=(), *, now=N
     with _locked(folder):
         journal = _day_rows(folder, day)
         row = journal.get(ident)
-        if not row or not row.get('side') or row.get('category') == 'diagnostic':
+        if (not row or (codes is not None and row.get('code') not in codes)
+                or not row.get('side') or row.get('category') == 'diagnostic'):
             raise ValueError('找不到可以复盘标记的交易提醒')
         if outcome == 'clear':
             if row.pop('manual_review', None) is not None:
@@ -692,3 +699,101 @@ def record_close_review(output, ident, day, outcome, reason, trades=(), *, now=N
         row['manual_review'] = {'outcome': outcome, 'reason': reason.strip(), 'at': now.isoformat(timespec='seconds')}
         write(folder / (day + '.json'), journal)
         return row['manual_review']
+
+
+def discipline_report(output, trades=(), *, days=30, now=None, codes=None):
+    """Aggregate execution rate, behavioral slippage, and rule-adherence P&L over recent days."""
+    now = _clock(now)
+    cutoff = (now.date() - timedelta(days=max(1, int(days)) - 1)).isoformat()
+    recent_days = [day for day in review_days(output) if cutoff <= day <= now.date().isoformat()]
+    actionable_total = 0
+    executed_total = 0
+    missed_total = 0
+    skipped_total = 0
+    by_kind = {}
+    slippage_amount = 0.0
+    slippage_bps_samples = []
+    slippage_fill_count = 0
+
+    for day in recent_days:
+        for row in _day_rows(journal_dir(output), day).values():
+            if not row.get('side') or row.get('category') == 'diagnostic':
+                continue
+            if codes is not None and row.get('code') not in codes:
+                continue
+            linked, unlinked = _review_fills(row, trades, now)
+            filled_qty = sum(int(fill.get('quantity', 0)) for fill in linked)
+            status, _ = _review_status(row, filled_qty, unlinked)
+            if status == 'observe':
+                continue
+            actionable_total += 1
+            kind_label = str(row.get('kind') or row.get('trigger') or '其他提醒')
+            bucket = by_kind.setdefault(kind_label, {'triggers': 0, 'executed': 0, 'missed': 0, 'skipped': 0})
+            bucket['triggers'] += 1
+            if status in ('filled', 'partial'):
+                executed_total += 1
+                bucket['executed'] += 1
+            elif status == 'missed':
+                missed_total += 1
+                bucket['missed'] += 1
+            elif status == 'skipped':
+                skipped_total += 1
+                bucket['skipped'] += 1
+            alert_price = _number(row.get('price'))
+            side = row.get('side')
+            if alert_price and side in ('buy', 'sell'):
+                for fill in linked:
+                    fill_price = _number(fill.get('price'))
+                    fill_qty = _quantity(fill.get('quantity'))
+                    if fill_price and fill_qty:
+                        # Positive adverse slippage means worse execution than alert trigger price
+                        # (bought higher or sold lower).
+                        adverse_per_share = (fill_price - alert_price) if side == 'buy' else (alert_price - fill_price)
+                        slippage_amount += adverse_per_share * fill_qty
+                        slippage_bps_samples.append((adverse_per_share / alert_price) * 100.0)
+                        slippage_fill_count += 1
+
+    reviews = _read_json(Path(output) / 'strategy_reviews.json', optional=True)
+    reviews = reviews if isinstance(reviews, list) else []
+    recent_reviews = [r for r in reviews if isinstance(r, dict) and str(r.get('closed_on') or '') >= cutoff]
+
+    def _review_stats(items):
+        if not items:
+            return {'count': 0, 'win_rate_pct': None, 'net_pnl': 0.0}
+        wins = sum(1 for r in items if float(r.get('net_pnl', 0) or 0) > 0)
+        pnl = round(sum(float(r.get('net_pnl', 0) or 0) for r in items), 2)
+        return {'count': len(items), 'win_rate_pct': round(100.0 * wins / len(items), 2), 'net_pnl': pnl}
+
+    compliant = [r for r in recent_reviews if r.get('violation') is not True]
+    violated = [r for r in recent_reviews if r.get('violation') is True]
+    kind_rows = [
+        {
+            'kind': kind,
+            'triggers': stats['triggers'],
+            'executed': stats['executed'],
+            'missed': stats['missed'],
+            'skipped': stats['skipped'],
+            'execution_rate_pct': round(100.0 * stats['executed'] / stats['triggers'], 2) if stats['triggers'] else None,
+        }
+        for kind, stats in sorted(by_kind.items(), key=lambda pair: (-pair[1]['triggers'], pair[0]))
+    ]
+    return {
+        'window_days': int(days),
+        'from_date': cutoff,
+        'to_date': now.date().isoformat(),
+        'active_days': len(recent_days),
+        'actionable_alerts': actionable_total,
+        'executed_alerts': executed_total,
+        'missed_alerts': missed_total,
+        'skipped_alerts': skipped_total,
+        'execution_rate_pct': round(100.0 * executed_total / actionable_total, 2) if actionable_total else None,
+        'behavioral_slippage_fills': slippage_fill_count,
+        'behavioral_slippage_amount': round(slippage_amount, 2),
+        'avg_behavioral_slippage_pct': round(sum(slippage_bps_samples) / len(slippage_bps_samples), 4) if slippage_bps_samples else None,
+        'by_kind': kind_rows,
+        'rule_adherence': {
+            'compliant': _review_stats(compliant),
+            'violated': _review_stats(violated),
+        },
+        'note': '行为滑点为正表示实际成交劣于提醒触发价（买贵/卖低），为负表示优于触发价。数据仅来自本地提醒日志与已关联成交。',
+    }

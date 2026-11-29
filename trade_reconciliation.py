@@ -11,6 +11,8 @@ import json
 import re
 from zoneinfo import ZoneInfo
 
+from broker_snapshot import adopted_broker_snapshot
+
 CN = ZoneInfo('Asia/Shanghai')
 CENT = Decimal('.01')
 CODE = re.compile(r'[0-9]{6}')
@@ -65,24 +67,84 @@ def matches_receipt(cfg, receipt):
             and position_signature(cfg.get('positions', [])) == receipt.get('position_signature'))
 
 
+_FEE_COMPONENT_COLUMNS = frozenset({'佣金', '净佣金', '手续费', '印花税', '过户费', '其他费', '经手费', '证管费', '规费'})
+_SIDE_ALIASES = {
+    '买入': 'buy', '买': 'buy', '证券买入': 'buy', '股票买入': 'buy', 'ETF买入': 'buy', '基金买入': 'buy',
+    '卖出': 'sell', '卖': 'sell', '证券卖出': 'sell', '股票卖出': 'sell', 'ETF卖出': 'sell', '基金卖出': 'sell',
+    '转入': 'deposit', '银证转入': 'deposit', '银行转证券': 'deposit', '银行转存': 'deposit',
+    '转出': 'withdraw', '银证转出': 'withdraw', '证券转银行': 'withdraw', '银行转取': 'withdraw',
+}
+
+
+def _combine_date_time(raw_date, raw_time):
+    day = raw_date.strip().replace('/', '-')
+    if re.fullmatch(r'\d{8}', day):
+        day = f'{day[:4]}-{day[4:6]}-{day[6:8]}'
+    clock = raw_time.strip()
+    if re.fullmatch(r'\d{6}', clock):
+        clock = f'{clock[:2]}:{clock[2:4]}:{clock[4:6]}'
+    elif re.fullmatch(r'\d{2}:\d{2}', clock):
+        clock = f'{clock}:00'
+    return f'{day}T{clock}' if day and clock else (raw_time.strip() or day)
+
+
+def _normalize_code_cell(raw):
+    text = re.sub(r'^(?:SH|SZ|BJ|sh|sz|bj)\.?', '', raw.strip())
+    if text.isdigit() and 1 <= len(text) <= 6:
+        return text.zfill(6)
+    return text
+
+
 def csv_events(value):
     if not isinstance(value, str) or len(value) > 250_000:
         raise ValueError('CSV 过大，请按券商对账批次导入')
-    aliases = dict(成交编号='fill_id', 成交时间='executed_at', 证券代码='code', 方向='side',
-                   成交数量='quantity', 成交价='price', 费用合计='fee', 转账金额='amount',
-                   证券名称='name', 证券类型='type', 提醒编号='alert_id', 计划参考价='reference_price',
-                   计划风险='planned_risk')
+    aliases = {
+        '成交编号': 'fill_id', '合同编号': 'fill_id', '委托编号': 'fill_id', '流水号': 'fill_id', '业务流水号': 'fill_id',
+        '成交时间': 'executed_at', '发生时间': 'executed_at',
+        '成交日期': '_trade_date', '发生日期': '_trade_date', '交易日期': '_trade_date',
+        '证券代码': 'code', '股票代码': 'code', '标的代码': 'code',
+        '方向': 'side', '买卖标志': 'side', '业务名称': 'side', '操作': 'side', '交易类别': 'side',
+        '成交数量': 'quantity', '发生数量': 'quantity', '数量': 'quantity',
+        '成交价': 'price', '成交均价': 'price', '成交价格': 'price', '价格': 'price',
+        '费用合计': 'fee', '总费用': 'fee',
+        '转账金额': 'amount', '发生金额': 'amount',
+        '证券名称': 'name', '股票名称': 'name', '证券简称': 'name',
+        '证券类型': 'type', '品种': 'type',
+        '提醒编号': 'alert_id', '计划参考价': 'reference_price', '计划风险': 'planned_risk',
+    }
     try:
         rows = csv.DictReader(io.StringIO(value.lstrip('\ufeff'), newline=''), strict=True)
-        names = [aliases.get(x.strip(), x.strip()) for x in (rows.fieldnames or [])]
-        if len(names) != len(set(names)) or not {'fill_id', 'executed_at', 'side'} <= set(names):
+        raw_headers = [x.strip() for x in (rows.fieldnames or [])]
+        names = [aliases.get(x, x) for x in raw_headers]
+        if len(names) != len(set(names)):
+            raise ValueError('CSV 至少需包含成交编号、成交时间、方向，列名不能重复')
+        has_time = 'executed_at' in names or '_trade_date' in names
+        if not ({'fill_id', 'side'} <= set(names) and has_time):
             raise ValueError('CSV 至少需包含成交编号、成交时间、方向，列名不能重复')
         rows.fieldnames = names
+        fee_parts = [col for col in names if col in _FEE_COMPONENT_COLUMNS]
         result = []
         for row in rows:
             if None in row or None in row.values():
                 raise ValueError(f'CSV 第 {rows.line_num} 行与表头列数不一致')
-            result.append({key: row[key].strip() for key in FIELDS if key in row})
+            item = {key: row[key].strip() for key in FIELDS if key in row}
+            if '_trade_date' in row:
+                raw_time = item.get('executed_at', '')
+                if len(raw_time) < 16:
+                    item['executed_at'] = _combine_date_time(row['_trade_date'], raw_time or '15:00:00')
+            if 'code' in item and item['code']:
+                item['code'] = _normalize_code_cell(item['code'])
+            if 'fee' not in item and fee_parts:
+                total_fee = Decimal('0')
+                any_fee = False
+                for part in fee_parts:
+                    cell = row.get(part, '').strip().replace(',', '')
+                    if cell:
+                        total_fee += decimal(cell, part, '0')
+                        any_fee = True
+                if any_fee:
+                    item['fee'] = str(cents(total_fee))
+            result.append(item)
         return result
     except csv.Error as exc:
         raise ValueError(f'CSV 格式错误：{exc}') from exc
@@ -93,7 +155,7 @@ def normalize(row, now, *, imported=False):
         raise ValueError('成交或资金流水格式无效')
     at = timestamp(row.get('executed_at'), '实际时间', now)
     side = str(row.get('side', '')).strip()
-    side = {'买入': 'buy', '卖出': 'sell', '转入': 'deposit', '转出': 'withdraw'}.get(side, side)
+    side = _SIDE_ALIASES.get(side, side)
     if side not in ('buy', 'sell', 'deposit', 'withdraw'):
         raise ValueError('方向须为买入、卖出、转入或转出')
     fill_id = str(row.get('fill_id') or '').strip()
@@ -174,43 +236,100 @@ def apply_fill(positions, event, cfg):
     return delta
 
 
-def prepare(cfg, body, *, now=None, previous_snapshot=None, legacy_flows=(), resolve_alert=None):
-    """Return a proposed replacement config plus review details. No writes."""
-    now = now or datetime.now(CN)
+def _read_events(body, now, *, require_ids=False):
     if not isinstance(body, dict):
         raise ValueError('请填写对账数据')
     imported = 'csv' in body
     rows = csv_events(body['csv']) if imported else body.get('events')
     if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
         raise ValueError('每批对账须包含 1 至 500 条实际流水')
-    events = sorted((normalize(row, now, imported=imported) for row in rows), key=lambda row: row['executed_at'])
-    new_cfg = deepcopy(cfg)
-    trades = new_cfg.setdefault('reconciled_trades', [])
-    flows = new_cfg.setdefault('reconciled_cashflows', [])
-    known = {row['id']: row['fingerprint'] for row in trades + flows}
+    return sorted((normalize(row, now, imported=imported or require_ids) for row in rows),
+                  key=lambda row: row['executed_at'])
+
+
+def _fingerprint(event):
+    return event['fingerprint']
+
+
+def _execution_facts(event):
+    return tuple(event.get(key) for key in ('executed_at', 'side', 'code', 'quantity', 'price', 'fee'))
+
+
+def _new_events(events, recorded, fingerprint=_fingerprint):
+    known = {row['id']: fingerprint(row) for row in recorded}
     new_events, duplicates = [], []
     for row in events:
+        value = fingerprint(row)
         if row['id'] in known:
-            if row['fingerprint'] != known[row['id']]:
+            if value != known[row['id']]:
                 raise ValueError(f"{row['fill_id']} 编号已存在，但数据不同")
             duplicates.append(row)
         else:
-            known[row['id']] = row['fingerprint']
+            known[row['id']] = value
             new_events.append(row)
+    return new_events, duplicates
+
+
+def ledger_anchor(cfg, previous_snapshot=None, *, now=None):
+    """Return the timestamp barring event replay, and assets if it still matches."""
+    now = now or datetime.now(CN)
+    previous = cfg.get('trade_reconciliation') or {}
+    reference = previous_snapshot or {}
+    adoption = adopted_broker_snapshot(cfg)
+    entries = [
+        (previous.get('broker_asof'), previous.get('total_assets') if matches_receipt(cfg, previous) else None),
+        (reference.get('asof'), reference.get('total_assets')),
+        (adoption.get('asof'), None),
+        (cfg.get('trade_archive_anchor'), None),
+    ]
+    stamps = [(timestamp(value, '上次对账时间', now), assets) for value, assets in entries if value]
+    return max(stamps, key=lambda record: (record[0], record[1] is not None)) if stamps else None
+
+
+def prepare_archive(cfg, body, *, now=None, previous_snapshot=None):
+    """Record previously reflected broker fills without changing ledger or risk data."""
+    now = now or datetime.now(CN)
+    if not isinstance(body, dict) or body.get('already_in_ledger') is not True:
+        raise ValueError('请确认这些实际成交已计入券商和本地台账余额')
+    anchor = ledger_anchor(cfg, previous_snapshot, now=now)
+    if not anchor:
+        raise ValueError('请先核对成交或同步完整券商持仓，建立归档截止时间')
+    events = _read_events(body, now, require_ids=True)
+    for event in events:
+        if 'amount' in event:
+            raise ValueError('历史归档仅支持实际买入和卖出')
+        if timestamp(event['executed_at'], '实际时间', now) > anchor[0]:
+            raise ValueError('这笔成交晚于归档截止时间，请使用新增流水对账')
+        if event['alert_id'] or event['reference_price'] is not None or event['planned_risk'] is not None:
+            raise ValueError('历史归档只填写券商成交原始字段')
+    updated = deepcopy(cfg)
+    history = updated.setdefault('archived_trades', [])
+    new_events, duplicates = _new_events(events, updated.get('reconciled_trades', []) + history, _execution_facts)
+    for event in new_events:
+        event['archived_at'] = now.isoformat()
+        event['ledger_cutoff'] = anchor[0].isoformat()
+        event['source'] = '券商成交明细'
+    if new_events:
+        updated['trade_archive_anchor'] = anchor[0].isoformat()
+        history.extend(new_events)
+    return updated, {'events': new_events, 'duplicates': duplicates, 'cutoff': anchor[0].isoformat()}
+
+
+def prepare(cfg, body, *, now=None, previous_snapshot=None, legacy_flows=(), resolve_alert=None):
+    """Return a proposed replacement config plus review details. No writes."""
+    now = now or datetime.now(CN)
+    events = _read_events(body, now)
+    new_cfg = deepcopy(cfg)
+    trades = new_cfg.setdefault('reconciled_trades', [])
+    flows = new_cfg.setdefault('reconciled_cashflows', [])
+    new_events, duplicates = _new_events(events, trades + flows)
     result = {'events': new_events, 'duplicates': duplicates, 'cash_before': cfg['cash'],
               'cash_after': cfg['cash'], 'differences': [], 'positions': []}
     if not new_events:
         return new_cfg, result
-    previous = cfg.get('trade_reconciliation', {})
-    screenshot = previous_snapshot or {}
-    anchors = [
-        (previous.get('broker_asof'), previous.get('total_assets') if matches_receipt(cfg, previous) else None),
-        (screenshot.get('asof'), screenshot.get('total_assets')),
-    ]
-    anchors = [(timestamp(value, '上次对账时间', now), assets) for value, assets in anchors if value]
-    anchor = max(anchors, key=lambda record: record[0]) if anchors else None
+    anchor = ledger_anchor(cfg, previous_snapshot, now=now)
     if anchor and timestamp(new_events[0]['executed_at'], '实际时间', now) <= anchor[0]:
-        raise ValueError('这批含已对账时间之前的未登记流水，请从下一笔实际流水开始')
+        raise ValueError('这批含台账截止时间当时或之前的流水。已计入余额的成交请用历史成交归档')
     balances = body.get('broker')
     if not isinstance(balances, dict):
         raise ValueError('请填写成交后的券商账户数据')

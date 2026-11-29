@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime, timedelta, timezone, time as clock_time
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -23,18 +23,23 @@ from flask import Flask, jsonify, render_template, request, send_file
 from app import code_str, load_config, stock_history, score_stock
 from risk_engine import compute, risk_prefs
 from trade_levels import make_levels, validate_plan
-from chan_history_engine import analyze_chan_history
+from chan_history_engine import CHAN_WINDOW_LABEL, analyze_chan_history, chan_window, limit_daily_window
 from asset_history import history_by_asset
 from technical_engine import analyze_technical, combine_chan_technical
 from signal_review import inspect as inspect_signal
 from swing_analysis import analyze_swing
 from portfolio_quotes import snapshot_selected_akshare, snapshot_selected_tencent
+from market_activity import MarketActivity, start_market_activity_worker
+from market_maxims import MarketMaxims
+from live_daily_observe import LiveDailyObserve
 from close_review import build_close_review
 from quote_health import parse_provider_time
 from risk_extensions import simulate_reduction
 from portfolio_journal import read_lines,log_manual_trade,daily_curve
-from account_snapshot import load_display_snapshot
+from account_snapshot import holding_codes, load_display_snapshot
+from action_center import holding_reminders
 from broker_snapshot import latest_broker_snapshot
+from release_build import release_info
 import strategy_runtime as strategy
 import t_runtime as t_runtime
 import trade_reconciliation as reconcile
@@ -48,7 +53,7 @@ WRITE_LOCK = threading.RLock()
 JOB_LOCK = threading.Lock()
 JOB = {'running':False,'message':'尚未在本次网页会话启动扫描','started':None,'finished':None,'returncode':None}
 ALLOWED_MODES = {'live','demo'}
-MARKET_CODE = re.compile(r'^(?:00|30|60)\d{4}$')
+MARKET_CODE = re.compile(r'^(?:(?:00|30|60)\d{4}|688\d{3})$')
 ETF_CODE = re.compile(r'^(?:15|51|56|58)\d{4}$')
 BACKTEST_FILES = frozenset(('result.json', 'fills.csv', 'closed_trades.csv', 'equity_curve.csv', 'decisions.csv'))
 
@@ -89,18 +94,27 @@ def safe_csv(path, limit=100):
     return rows
 
 
-def create_app(folder:Path=ROOT):
+def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_service=None):
     folder=Path(folder).resolve()
     app=Flask(__name__, template_folder=str(ROOT/'templates'), static_folder=str(ROOT/'static'))
     app.json.ensure_ascii=False
+    release = release_info(ROOT)
     confpath=folder/'config.json'
     output=folder/'output'
+    if market_maxim_service is None:
+        market_maxim_service = MarketMaxims()
+    if market_activity_service is None:
+        market_activity_service = MarketActivity(output)
+    daily_observe_service = LiveDailyObserve()
     from paper_operations import PaperOperations
     paper_store = output/'paper_contest_20261113_20261119'
     paper_operations = PaperOperations(paper_store, secrets.token_hex(32))
 
     def config():
         return load_config(confpath)
+
+    from opening_reduction_runtime import register_opening_reduction
+    register_opening_reduction(app, output, config, CSRF)
 
     def save_config(cfg):
         # Persist using an atomic replace to prevent partial reads by the scheduled scanner.
@@ -224,7 +238,11 @@ def create_app(folder:Path=ROOT):
     def validation_error(exc):return jsonify(error=str(exc)),400
 
     @app.route('/')
-    def index(): return render_template('dashboard.html',csrf=CSRF)
+    def index(): return render_template('dashboard.html', csrf=CSRF, release=release)
+
+    @app.route('/api/version')
+    def api_version():
+        return jsonify(release)
 
     @app.route('/trade-reconcile')
     def trade_reconcile_page():
@@ -240,15 +258,8 @@ def create_app(folder:Path=ROOT):
 
     @app.route('/api/trade-reconcile')
     def trade_reconcile_data():
-        cfg = config()
-        receipt = cfg.get('trade_reconciliation', {})
-        snapshot = latest_broker_snapshot(output, cfg) or {}
-        return jsonify(cash=cfg['cash'], positions=cfg.get('positions', []),
-                       frozen_cash=cfg.get('frozen_cash', 0), withdrawable_cash=receipt.get('withdrawable_cash'),
-                       last_checked=receipt.get('broker_asof'), last_snapshot=snapshot.get('asof'),
-                       period_pnl=receipt.get('period_pnl'),
-                       trades=list(reversed(cfg.get('reconciled_trades', [])[-100:])),
-                       flows=list(reversed(cfg.get('reconciled_cashflows', [])[-100:])))
+        with WRITE_LOCK:
+            return jsonify(broker_reconcile_status(config(), output))
 
     def trade_preview(cfg, body):
         snapshot = latest_broker_snapshot(output, cfg) or {}
@@ -262,6 +273,21 @@ def create_app(folder:Path=ROOT):
 
     def trade_signature(cfg, data):
         return hmac.new(_TRADE_SECRET, reconcile.digest([cfg, data]).encode(), hashlib.sha256).hexdigest()
+
+    from broker_reconciliation import broker_reconcile_status, register_broker_reconciliation
+    register_broker_reconciliation(app, output=output, config=config, save_config=save_config,
+                                   trade_signature=trade_signature, write_lock=WRITE_LOCK)
+
+    @app.route('/api/broker-snapshot/ocr', methods=['POST'])
+    def read_broker_screenshot():
+        from broker_screenshot_ocr import MAX_IMAGE_BYTES, recognize
+
+        request.max_content_length = 2 * MAX_IMAGE_BYTES + 64 * 1024
+        if request.content_length and request.content_length > request.max_content_length:
+            return jsonify(error='两张截图合计不得超过 16 MB'), 413
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(recognize(request.files.getlist('screenshots'), cfg, output))
 
     @app.route('/api/trade-reconcile/preview', methods=['POST'])
     def preview_broker_trades():
@@ -323,7 +349,10 @@ def create_app(folder:Path=ROOT):
     @app.route('/api/alert-journal')
     def alert_journal_data():
         from alert_journal import load_journal
-        return jsonify(load_journal(output, config().get('reconciled_trades', [])))
+        cfg = config()
+        held = holding_codes(cfg)
+        return jsonify(load_journal(output, cfg.get('reconciled_trades', []),
+                                    codes=held | {'PORT'} if held else held))
 
     @app.route('/backtest/validation')
     def backtest_validation_page():
@@ -456,6 +485,7 @@ def create_app(folder:Path=ROOT):
     @app.route('/api/state')
     def api_state():
         with WRITE_LOCK: cfg=config()
+        revision = json_hash(cfg)
         metadata={}
         try:metadata=json.loads((output/'run_meta.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):pass
@@ -472,7 +502,7 @@ def create_app(folder:Path=ROOT):
             except (TypeError, ValueError):pass
             if not scan_ok:reason='本次扫描失败，旧报告已停用：'+str(metadata.get('failure') or '请重新执行联网筛选')[-300:]
             elif metadata.get('mode')!='live':reason='当前报告为演示数据，不能用于交易'
-            elif metadata.get('config_hash')!=json_hash(cfg):reason='修改了设置或持仓，请重新运行真实行情'
+            elif metadata.get('config_hash')!=revision:reason='修改了设置或持仓，请重新运行真实行情'
             elif minutes_old is None or minutes_old>20:reason='快照超过20分钟，请重新扫描'
             else:
                 fresh=True
@@ -513,9 +543,14 @@ def create_app(folder:Path=ROOT):
         risk=compute(cfg,quotes,fresh=fresh,previous_closes=previous_closes,
                      strategy_account=account_context)
         risk['available_new_risk']=None
+        held = holding_codes(cfg)
+        risk['sizing'] = holding_reminders(held, risk['sizing'])
         # Sizing needs a valid account state, plus current quote for that particular watch.
-        visible_cfg={k:v for k,v in cfg.items() if k not in ('reconciled_trades','reconciled_cashflows','trade_reconciliation')}
-        result={'config':visible_cfg,'watchlist':watches,'risk':risk,'meta':metadata,
+        private_history = {'reconciled_trades', 'reconciled_cashflows', 'trade_reconciliation',
+                           'broker_snapshot_adoption', 'broker_snapshot_history', 'archived_trades',
+                           'trade_archive_anchor'}
+        visible_cfg={k:v for k,v in cfg.items() if k not in private_history}
+        result={'config':visible_cfg,'account_revision':revision,'watchlist':watches,'risk':risk,'meta':metadata,
                 'exit_suggestions':exit_suggestions(cfg),
                 'display_snapshot':load_display_snapshot(output/'last_account_snapshot.json',cfg),
                 'broker_snapshot':latest_broker_snapshot(output,cfg),
@@ -525,17 +560,46 @@ def create_app(folder:Path=ROOT):
                 'top':safe_csv(output/'verified_top.csv',30) if scan_ok else [],
                 'candidates':safe_csv(output/'market_candidates.csv',30) if scan_ok else [],
                 'sectors':safe_csv(output/'sector_rank.csv',25) if scan_ok else [],
-                'alerts':safe_csv(output/'alerts.csv',50) if scan_ok else [],
+                'alerts':holding_reminders(held, safe_csv(output/'alerts.csv',50)) if scan_ok else [],
                 'job':scan_job_state()}
         return jsonify(result)
+
+    @app.route('/api/v1-screen')
+    def v1_screen_api():
+        from v1_screen import build_screen
+
+        with WRITE_LOCK:
+            cfg = config()
+        clock = datetime.now(strategy.CST)
+        meta = strategy.read(output/'run_meta.json')
+        if not isinstance(meta,dict):
+            meta = {}
+        expected = strategy.latest_completed_day(output, clock)
+        running = scan_job_state()['running']
+        records, state = [], {}
+        screen_meta = meta.get('v1_screen') or {}
+        if (not running and strategy.enabled(cfg) and expected and meta.get('mode') == 'live'
+                and meta.get('scan_ok') is True and meta.get('verified_asof') == expected
+                and screen_meta.get('market_gate') == 'pass'):
+            codes = set(screen_meta.get('eligible_codes') or [])
+            if codes:
+                records = [row for row in safe_csv(output/'verified_top.csv',6500) if row.get('股票代码') in codes]
+            if any(cfg.get('trade_plans', {}).get(row.get('股票代码')) for row in records):
+                state = intraday_state().get_json()
+        return jsonify(build_screen(cfg, meta, records, state, expected_day=expected, now=clock, running=running))
 
     @app.route('/api/intraday')
     def intraday_state():
         """Show external polling worker state. Never claim it is a live exchange feed."""
+        with WRITE_LOCK:
+            current_cfg = config()
+        revision = json_hash(current_cfg)
         try:
             state=json.loads((output/'intraday_status.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):
             return jsonify(status='尚未启动盘中监控',stale=True,quotes=[],alerts=[],risk=None,
+                           account_revision=revision, broker_snapshot=latest_broker_snapshot(output,current_cfg),
+                           display_snapshot=load_display_snapshot(output/'last_account_snapshot.json',current_cfg),
                            warning='请在终端运行 intraday_monitor.py，或安装 macOS 登录任务')
         try:
             updated=datetime.fromisoformat(state.get('fetch_finished_at') or state['updated_at'])
@@ -546,10 +610,21 @@ def create_app(folder:Path=ROOT):
             state['stale']=bool(age>max_age)
         except (KeyError,TypeError,ValueError):
             state['stale']=True
+        reminder_lists = ('alerts', 'recent_alerts', 'trade_signals',
+                          'new_trade_signals', 'recent_trade_signals')
         # Polling results must match the account ledger used by the current webpage.
         # Editing a position or cash invalidates old P&L until a fresh poll finishes.
+        state['account_revision'] = revision
         try:
-            with WRITE_LOCK: current_cfg=config()
+            held = holding_codes(current_cfg)
+            for key in reminder_lists:
+                state[key] = holding_reminders(held, state.get(key, []))
+            if state.get('risk'):
+                state['risk']['sizing'] = holding_reminders(held, state['risk'].get('sizing', []))
+            if isinstance(state.get('t_observe'), dict):
+                for key in ('rows', 'signals'):
+                    t_data = state['t_observe']
+                    t_data[key] = holding_reminders(held, t_data.get(key, []))
             state['display_snapshot']=load_display_snapshot(output/'last_account_snapshot.json',current_cfg)
             state['broker_snapshot']=latest_broker_snapshot(output,current_cfg)
             state['exit_suggestions']=exit_suggestions(current_cfg)
@@ -567,7 +642,7 @@ def create_app(folder:Path=ROOT):
                 if (state.get('t_observe') or {}).get('ledger_revision')!=book.get('revision'):
                     for key in ('trade_signals','new_trade_signals'):
                         state[key]=[x for x in state.get(key,[]) if x.get('category')!='t']
-            if state.get('config_hash')!=json_hash(current_cfg):
+            if state.get('config_hash')!=revision:
                 state['config_mismatch']=True
                 state['stale']=True
                 state['status']='账户配置已改变，等待下一轮行情采集后重新计算；旧风险数值已停用'
@@ -577,6 +652,9 @@ def create_app(folder:Path=ROOT):
         except Exception as exc:
             state['stale']=True
             state['risk']=None
+            for key in reminder_lists:
+                state[key] = []
+            state.pop('t_observe', None)
             state['status']=f'无法验证账户配置：{type(exc).__name__}'
         if state['stale']:
             state['trade_signals']=[]
@@ -719,7 +797,8 @@ def create_app(folder:Path=ROOT):
                         and fresh(row.get('minute_source_at'),now) and fresh(row['minute_asof'],now,150)):
                     expired.add(row['code'])
                     payload['rows'][i]=paused_row(row, '个股报价或分钟数据已过期，等待重新核验')
-            signals=[s for s in payload.get('signals', []) if s.get('code') not in expired or s.get('ledger_notice')]
+            signals=[s for s in holding_reminders(set(current), payload.get('signals', []))
+                     if s.get('code') not in expired or s.get('ledger_notice')]
             payload['signals'] = apply_policy(output, cfg, signals, now=now)
             limited = {(s['code'], s['trigger']): s for s in payload['signals']
                        if s.get('validation_status') in ('pending', 'excluded')}
@@ -922,6 +1001,17 @@ def create_app(folder:Path=ROOT):
         return jsonify(rows=rows,source='公开行情持仓估算快照，每日最后一次记录；非券商净值，交易和现金变动会影响曲线连续性。',
                        count=len(rows))
 
+    @app.route('/api/market-maxims')
+    def market_maxims():
+        now = datetime.now(ZoneInfo('Asia/Shanghai'))
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(market_maxim_service.read(now, strategy.calendar_dates(output, now), cfg))
+
+    @app.route('/api/market-activity')
+    def market_activity():
+        return jsonify(market_activity_service.read(datetime.now(strategy.CST)))
+
     @app.route('/api/market-context')
     def market_context():
         """Read-only display; never claim a quote is exchange-realtime without a source timestamp."""
@@ -942,56 +1032,10 @@ def create_app(folder:Path=ROOT):
 
     @app.route('/api/daily-observe')
     def daily_observe():
-        """Independent, auto-refreshed daily research queue; never mutates user watchlist."""
-        with WRITE_LOCK: cfg=config()
-        out_mode='demo'
-        try:
-            meta=json.loads((output/'run_meta.json').read_text(encoding='utf-8'))
-            out_mode=meta.get('mode','demo')
-        except (OSError, ValueError):meta={}
-        if meta.get('scan_ok') is False:
-            reason=meta.get('failure') or '扫描失败'
-            return jsonify(shortlist=[],count=0,status=reason,mode=out_mode,asof=None,stale=True,
-                           blockers=[reason],source_errors=[reason],excluded=cfg.get('daily_excludes',[]))
-        expected=strategy.latest_completed_day(output)
-        excluded={str(x).zfill(6) for x in cfg.get('daily_excludes',[])}
-        if strategy.enabled(cfg):
-            from daily_observe import select_research
-
-            asof=meta.get('verified_asof') if out_mode=='live' and meta.get('scan_ok') is True else None
-            stale=not expected or asof!=expected
-            rows=select_research(safe_csv(output/'verified_top.csv',150),cfg,expected_day=expected) if not stale else []
-            watched={code_str(x['code']) for x in cfg.get('watchlist',[])}
-            for row in rows:
-                row['in_watchlist']=row['code'] in watched
-            message=('等待最近交易日的完整日线' if stale else
-                     '盘后研究推荐' if rows else '今天暂无符合趋势或放量转强条件的候选')
-            return jsonify(mode=out_mode,asof=asof,generated_at=meta.get('generated_at'),
-                           count=len(rows),shortlist=rows,stale=stale,status=message,excluded=sorted(excluded),
-                           strategy_version='1.0')
-        path=output/('daily_observe_demo.json' if out_mode=='demo' else 'daily_observe.json')
-        try:
-            data=json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return jsonify(shortlist=[],count=0,status='尚未生成每日观察榜，请执行盘后扫描',mode=out_mode,asof=None,stale=True)
-        asof=data.get('asof')
-        if not asof and not data.get('shortlist') and meta.get('scan_ok') is True:
-            asof=meta.get('verified_asof')
-        stale=not expected or asof!=expected or data.get('mode')!='live'
-        rows=[x.copy() for x in data.get('shortlist',[]) if x.get('code') not in excluded]
-        user_codes={code_str(x['code']) for x in cfg.get('watchlist',[])}
-        for item in rows:
-            item['in_watchlist']=item['code'] in user_codes
-            item['can_buy_now']=False
-            item['max_buy_shares']=None
-            item['risk_note']='历史日线候选；不等于实时买入信号'
-        status=('演示合成数据，禁止交易' if out_mode=='demo' else
-                '最近交易日日线技术观察，非实时买入推荐' if not stale else
-                '数据已过期或日期不一致，暂停作为今日候选')
-        return jsonify(mode=out_mode,asof=asof,generated_at=data.get('generated_at'),
-                       count=len(rows),shortlist=rows,stale=stale,status=status,
-                       excluded=sorted(excluded),disclaimer=data.get('disclaimer','仅供研究，非自动下单'),
-                       strategy_version=data.get('strategy_version'),blockers=data.get('blockers',[]),source_errors=data.get('source_errors',[]))
+        now = datetime.now(strategy.CST)
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(daily_observe_service.read(now, strategy.calendar_dates(output, now), cfg))
 
     @app.route('/close-review')
     def close_review_page():
@@ -1007,6 +1051,8 @@ def create_app(folder:Path=ROOT):
         with WRITE_LOCK:
             cfg = config()
             book = t_runtime.ledger(output, cfg, now=now)
+        held = holding_codes(cfg)
+        book = {**book, 'cycles': [row for row in book.get('cycles', []) if row.get('code') in held]}
         latest = strategy.latest_completed_day(output, now)
         days = set(review_days(output))
         days.update(row['date'] for row in book.get('cycles', []) if isinstance(row.get('date'), str))
@@ -1026,11 +1072,45 @@ def create_app(folder:Path=ROOT):
                            t_review={'summary': {'cycle_count': 0, 'net_status': 'no_samples'}, 'rows': [], 'notes': []})
         snapshot = load_display_snapshot(output/'last_account_snapshot.json', cfg)
         marks = load_marks(output, day, now, snapshot)
-        alerts = load_close_review(output, day, cfg.get('reconciled_trades', []), now=now)
+        alerts = load_close_review(output, day, cfg.get('reconciled_trades', []),
+                                   now=now, codes=held | {'PORT'} if held else held)
         t_review = build_t_close_review(book, day, marks, now=now)
-        status = ('读取到本地提醒或实际做 T 记录' if alerts['rows'] or t_review['rows'] else
-                  '该日暂无盘中提醒及实际做 T 记录')
+        status = ('已读取当前持仓的提醒及做 T 记录' if alerts['rows'] or t_review['rows'] else
+                  '当前持仓在该日暂无盘中提醒或做 T 记录')
         return jsonify(day=day, available_days=available[:90], status=status, alerts=alerts, t_review=t_review)
+
+    @app.route('/api/discipline-report')
+    def discipline_report_api():
+        from alert_journal import discipline_report
+        raw_days = request.args.get('days', '30')
+        try:
+            days = max(1, min(365, int(raw_days)))
+        except ValueError:
+            days = 30
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(discipline_report(output, cfg.get('reconciled_trades', []), days=days))
+
+    @app.route('/api/premarket-check')
+    def premarket_check_api():
+        from premarket_check import build_premarket_check
+        now = datetime.now(strategy.CST)
+        with WRITE_LOCK:
+            cfg = config()
+            book = t_runtime.ledger(output, cfg, now=now)
+        state = strategy.read(output / 'intraday_state.json', {})
+        return jsonify(build_premarket_check(output, cfg, state, book, now=now))
+
+    @app.route('/api/premarket-check/confirm-sellable', methods=['POST'])
+    def premarket_confirm_sellable_api():
+        from premarket_check import confirm_unchanged_sellable
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError('请提交待确认的老持仓代码列表')
+        with WRITE_LOCK:
+            cfg = config()
+            result = confirm_unchanged_sellable(output, cfg, body.get('codes') or [])
+        return jsonify(result)
 
     @app.route('/api/close-execution-review/<ident>', methods=['POST'])
     def save_close_execution_review(ident):
@@ -1042,7 +1122,7 @@ def create_app(folder:Path=ROOT):
         with WRITE_LOCK:
             cfg = config()
             result = record_close_review(output, ident, body.get('day'), body.get('outcome'), body.get('reason'),
-                                         cfg.get('reconciled_trades', []))
+                                         cfg.get('reconciled_trades', []), codes=holding_codes(cfg))
         return jsonify(ok=True, review=result, message='复盘标记已更新')
 
     @app.route('/api/close-review')
@@ -1058,17 +1138,13 @@ def create_app(folder:Path=ROOT):
             snapshot = confirmed
         clock = datetime.now(strategy.CST)
         expected = strategy.latest_completed_day(output, clock)
-        quote_cfg = {'positions': (snapshot or {}).get('positions') or cfg.get('positions', [])}
+        positions = (snapshot if snapshot is not None else cfg).get('positions', [])
+        quote_cfg = {'positions': [row for row in positions if row.get('quantity', 0) > 0]}
         feed, errors = snapshot_selected_tencent(quote_cfg, include_watch=False, deadline_seconds=7.5)
         quotes = {}
         for (kind, code), quote in feed.items():
             quotes[code] = {'price': quote[0], 'name': quote[1], 'previous_close': quote[2],
                             'source_timestamp': quote[3]}
-        daily = strategy.read(output/'daily_observe.json')
-        scan_meta = strategy.read(output/'run_meta.json')
-        candidates = []
-        if expected and daily.get('mode')=='live' and daily.get('asof')==expected and scan_meta.get('scan_ok', True):
-            candidates = [row for row in daily.get('shortlist', []) if row.get('asof')==expected]
         complete_codes = {str(x.get('code')).zfill(6) for x in (snapshot or {}).get('positions', [])}
         def closing_stamp(value):
             stamp=parse_provider_time(value)
@@ -1083,7 +1159,7 @@ def create_app(folder:Path=ROOT):
         data_verified = bool(snapshot and expected and not errors)
         known_stamps=[stamp for stamp in stamps if stamp is not None]
         asof = min(known_stamps).isoformat() if known_stamps else None
-        return jsonify(build_close_review(cfg, snapshot, quotes, candidates,
+        return jsonify(build_close_review(cfg, snapshot, quotes,
                                           asof=asof, data_verified=data_verified,
                                           quote_errors=errors, fee_model=fee_book.get('fee_model'),
                                           fee_samples=fee_samples))
@@ -1255,6 +1331,8 @@ def create_app(folder:Path=ROOT):
     def run_scan(mode,top):
         try:
             args=[sys.executable,str(folder/'phase2.py'),'--mode',mode,'--top',str(top)]
+            if mode=='live':
+                args.append('--full-v1')
             result=subprocess.run(args,cwd=str(folder),capture_output=True,text=True,timeout=1800)
             code=result.returncode
             msg=((result.stderr if code else result.stdout) or '').strip()[-1200:]
@@ -1302,26 +1380,20 @@ def create_app(folder:Path=ROOT):
         asset_type=holding['type'] if holding else (watch or {}).get('type','stock')
         name=next((x['name'] for x in cfg.get('watchlist',[]) if x['code']==code),holding['name'] if holding else code)
         now_cn=datetime.now(ZoneInfo('Asia/Shanghai'))
-        window_start=now_cn.date()-timedelta(days=365)
+        window_start, cutoff=chan_window(now_cn)
         if mode=='demo':
             import numpy as np
             import pandas as pd
             rng=np.random.default_rng(int(code))
-            closes=12+pd.Series(rng.normal(0.03,0.2,520)).cumsum()
-            hist=pd.DataFrame({'date':pd.bdate_range(end=pd.Timestamp.today().normalize(),periods=520),
-                               'open':closes,'close':closes,'high':closes+0.25,'low':closes-0.25,'volume':rng.integers(50000,180000,520)})
+            days=pd.bdate_range(start=window_start,end=cutoff)
+            closes=12+pd.Series(rng.normal(0.03,0.2,len(days))).cumsum()
+            raw_history=pd.DataFrame({'date':days,'open':closes,'close':closes,
+                                      'high':closes+0.25,'low':closes-0.25,'volume':rng.integers(50000,180000,len(days))})
         else:
-            begin=window_start.strftime('%Y%m%d')
-            try:hist=history_by_asset(code,asset_type,begin)
+            try:raw_history=history_by_asset(code,asset_type,window_start.strftime('%Y%m%d'))
             except Exception as e:return jsonify(error=f'真实日线获取失败，不能使用演示价格代替：{type(e).__name__} {e}'),502
-        # Both a single chart and the batch holdings check use exactly one year.
-        # Enforce the bound even if a provider ignores its requested start date.
-        # Future bars and today's unfinished session never confirm a structure.
-        import pandas as pd
-        dates=pd.to_datetime(hist['date'],errors='coerce').dt.date
-        cutoff=now_cn.date() if now_cn.time()>=clock_time(15,5) else now_cn.date()-timedelta(days=1)
-        hist=hist.loc[dates.notna() & (dates>=window_start) & (dates<=cutoff)].copy().sort_values('date').reset_index(drop=True)
-        analysis_window={'label':'最近1年','start':window_start.isoformat(),'end':cutoff.isoformat(),
+        hist=limit_daily_window(raw_history,window_start,cutoff)
+        analysis_window={'label':CHAN_WINDOW_LABEL,'start':window_start.isoformat(),'end':cutoff.isoformat(),
                          'data_start':str(hist.iloc[0]['date'])[:10] if len(hist) else None,
                          'data_end':str(hist.iloc[-1]['date'])[:10] if len(hist) else None}
         chan=analyze_chan_history(hist)
@@ -1384,6 +1456,12 @@ def main():
     if args.open:
         threading.Timer(1.2,lambda:webbrowser.open('http://127.0.0.1:8765')).start()
     print('A股量化网页： http://127.0.0.1:8765 （仅在本机访问；关闭终端会停止网页服务）')
-    create_app().run(host='127.0.0.1',port=8765,debug=False,use_reloader=False,threaded=True)
+    activity = MarketActivity(ROOT / 'output')
+    app = create_app(market_activity_service=activity)
+    stop_activity = start_market_activity_worker(activity, ROOT / 'config.json')
+    try:
+        app.run(host='127.0.0.1',port=8765,debug=False,use_reloader=False,threaded=True)
+    finally:
+        stop_activity.set()
 
 if __name__=='__main__': main()

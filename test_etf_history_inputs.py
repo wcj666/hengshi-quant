@@ -1,12 +1,14 @@
 """Verify real-data preparation boundaries without network or account access."""
 from copy import deepcopy
 from datetime import datetime
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from asset_history import _TX_LEGACY_URL
 from etf_history_inputs import load_daily, parse_daily, refresh_daily
 
 
@@ -84,11 +86,14 @@ class DailyInputsTests(unittest.TestCase):
             with patch('etf_history_inputs._fetch', side_effect=lambda code, _: (payload(code), 'a'*64)):
                 got = refresh_daily(tmp, ('159971', '588170'), CALENDAR, now=early)
             self.assertEqual([bars[-1]['date'] for bars in got.values()], [PRIOR]*3)
+            old_cache = Path(tmp) / 'tencent_history_daily' / '159971.json'
+            evidence = json.loads(old_cache.read_text())
+            evidence['source_url'] = _TX_LEGACY_URL
+            old_cache.write_text(json.dumps(evidence))
             with patch('etf_history_inputs._fetch', side_effect=OSError('网络中断')):
                 failed = refresh_daily(tmp, ('159971', '588170'), CALENDAR, now=CLOCK)
             self.assertEqual(failed, got)
-            from json import loads
-            state = loads((Path(tmp) / 'tencent_history_daily' / 'status.json').read_text())
+            state = json.loads((Path(tmp) / 'tencent_history_daily' / 'status.json').read_text())
             self.assertEqual(set(state['errors']), {'159971', '588170', '000300'})
             with patch('etf_history_inputs._fetch', side_effect=lambda code, _: (payload(code), 'a'*64)):
                 closed = refresh_daily(tmp, ('159971', '588170'), CALENDAR, now=CLOCK)

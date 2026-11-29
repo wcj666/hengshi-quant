@@ -75,10 +75,23 @@ with TemporaryDirectory() as td:
   cycle2=mon.single_cycle(mode='live',interval=10)
   assert cycle2['actual_cycle_gap_seconds']==0.0
   realtime_feed={k:(v[0],v[1],v[2],datetime.now(timezone.utc).isoformat()) for k,v in feed.items()}
-  with patch.object(mon,'snapshot_selected_akshare',return_value=(realtime_feed,[])):
+  watch='600406'
+  realtime_feed[('stock',watch)]=(24.5,'国电南瑞',24.,now.isoformat())
+  old={'id':'watch-only','code':watch,'category':'add','trigger':'v1_entry'}
+  for name in ('history.jsonl','signal_history.jsonl'):
+   (out/name).write_text(json.dumps(old)+'\n',encoding='utf-8')
+  with patch.object(mon,'snapshot_selected_akshare',return_value=(realtime_feed,[])), \
+       patch.object(mon,'build_signals',return_value=[old]) as build:
    cycle3=mon.single_cycle(mode='live',interval=10)
   assert cycle3['quote_health']['provider_timestamps_verified'] is True
   assert cycle3['quote_health']['block_trade_signals'] is False
+  signal_cfg,signal_quotes,_=build.call_args.args
+  assert signal_cfg['watchlist']==[] and watch not in signal_quotes
+  assert any(q['code']==watch and q['price']==24.5 for q in cycle3['quotes'])
+  assert cycle3['trade_signals']==[] and cycle3['new_trade_signals']==[]
+  assert not any(row['code']==watch for row in cycle3['recent_alerts'])
+  assert cycle3['recent_trade_signals']==[]
+  assert (out/'signal_history.jsonl').read_text(encoding='utf-8').strip()==json.dumps(old)
 
 js=(root/'static/dashboard.js').read_text(encoding='utf-8')
 assert 'block_trade_signals' in js and '参考估算·暂停新增' in js

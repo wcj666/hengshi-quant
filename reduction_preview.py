@@ -3,10 +3,14 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from action_center import CN, fresh, market_status, number, positive
-from close_review import EXIT_LABELS, reduction_draft
+from close_review import EXIT_LABELS, draft_after_costs
 from quote_health import parse_provider_time
+from sell_execution import (
+    apply_sell_costs, current_sell_inventory, estimate_sell, latest_fill_times,
+    sell_lot, sell_quantity, sell_quote_blocker,
+)
 from strategy_v1 import strategy_prefs
-from t_costs import cash_impact, decimal, money
+from t_costs import decimal, money
 from trade_reconciliation import matches_receipt
 
 ZERO = Decimal(0)
@@ -41,29 +45,19 @@ def quote_context(state, holdings, now, completed_day):
 
 def inventory_evidence(holdings, cfg, book, receipt, now):
     """Use the newest same-day evidence, never promote a prior-day count."""
-    latest_fills = {}
-    for fill in cfg.get('reconciled_trades', []):
-        stamp = parse_provider_time(fill.get('executed_at'))
-        code = str(fill.get('code'))
-        if stamp and (code not in latest_fills or stamp > latest_fills[code]):
-            latest_fills[code] = stamp
+    latest_fills = latest_fill_times(cfg.get('reconciled_trades', []))
     receipt_at = parse_provider_time(receipt.get('broker_asof'))
+    evidence_since = parse_provider_time(book.get('availability_verified_since'))
     evidence = {}
     for code, position in holdings.items():
-        held = position['quantity']
         manual = (book.get('availability') or {}).get(code, {})
         checked = (receipt.get('positions') or {}).get(code, {})
-        options = [
-            (parse_provider_time(manual.get('confirmed_at')), manual.get('date'),
-             manual.get('base_quantity'), manual.get('available_quantity')),
-            (receipt_at, receipt_at.astimezone(CN).date().isoformat() if receipt_at else None,
-             checked.get('quantity'), checked.get('available_quantity')),
-        ]
-        verified = [(stamp, available) for stamp, day, quantity, available in options
-                    if stamp and stamp <= now and day == now.date().isoformat()
-                    and stamp.astimezone(CN).date() == now.date() and quantity == held
-                    and type(available) is int and 0 <= available <= held
-                    and (code not in latest_fills or stamp >= latest_fills[code])]
+        receipt_inventory = {'confirmed_at': receipt.get('broker_asof'),
+                             'date': receipt_at.astimezone(CN).date().isoformat() if receipt_at else None,
+                             'base_quantity': checked.get('quantity'), 'available_quantity': checked.get('available_quantity')}
+        verified = [candidate for options in (manual, receipt_inventory)
+                    if (candidate := current_sell_inventory(position, options, now, last_fill=latest_fills.get(code)))
+                    and (evidence_since is None or candidate[0] >= evidence_since)]
         if verified:
             evidence[code] = max(verified, key=lambda item: item[0])
     return evidence
@@ -90,7 +84,7 @@ def preview_calculation(rows, quantities, cash, settings, book, pause, mode, *, 
             preview['errors'].append(f'{code} 不在当前持仓中')
         elif type(amount) is not int or not 0 <= amount <= row['quantity']:
             preview['errors'].append(f'{row["name"]}卖出数量须为非负整数且不超过持仓')
-        elif amount % row['lot'] and amount != row['quantity']:
+        elif amount != sell_quantity(amount, row['quantity'], row['quantity'], row['kind']):
             preview['errors'].append(f'{row["name"]}部分卖出按 {row["lot"]} 单位取整，清仓可输入全部持有量')
     if preview['errors']:
         return preview
@@ -105,8 +99,8 @@ def preview_calculation(rows, quantities, cash, settings, book, pause, mode, *, 
         quantity = quantities.get(code, 0)
         remaining = held - quantity
         before, gross, after = (price * count for count in (held, quantity, remaining))
-        impact = cash_impact(row['kind'], 'sell', float(gross), settings['fee_reserve'],
-                             book.get('fee_model') or {}, book.get('fee_samples') or [])
+        impact = estimate_sell(row['kind'], price, quantity, settings['fee_reserve'],
+                               book.get('fee_model'), book.get('fee_samples') or ())
         fee = decimal(impact['reserved_cost'])
         if quantity:
             if gross < fee:
@@ -137,7 +131,7 @@ def preview_calculation(rows, quantities, cash, settings, book, pause, mode, *, 
     estimated_equity = conservative_equity + safety_reserve if fees_known else None
     # Earmarked cash is still an account asset. It affects spending capacity,
     # never the estimated net asset value when brokerage costs are known.
-    limit_equity = estimated_equity if estimated_equity is not None else conservative_equity
+    limit_equity = decimal(apply_sell_costs(equity_before, estimated_fees if fees_known else None, total_fee))
     if equity_before <= 0 or limit_equity <= 0:
         preview['errors'].append('扣费后的账户总资产不足，无法计算仓位比例')
     if preview['errors']:
@@ -219,10 +213,8 @@ def build_reduction_preview(cfg, state, book, quantities, *, now=None, completed
             eligibility = '收盘参考，可卖数量待下一交易时段核对'
         elif mode == 'unavailable':
             eligibility = '等待完整行情和账户核验'
-        elif q.get('at_limit_down') is True:
-            eligibility = '触及跌停，成交条件待券商核实'
-        elif q.get('limit_status_verified') is not True:
-            eligibility = '涨跌停状态待核验'
+        elif blocker := sell_quote_blocker(q):
+            eligibility = blocker
         elif available is None:
             eligibility = '今日券商可卖数量未核对'
         elif available == 0:
@@ -233,7 +225,7 @@ def build_reduction_preview(cfg, state, book, quantities, *, now=None, completed
         review = q.get('strategy_exit') or {}
         fixed = review if review.get('trigger') in EXIT_LABELS and type(review.get('quantity')) is int else {}
         rows.append(dict(code=code, name=position.get('name', code), kind=kind, quantity=held,
-                         lot=10 if kind == 'convertible' else 100, max_quantity=held if not pause else None,
+                         lot=sell_lot(kind), max_quantity=held if not pause else None,
                          available_quantity=available, available_asof=checked_at.isoformat() if checked_at else None,
                          sellable=available if eligibility == '可卖数量已核对' else 0,
                          eligibility=eligibility, price=price, value=money(decimal(price) * held) if price else None,
@@ -243,7 +235,8 @@ def build_reduction_preview(cfg, state, book, quantities, *, now=None, completed
     equity = (cash + frozen_cash + sum(row['value'] for row in rows)) if not pause else None
     for row in rows:
         row['weight_pct'] = money(row['value'] * 100 / equity) if equity else None
-    draft_quantities, reasons = reduction_draft(rows, equity, settings) if equity and rows else ({}, {})
+    draft_quantities, reasons = (draft_after_costs(rows, equity, settings, book.get('fee_model'),
+                                book.get('fee_samples') or ()) if equity and rows else ({}, {}))
     draft = dict(quantities=draft_quantities, reasons={code: '；'.join(dict.fromkeys(items)) for code, items in reasons.items()},
                  status='按既有仓位上限生成，可自行调整' if draft_quantities else '暂无仓位规则草案')
     preview = preview_calculation(rows, quantities, cash, settings, book, pause, mode,

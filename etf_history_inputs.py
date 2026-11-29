@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from asset_history import _TX_URL, _tx_symbol
+from asset_history import _TX_LEGACY_URL, _TX_URL, _tx_symbol
 from strategy_runtime import read, write
 
 
@@ -165,7 +165,7 @@ def _cache_path(output, code):
 def _cached_bars(output, code, days):
     cached = read(_cache_path(output, code))
     if (not isinstance(cached, dict) or cached.get('version') != 1 or cached.get('code') != code
-            or cached.get('source_url') != _TX_URL or cached.get('price_basis') != 'raw'
+            or cached.get('source_url') not in (_TX_URL, _TX_LEGACY_URL) or cached.get('price_basis') != 'raw'
             or not isinstance(cached.get('bars'), list)):
         return []
     wanted = set(days)

@@ -6,7 +6,7 @@
   <link rel="icon" href="/static/hengshi-logo.svg">
   <meta name="csrf-token" content="{{ csrf }}">
   <link rel="stylesheet" href="/static/close_review.css?v=2">
-  <script src="/static/close_review.js?v=2" defer></script>
+  <script src="/static/close_review.js?v=4" defer></script>
   <script src="/static/close_execution_review.js?v=1" defer></script>
   {% include '_live_reminder_assets.html' %}
 </head>
@@ -19,7 +19,7 @@
     <div class="execution-heading">
       <div>
         <h2 id="execution-review-title">盘中提醒逐条复盘</h2>
-        <p>按提醒核对实际成交、主动跳过、错过和失效的原因。</p>
+        <p>按当前持仓核对实际成交、主动跳过、错过和失效的原因。</p>
       </div>
       <div class="execution-controls">
         <label>复盘日期 <input type="date" id="execution-review-date"></label>
@@ -51,29 +51,33 @@
     </div>
     <ul id="execution-t-notes" class="execution-t-notes"></ul>
   </section>
+  <section class="panel execution-panel" id="discipline-panel" aria-labelledby="discipline-title">
+    <div class="execution-head">
+      <div>
+        <h2 id="discipline-title">近 30 日执行纪律与行为滑点体检</h2>
+        <p class="execution-sub">统计盘中有效提醒的实际执行率、犹豫/追高产生的行为滑点，以及守纪与违纪交易盈亏对比。</p>
+      </div>
+    </div>
+    <dl id="discipline-summary" class="execution-t-metrics" hidden></dl>
+    <p id="discipline-note" class="execution-status">正在统计近 30 日纪律记录…</p>
+  </section>
   <p id="status" class="status" role="status">正在读取收盘复盘…</p>
   <p id="source" class="source">—</p>
   <div id="review-results" hidden>
   <section class="metrics">
     <article><span>估算总资产</span><strong id="equity">—</strong><small id="exposure">—</small></article>
     <article><span>券商可用资金</span><strong id="cash">—</strong><small id="withdrawable">—</small></article>
-    <article><span>可卖部分预计净回款</span><strong id="proceeds">—</strong><small id="after-sales">—</small><small id="buy-budget">—</small></article>
+    <article><span>次日卖出预计净回款</span><strong id="proceeds">—</strong><small id="after-sales">—</small></article>
     <article><span>建议现金预留</span><strong id="reserve">—</strong><small id="count">—</small></article>
   </section>
-  <section class="panel"><h2>卖出计划</h2><p>固定止损与止盈先复核，再考虑持仓数量、单只、行业及总仓上限。数量受已确认可卖数量约束。</p>
+  <section class="panel"><h2>下一交易日卖出计划</h2><p>预计可卖按收盘持仓数量计算。优先复核固定止损与止盈，再按持仓数量、单只、行业及总仓上限安排减仓。</p>
     <div class="scroll"><table><thead><tr><th>证券</th><th>数量</th><th>参考价</th><th>估算金额</th><th>理由</th></tr></thead><tbody id="sells"><tr><td colspan="5">—</td></tr></tbody></table></div>
-  </section>
-  <section class="panel"><h2>待确认可卖</h2><p>这部分仍需核对券商实际可卖数量。达到固定退出条件的持仓会保留触发原因。</p>
-    <div class="scroll"><table><thead><tr><th>证券</th><th>待卖数量</th><th>当前可卖</th><th>参考价</th><th>理由</th></tr></thead><tbody id="pending-sells"><tr><td colspan="5">—</td></tr></tbody></table></div>
   </section>
   <section class="panel"><h2>行业与主题敞口</h2>
     <p id="concentration-note">按持仓中已填写的行业和主题汇总。</p>
-    <div class="scroll"><table><thead><tr><th>分组</th><th>包含证券</th><th>当前市值</th><th>当前占净值</th><th>可卖部分成交后</th><th>全部计划成交后</th></tr></thead><tbody id="concentrations"><tr><td colspan="6">—</td></tr></tbody></table></div>
+    <div class="scroll"><table><thead><tr><th>分组</th><th>包含证券</th><th>当前市值</th><th>当前占净值</th><th>次日计划成交后</th></tr></thead><tbody id="concentrations"><tr><td colspan="5">—</td></tr></tbody></table></div>
   </section>
-  <section class="panel"><h2>次日买入观察</h2><p>候选价来自完整日线。买入股数由盘中 V1 按行情、账户和已保存计划核验。</p>
-    <div class="scroll"><table><thead><tr><th>证券</th><th>数量</th><th>触发 / 最高成交</th><th>止损 / 止盈</th><th>状态</th></tr></thead><tbody id="buys"><tr><td colspan="5">—</td></tr></tbody></table></div>
-  </section>
-  <section class="panel"><h2>持仓复盘</h2><div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 已确认可卖</th><th>收盘参考价</th><th>日涨跌</th><th>市值</th><th>固定退出</th></tr></thead><tbody id="positions"><tr><td colspan="6">—</td></tr></tbody></table></div></section>
+  <section class="panel"><h2>持仓复盘</h2><div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 次日预计可卖</th><th>收盘参考价</th><th>日涨跌</th><th>市值</th><th>固定退出</th></tr></thead><tbody id="positions"><tr><td colspan="6">—</td></tr></tbody></table></div></section>
   <section class="notes"><h2>执行规则</h2><ul id="notes"></ul></section>
   </div>
 </main></body></html>

@@ -32,11 +32,17 @@ def ledger(output,cfg,now=None):
     positions={str(p['code']):p for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0}
     # Reuse user-supplied, internally reconciled screenshots only on their own
     # trading date. This is inventory evidence, never a broker live connection.
-    from broker_snapshot import latest_broker_snapshot
+    from broker_snapshot import adopted_broker_snapshot, latest_broker_snapshot
     snapshot=latest_broker_snapshot(output,cfg)
     stamp=parse_provider_time((snapshot or {}).get('asof'))
+    adopted_at=parse_provider_time(adopted_broker_snapshot(cfg).get('asof'))
+    evidence_since=max((value for value in (stamp, adopted_at) if value is not None), default=None)
+    data['availability_verified_since'] = evidence_since.isoformat() if evidence_since else None
     data['availability']={code:row for code,row in data['availability'].items()
-                          if code in positions and row.get('source')!='broker_screenshot'}
+                          if code in positions and row.get('source')!='broker_screenshot'
+                          and (not evidence_since or
+                               (parse_provider_time(row.get('confirmed_at')) or datetime.min.replace(tzinfo=CST))
+                               >= evidence_since)}
     if stamp and stamp.astimezone(CST).date()==now.astimezone(CST).date() and stamp<=now:
         for item in snapshot['positions']:
             code=item['code'];value=item.get('available_quantity')
@@ -54,6 +60,7 @@ def ledger(output,cfg,now=None):
     receipt = cfg.get('trade_reconciliation') or {}
     checked_at = parse_provider_time(receipt.get('broker_asof'))
     if (matches_receipt(cfg, receipt) and checked_at and checked_at <= now
+            and (evidence_since is None or checked_at >= evidence_since)
             and checked_at.astimezone(CST).date() == now.astimezone(CST).date()):
         for code, checked in receipt.get('positions', {}).items():
             p = positions.get(code)

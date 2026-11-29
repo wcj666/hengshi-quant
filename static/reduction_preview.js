@@ -311,16 +311,16 @@
       for (const [code, entry] of tableRows) renderPick(entry, code);
       changedDraft();
     });
-    setInterval(() => {
-      if (!document.hidden && !inFlight && timer === null) schedule();
-    }, 10000);
-    setInterval(checkExpiry, 1000);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
+    const section = document.getElementById('reduction-preview');
+    function refreshVisible() {
       checkExpiry();
-      if (!inFlight && timer === null) schedule();
-    });
-    schedule();
+      if (!document.hidden && !section.hidden && !inFlight && timer === null) schedule();
+    }
+    new MutationObserver(refreshVisible).observe(section, {attributes: true, attributeFilter: ['hidden']});
+    setInterval(refreshVisible, 10000);
+    setInterval(checkExpiry, 1000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    refreshVisible();
   }
 
   document.addEventListener('DOMContentLoaded', init);

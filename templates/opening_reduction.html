@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>开盘减仓计划 · 衡势</title>
+  <link rel="icon" href="/static/hengshi-logo.svg">
+  <link rel="stylesheet" href="/static/v1_backtest.css">
+  <link rel="stylesheet" href="/static/trade_reconcile.css">
+  <script src="/static/opening_reduction.js" defer></script>
+</head>
+<body>
+<main class="page">
+  <header class="topbar">
+    <div class="title-group">
+      <img src="/static/hengshi-logo.svg" alt="" width="48" height="48">
+      <div><a class="back-link" href="/#overview">← 衡势研究台</a><h1>开盘减仓计划</h1></div>
+    </div>
+    <a href="/opening-reduction">刷新测算</a>
+  </header>
+  {% if not plan %}
+  <p class="status">暂无开盘减仓计划。</p>
+  {% else %}
+  <p class="status" role="status">{{ plan.date }} · 总仓位目标 {{ plan.target_pct }}% · {{ view.message }}</p>
+  {% if view.status == 'ready' %}
+  <dl class="metrics">
+    <div><dt>测算前仓位</dt><dd class="metric-value">{{ '%.2f'|format(view.current_pct) }}%</dd></div>
+    <div><dt>预计卖后仓位</dt><dd class="metric-value">{{ '%.2f'|format(view.after_pct) }}%</dd></div>
+    <div><dt>整户估值</dt><dd class="metric-value">¥{{ '{:,.2f}'.format(view.equity) }}</dd></div>
+    <div><dt>报价时间（北京）</dt><dd class="metric-value">{{ view.quote_at_label }}</dd></div>
+  </dl>
+  <section class="panel" aria-label="减仓顺序与份数">
+    <div class="section-head"><div><h2>减仓顺序与份数</h2><p>按报价估算，未计费用。成交后更新台账再看剩余目标。</p></div></div>
+    {% if view.stale %}<p class="status warn">这是最近一次测算。价格已过核验时限，请等待新报价再使用。</p>{% endif %}
+    {% if view.limit_down %}<p class="status warn">{{ view.limit_down|join('、') }} 触及跌停，券商可卖量和实际成交能力须分别核对。</p>{% endif %}
+    <div class="table-wrap">
+      <table><thead><tr><th>顺序</th><th>证券</th><th>参考价</th><th>券商可卖</th><th>拟减份数</th><th>预计回款</th></tr></thead>
+        <tbody>{% for leg in view.legs %}<tr>
+          <td>{{ loop.index if leg.quantity else '—' }}</td><td>{{ leg.name }}</td>
+          <td>{{ '%.3f'|format(leg.price) if leg.price else '—' }}</td>
+          <td>{{ '{:,}'.format(leg.available) }}</td><td><strong>{{ '{:,}'.format(leg.quantity) }}</strong></td>
+          <td>¥{{ '{:,.2f}'.format(leg.proceeds) }}</td>
+        </tr>{% endfor %}</tbody>
+      </table>
+    </div>
+    <p class="subtle">{{ view.quote_source }}。单只仓位上限按后续计划另行复核。</p>
+  </section>
+  {% endif %}
+  {% if view.is_today and view.holdings %}
+  <section class="panel" aria-label="确认券商可卖量">
+    <div class="section-head"><div><h2>录入今日券商可卖量</h2><p>在国金证券持仓页查看「可用」列。余额或持仓变动后，先更新本地台账。</p></div>
+      <a href="/trade-reconcile">成交对账</a></div>
+    <form id="opening-inventory-form">
+      <div class="form-grid">
+      {% for row in view.holdings %}
+        <label>{{ row.name }}（持仓 {{ '{:,}'.format(row.quantity) }} 份）
+          <input class="opening-quantity" data-code="{{ row.code }}" type="number" min="0" max="{{ row.quantity }}" step="1" required
+                 value="{{ row.available if row.available is defined and row.available is not none else '' }}">
+        </label>
+      {% endfor %}
+      </div>
+      <label><span><input type="checkbox" required> 我已核对券商当前显示的可卖量</span></label>
+      <button type="submit">保存并等待重算</button>
+      <p id="opening-inventory-status" role="status"></p>
+    </form>
+  </section>
+  {% endif %}
+  <section class="panel"><h2>减仓当天</h2><p>成交后先保留卖出资金。总仓位降至目标后，新增仓位留到下一次复盘再决定。</p></section>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest,json
 from unittest.mock import patch
-from action_center import build_actions,allowed_signals
+from action_center import build_actions,allowed_signals,holding_reminders
 from web_dashboard import create_app,CSRF
 from portfolio_test_fixture import account_fixture
 
@@ -13,12 +13,34 @@ class ActionTests(unittest.TestCase):
  def setUp(self):
   self.now=datetime(2026,11,16,10,30,tzinfo=ZoneInfo('Asia/Shanghai'))
   self.cfg=account_fixture();self.cfg['positions']=[{'code':'159971','type':'etf','name':'测试ETF','quantity':1000,'cost':1.,'baseline_price':1.}];self.cfg['cash']=1000
-  self.book={'availability':{'159971':{'date':'2026-11-16','base_quantity':1000,'available_quantity':300}},'cycles':[]}
-  self.state={'mode':'live','market_session':True,'calendar_ok':True,'stale':False,'fetch_finished_at':self.now.isoformat(),'risk':{'valid':True,'equity':2000},'quote_health':{'all_held_usable':True,'block_trade_signals':False},'quotes':[{'code':'159971','price':1.,'source_timestamp':self.now.isoformat()}],'trade_signals':[{'id':'a'*20,'code':'159971','category':'reduce','shares':1000,'reason':'触发固定止损','level':1.,'trigger':'stop'}]}
+  self.book={'availability':{'159971':{'date':'2026-11-16','base_quantity':1000,'available_quantity':300,
+                                       'confirmed_at':self.now.isoformat()}},'cycles':[]}
+  self.state={'mode':'live','market_session':True,'calendar_ok':True,'stale':False,'fetch_finished_at':self.now.isoformat(),'risk':{'valid':True,'equity':2000},'quote_health':{'all_held_usable':True,'block_trade_signals':False},'quotes':[{'code':'159971','price':1.,'source_timestamp':self.now.isoformat(),'limit_status_verified':True,'at_limit_down':False}],'trade_signals':[{'id':'a'*20,'code':'159971','category':'reduce','shares':1000,'reason':'触发固定止损','level':1.,'trigger':'stop'}]}
  def run_action(self):return build_actions(self.cfg,self.state,self.book,now=self.now)
  def test_sell_quantity_capped_and_cash_conservative(self):
   d=self.run_action();c=d['cards'][0]
   self.assertTrue(d['valid']);self.assertEqual(c['quantity'],300);self.assertEqual(c['cash_after'],1280)
+ def test_quote_limits_block_sell_quantity_but_keep_trigger_visible(self):
+  quote=self.state['quotes'][0]
+  for verified,down,message in ((True,True,'触及跌停'),(False,False,'涨跌停状态待核验')):
+   with self.subTest(message=message):
+    quote.update(limit_status_verified=verified,at_limit_down=down)
+    card=self.run_action()['cards'][0]
+    self.assertEqual(card['state'],'wait')
+    self.assertIsNone(card['quantity'])
+    self.assertIsNone(card['side'])
+    self.assertEqual(card['alert_id'],'a'*20)
+    self.assertTrue(any(message in text for text in card['blockers']))
+ def test_sell_quantity_rounds_partial_lots_and_allows_full_odd_exit(self):
+  holding=self.cfg['positions'][0]
+  inventory=self.book['availability']['159971']
+  holding['quantity']=155
+  inventory.update(base_quantity=155,available_quantity=150)
+  self.assertEqual(self.run_action()['cards'][0]['quantity'],100)
+  holding['type']='convertible'
+  self.assertEqual(self.run_action()['cards'][0]['quantity'],150)
+  inventory['available_quantity']=155
+  self.assertEqual(self.run_action()['cards'][0]['quantity'],155)
  def test_stale_quotes_and_inventory_do_not_offer_sizes(self):
   self.book['availability']['159971']['date']='2026-11-13'
   self.assertIsNone(self.run_action()['cards'][0]['quantity'])
@@ -29,24 +51,24 @@ class ActionTests(unittest.TestCase):
   self.assertIsNone(self.run_action()['cards'][0]['quantity'])
  def test_no_signal_is_wait_not_recommendation(self):
   self.state['trade_signals']=[];self.assertEqual(self.run_action()['cards'][0]['state'],'wait')
- def test_waiting_entry_shows_distance_and_ceiling_and_drops_outside_signal(self):
+ def test_watch_only_entry_and_sold_out_security_are_omitted(self):
   code='588170'
   self.cfg['watchlist']=[{'code':code,'name':'观察ETF','type':'etf'}]
   self.cfg['trade_plans']={code:{'strategy_version':'1.0','trigger_price':.700,'entry_price':.710,'valid_on':str(self.now.date())}}
-  quote={'code':code,'price':.690,'open':.685,'source_timestamp':self.now.isoformat()}
-  self.state['quotes'].append(quote)
-  self.state['trade_signals']=[{'id':'entry','code':code,'category':'add','trigger':'v1_entry','level':.700,'shares':100}]
-  def card():return self.run_action()['cards'][1]
-  self.assertEqual(card()['thresholds'][0]['distance'],.010)
-  self.assertEqual(card()['thresholds'][0]['max_price'],.710)
-  self.assertIsNone(card()['quantity'])
-  quote['price']=.705
-  self.assertEqual(card()['quantity'],100)
-  quote['price']=.711
-  self.assertIsNone(card()['quantity'])
-  self.assertIsNone(card()['alert_id'])
-  quote.update(price=.705,open=.711)
-  self.assertIsNone(card()['quantity'])
+  self.state['quotes'].append({'code':code,'price':.705,'open':.685,'source_timestamp':self.now.isoformat()})
+  self.state['trade_signals'].append({'id':'entry','code':code,'category':'add','trigger':'v1_entry','level':.700,'shares':100})
+  d=self.run_action()
+  self.assertEqual([row['code'] for row in d['cards']],['159971'])
+  self.assertEqual([row['code'] for row in d['signals']],['159971'])
+  self.cfg['positions'][0]['quantity']=0
+  d=self.run_action()
+  self.assertEqual(d['cards'],[])
+  self.assertEqual(d['signals'],[])
+ def test_switch_review_requires_both_positions(self):
+  signals=[{'code':'159971','category':'switch','trigger':'compare_588170'}, {'code':'PORT','category':'reduce'}]
+  self.assertEqual(holding_reminders({'159971'},signals),signals[1:])
+  self.assertEqual(holding_reminders({'159971','588170'},signals),signals)
+  self.assertEqual(holding_reminders(set(),signals),[])
  def test_t_cap_expires_with_minutes_while_actual_remaining_is_preserved(self):
   code='159971'
   self.book.update(revision='new',cycles=[{'code':code,'status':'open','sell_price':1.1,'unbought_quantity':120}])

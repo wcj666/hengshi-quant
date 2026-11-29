@@ -1,7 +1,8 @@
-"""Read validated, user-supplied broker screenshots for historical display only."""
+"""Find validated broker screenshots that match the current account ledger."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -46,6 +47,49 @@ def _holding(row):
     return code, kind, quantity, cost
 
 
+def adopted_broker_snapshot(cfg):
+    adoption = cfg.get('broker_snapshot_adoption')
+    snapshot = adoption.get('snapshot') if isinstance(adoption, dict) else None
+    return snapshot if isinstance(snapshot, dict) else {}
+
+
+def _matches_holdings(snapshot, expected, cash, frozen):
+    actual_cash = _number(snapshot['available_cash'])
+    actual_frozen = _number(snapshot.get('frozen_cash', 0))
+    market_total = _number(snapshot['total_market_value'])
+    assets = _number(snapshot['total_assets'])
+    if (actual_cash < 0 or actual_frozen < 0 or market_total < 0 or assets <= 0
+            or abs(actual_cash - cash) > 1e-8 or abs(actual_frozen - frozen) > 1e-8):
+        return False
+    positions = snapshot['positions']
+    if not isinstance(positions, list) or len(positions) != len(expected):
+        return False
+    seen = set()
+    values = []
+    for row in positions:
+        code, kind, quantity, cost = _holding(row)
+        if code in seen or code not in expected or quantity <= 0:
+            return False
+        wanted_kind, wanted_quantity, wanted_cost = expected[code]
+        if kind != wanted_kind or quantity != wanted_quantity or abs(cost - wanted_cost) > 1e-8:
+            return False
+        price = _number(row['screenshot_price'])
+        value = _number(row['market_value'])
+        if price <= 0 or value < 0 or abs(price * quantity - value) > .011:
+            return False
+        seen.add(code)
+        values.append(value)
+    return (seen == set(expected) and abs(math.fsum(values) - market_total) <= .011
+            and abs(market_total + actual_cash + actual_frozen - assets) <= .011)
+
+
+def _read_snapshot(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
 def latest_broker_snapshot(output, cfg):
     """Return the newest internally consistent screenshot matching this ledger.
 
@@ -72,44 +116,17 @@ def latest_broker_snapshot(output, cfg):
         return None
 
     now = datetime.now(timezone.utc)
-    for path in files:
+    latest, latest_at = None, None
+    candidates = chain((adopted_broker_snapshot(cfg),), map(_read_snapshot, files))
+    for snapshot in candidates:
         try:
-            snapshot = json.loads(path.read_text(encoding='utf-8'))
             if not isinstance(snapshot, dict) or not _finite_fields(snapshot):
                 continue
             asof = datetime.fromisoformat(snapshot['asof'].replace('Z', '+00:00'))
             if asof.tzinfo is None or asof.utcoffset() is None or asof > now:
                 continue
-            actual_cash = _number(snapshot['available_cash'])
-            actual_frozen = _number(snapshot.get('frozen_cash', 0))
-            market_total = _number(snapshot['total_market_value'])
-            assets = _number(snapshot['total_assets'])
-            if (actual_cash < 0 or actual_frozen < 0 or market_total < 0 or assets <= 0
-                    or abs(actual_cash - cash) > 1e-8 or abs(actual_frozen - frozen) > 1e-8):
-                continue
-            positions = snapshot['positions']
-            if not isinstance(positions, list) or len(positions) != len(expected):
-                continue
-            seen = set()
-            values = []
-            for row in positions:
-                code, kind, quantity, cost = _holding(row)
-                if code in seen or code not in expected or quantity <= 0:
-                    raise ValueError('holding mismatch')
-                wanted_kind, wanted_quantity, wanted_cost = expected[code]
-                if (kind != wanted_kind or quantity != wanted_quantity
-                        or abs(cost - wanted_cost) > 1e-8):
-                    raise ValueError('holding mismatch')
-                price = _number(row['screenshot_price'])
-                value = _number(row['market_value'])
-                if price <= 0 or value < 0 or abs(price * quantity - value) > .011:
-                    raise ValueError('position market value mismatch')
-                seen.add(code)
-                values.append(value)
-            if (seen != set(expected) or abs(math.fsum(values) - market_total) > .011
-                    or abs(market_total + actual_cash + actual_frozen - assets) > .011):
-                continue
-            return snapshot
+            if (latest_at is None or asof > latest_at) and _matches_holdings(snapshot, expected, cash, frozen):
+                latest, latest_at = snapshot, asof
         except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
             continue
-    return None
+    return latest

@@ -328,8 +328,35 @@
     refresh();
   }
 
+  async function refreshDiscipline() {
+    const dl = byId('discipline-summary');
+    const note = byId('discipline-note');
+    if (!dl || !note) return;
+    try {
+      const data = await read('/api/discipline-report?days=30');
+      const items = [
+        ['有效交易提醒', number(data.actionable_alerts) + ' 次'],
+        ['实际执行率', data.execution_rate_pct == null ? '—' : data.execution_rate_pct.toFixed(1) + '%'],
+        ['累计行为滑点', amount(data.behavioral_slippage_amount, true)],
+        ['单笔平均不利滑点', data.avg_behavioral_slippage_pct == null ? '—' : data.avg_behavioral_slippage_pct.toFixed(2) + '%'],
+        ['守纪交易盈亏', (data.rule_adherence?.compliant?.count || 0) + ' 笔 · ' + amount(data.rule_adherence?.compliant?.net_pnl ?? 0, true)],
+        ['违纪交易盈亏', (data.rule_adherence?.violated?.count || 0) + ' 笔 · ' + amount(data.rule_adherence?.violated?.net_pnl ?? 0, true)],
+      ];
+      dl.replaceChildren(...items.map(([label, text]) => {
+        const box = el('div');
+        box.append(el('dt', label), el('dd', text));
+        return box;
+      }));
+      dl.hidden = false;
+      note.textContent = data.note || '';
+    } catch {
+      note.textContent = '暂无近 30 日纪律统计记录。';
+    }
+  }
+
   dateField.addEventListener('change', () => choose(dateField.value));
   historyField.addEventListener('change', () => choose(historyField.value));
-  byId('execution-review-refresh').addEventListener('click', () => { feedback(''); refresh(); });
+  byId('execution-review-refresh').addEventListener('click', () => { feedback(''); refresh(); refreshDiscipline(); });
   refresh();
+  refreshDiscipline();
 })();

@@ -14,6 +14,7 @@ const quantity = value => value == null ? '—' : value + ' 股/份';
 let busy = false, audio = null, sound = false, preferencesDirty = false, loadedPrefs = false;
 let current = null, generation = 0, desktopTest = '';
 let token = document.querySelector?.('meta[name="csrf-token"]')?.content || '';
+let heldBottomAlerts = [], marketBottomAlert = null;
 const notices = new Map();
 try {
   for (const [key, value] of JSON.parse(localStorage.getItem('hengshi_strong_alert_counts') || '[]')) notices.set(key, value);
@@ -61,11 +62,8 @@ function beep() {
 function resetAlerts(message) {
   current = null;
   node('strong-alerts')?.replaceChildren();
-  const bottom = node('action-bottom-alert');
-  if (bottom) {
-    bottom.replaceChildren();
-    bottom.hidden = true;
-  }
+  heldBottomAlerts = [];
+  drawBottom();
   if (node('action-status')) node('action-status').textContent = message;
   if (node('action-cards')) node('action-cards').innerHTML = '<p class="tip">实时行动卡已撤销，恢复数据后重新核验。</p>';
   if (node('action-note')) node('action-note').textContent = '';
@@ -75,13 +73,15 @@ function renderThreshold(item) {
   const direction = item.direction === 'at_or_above' ? '≥' : '≤';
   let detail = '等待有效报价';
   if (Number.isFinite(item.distance)) {
-    detail = item.distance > 0 ? '还差 ' + price(item.distance) + ' 元' :
+    const pct = Number.isFinite(item.distance_pct) ? '（' + item.distance_pct.toFixed(2) + '%）' : '';
+    detail = item.distance > 0 ? '还差 ' + price(item.distance) + ' 元' + pct :
       Number.isFinite(item.max_price) && -item.distance > item.max_price - item.price + 1e-8 ?
         '已超过最高接受价' : '价格已到位';
   }
+  const nearBadge = item.near ? '<span class="near-badge">临近预警</span>' : '';
   return '<li><b>' + esc(item.label + ' ' + direction + ' ' + price(item.price)) +
     '</b>' + (item.max_price == null ? '' : ' · 最高接受价 ' + price(item.max_price)) +
-    ' · ' + esc(detail) + '</li>';
+    ' · ' + esc(detail) + nearBadge + '</li>';
 }
 
 function renderT(t) {
@@ -125,8 +125,18 @@ function renderCard(card, open) {
     expireLocal && '本轮核验有效至 ' + expireLocal,
     card.plan?.valid_on && '计划有效日 ' + card.plan.valid_on
   ].filter(Boolean).join(' · ');
+  const ctxParts = [];
+  if (card.sector_context) {
+    const sc = card.sector_context;
+    if (Number.isFinite(sc.index_pct)) ctxParts.push((sc.index_name || '指数') + ' ' + (sc.index_pct >= 0 ? '+' : '') + sc.index_pct.toFixed(2) + '%');
+    if (sc.sector && Number.isFinite(sc.sector_pct)) ctxParts.push(sc.sector + ' ' + (sc.sector_pct >= 0 ? '+' : '') + sc.sector_pct.toFixed(2) + '%');
+  }
+  const copyBtn = card.order_checklist ? '<button type="button" class="btn small ghost action-copy-btn" data-copy-checklist="' +
+    esc(card.order_checklist) + '">复制下单核对要素</button>' : '';
   return '<article class="action-card ' + esc(card.state) + '"><div class="action-heading"><strong>' +
-    esc(card.name) + ' ' + esc(card.code) + '</strong><b>' + esc(card.label) + '</b></div><p>' + esc(card.reason) +
+    esc(card.name) + ' ' + esc(card.code) + '</strong><b>' + esc(card.label) + '</b></div>' +
+    (ctxParts.length ? '<p class="action-context-bar">联动环境：' + esc(ctxParts.join(' · ')) + '</p>' : '') +
+    '<p>' + esc(card.reason) +
     '</p><dl>' + metric(card.side === 'sell' ? '卖出参考价' : '最新参考价', price(card.price)) +
     metric('本次核验上限', quantity(card.quantity)) +
     (card.available_quantity == null ? '' : metric('券商记录可卖', quantity(card.available_quantity))) +
@@ -142,8 +152,33 @@ function renderCard(card, open) {
     (card.plan?.signal_date ? '<p>计划信号日 ' + esc(card.plan.signal_date) + '。</p>' : '') +
     (card.reserved_cost != null ? '<p>预计手续费 ' + amount(card.estimated_fee) + ' · 额外安全预留 ' + amount(card.safety_reserve) + '。' + esc(card.fee_note) + '</p>' : '') +
     list(card.cancel || []) + (card.inventory_at ? '<p>券商数量记录于 ' + esc(card.inventory_at) + '</p>' : '') +
-    '</details>' + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
+    '</details>' + copyBtn + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
       '">登记实际成交</a>' : '') + '</article>';
+}
+
+function drawSafetyDistances(rows) {
+  const wrap = node('safety-distance-wrap');
+  if (!wrap) return;
+  if (!rows || !rows.length) { wrap.hidden = true; wrap.innerHTML = ''; return; }
+  const body = rows.map(row => {
+    const stopText = Number.isFinite(row.stop_distance_pct) ? (row.stop_distance_pct <= 0 ? '已触及' : row.stop_distance_pct.toFixed(2) + '%') : '未设止损';
+    const tp1Text = Number.isFinite(row.tp1_distance_pct) ? (row.tp1_distance_pct <= 0 ? '已到位' : row.tp1_distance_pct.toFixed(2) + '%') : '—';
+    const cls = row.near_stop ? 'safety-near' : Number.isFinite(row.stop_distance_pct) ? 'safety-safe' : '';
+    return '<tr><td>' + esc(row.name + ' ' + row.code) + '</td><td>' + esc(price(row.price)) + '</td><td>' +
+      esc(price(row.stop_loss)) + '</td><td class="' + cls + '">' + esc(stopText) + '</td><td>' +
+      esc(price(row.take_profit_1)) + '</td><td>' + esc(tp1Text) + '</td><td>' + esc(row.label) + '</td></tr>';
+  }).join('');
+  wrap.hidden = false;
+  wrap.innerHTML = '<table><thead><tr><th>持仓安全距离表</th><th>现价</th><th>固定止损</th><th>距止损</th><th>第一止盈</th><th>距一盈</th><th>状态</th></tr></thead><tbody>' + body + '</tbody></table>';
+}
+
+function drawCloseoutBanner(items) {
+  const banner = node('closeout-checklist-banner');
+  if (!banner) return;
+  if (!items || !items.length) { banner.hidden = true; banner.innerHTML = ''; return; }
+  banner.hidden = false;
+  banner.innerHTML = '<strong>14:45 尾盘收尾清单（14:57 集合竞价前请确认）：</strong>' +
+    list(items.map(item => (item.name || item.code || '') + ' · ' + item.kind + '：' + item.detail));
 }
 
 function drawCards(data) {
@@ -162,6 +197,8 @@ function drawCards(data) {
   const container = node('action-cards');
   const open = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.cardCode));
   container.innerHTML = data.cards.map(card => renderCard(card, open.has(card.code))).join('') || '<p>暂无行动卡。</p>';
+  drawSafetyDistances(data.safety_distances);
+  drawCloseoutBanner(data.closeout_checklist);
 }
 
 function alertMarkup(alert) {
@@ -181,6 +218,26 @@ function alertMarkup(alert) {
       '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(alert.id) + '">登记成交</a>' : '') + '</div></article>';
 }
 
+function drawBottom() {
+  const bottom = node('action-bottom-alert');
+  if (!bottom) return;
+  const market = marketBottomAlert;
+  const count = heldBottomAlerts.length + Number(Boolean(market));
+  const marketHtml = market ? '<article class="strong-alert' + (market.direction === 'down' ? ' sell' : '') +
+    '"><div><strong>' + esc(market.title) + '</strong><p>' + esc(market.body) +
+    '</p></div><div class="action-buttons"><a href="/#market-activity">查看大盘监控</a>' +
+    '<button type="button" data-market-dismiss>知道了</button></div></article>' : '';
+  const heldFooter = heldBottomAlerts.length ?
+    '<small>持仓提醒过期即撤销，反馈会同步到行动卡和收盘复盘。</small>' +
+    '<div class="action-bottom-sound"><button type="button" data-bottom-sound>' +
+    (sound ? '网页声音已启用 · 试听' : '启用网页声音') +
+    '</button><span id="action-bottom-status" role="status"></span></div>' : '';
+  const html = count ? '<div class="action-bottom-heading"><b>当前盘中提醒</b><span>共 ' + count +
+    ' 条</span></div>' + marketHtml + heldBottomAlerts.map(alertMarkup).join('') + heldFooter : '';
+  if (bottom.innerHTML !== html) bottom.innerHTML = html;
+  bottom.hidden = !count;
+}
+
 function drawAlerts(data, allowSound = true) {
   const now = Date.now();
   const globalFresh = data.deadline == null || (Number.isFinite(data.deadline) && data.deadline > now);
@@ -192,15 +249,8 @@ function drawAlerts(data, allowSound = true) {
     !['seen','deferred'].includes(alert.feedback?.action) &&
     !['seen','deferred','partial'].includes(alert.status) && alert.native);
   if (node('strong-alerts')) node('strong-alerts').innerHTML = active.map(alertMarkup).join('');
-  const bottom = node('action-bottom-alert');
-  if (bottom) {
-    const html = active.length ? '<div class="action-bottom-heading"><b>当前盘中提醒</b><span>共 ' + active.length +
-      ' 条</span></div>' + active.map(alertMarkup).join('') + '<small>行情或条件过期即撤销；反馈会同步到行动卡和收盘复盘。</small>' +
-      '<div class="action-bottom-sound"><button type="button" data-bottom-sound>' + (sound ? '网页声音已启用 · 试听' : '启用网页声音') +
-      '</button><span id="action-bottom-status" role="status"></span></div>' : '';
-    if (bottom.innerHTML !== html) bottom.innerHTML = html;
-    bottom.hidden = !active.length;
-  }
+  heldBottomAlerts = active;
+  drawBottom();
   if (!allowSound || !sound) return;
   const due = active.filter(alert => {
     const previous = notices.get(alert.id) || {count:0, last:0};
@@ -386,8 +436,15 @@ function init() {
     document.body.appendChild(bottom);
   }
   bottom.addEventListener('click', event => {
-    if (event.target.closest('[data-bottom-sound]')) enableSound();
+    if (event.target.closest('[data-market-dismiss]')) {
+      marketBottomAlert = null;
+      drawBottom();
+    } else if (event.target.closest('[data-bottom-sound]')) enableSound();
     else feedback(event);
+  });
+  document.addEventListener('hengshi-market-alert', event => {
+    marketBottomAlert = event.detail;
+    drawBottom();
   });
   if (!node('action-cards')) {
     livePolling();
@@ -395,6 +452,66 @@ function init() {
   }
   node('strong-alerts').addEventListener('click', feedback);
   node('action-refresh').addEventListener('click', refresh);
+  node('action-cards').addEventListener('click', async event => {
+    const copyBtn = event.target.closest?.('[data-copy-checklist]');
+    if (!copyBtn) return;
+    const text = copyBtn.getAttribute('data-copy-checklist') || '';
+    try {
+      await navigator.clipboard?.writeText(text);
+      showToast('已复制下单核对要素（非委托单，请在券商确认）');
+    } catch { showToast(text); }
+  });
+  const focusBtn = node('focus-mode-toggle');
+  if (focusBtn) {
+    const applyFocus = enabled => {
+      document.body?.classList?.toggle('focus-mode', enabled);
+      focusBtn.setAttribute('aria-pressed', String(enabled));
+      focusBtn.textContent = enabled ? '退出专注视图' : '盘中专注视图';
+    };
+    try { applyFocus(localStorage.getItem('hengshi_focus_mode') === '1'); } catch {}
+    focusBtn.addEventListener('click', () => {
+      const next = !document.body?.classList?.contains('focus-mode');
+      applyFocus(next);
+      try { localStorage.setItem('hengshi_focus_mode', next ? '1' : '0'); } catch {}
+    });
+  }
+  const premarketBtn = node('premarket-confirm-sellable');
+  async function loadPremarket() {
+    if (!premarketBtn && !node('premarket-events-banner')) return;
+    try {
+      const info = await actionApi('/api/premarket-check');
+      if (premarketBtn) {
+        const codes = (info.unchanged_holdings || []).map(row => row.code);
+        premarketBtn.hidden = !codes.length;
+        premarketBtn.dataset.codes = JSON.stringify(codes);
+        if (codes.length) premarketBtn.textContent = '一键确认昨日老仓可卖（' + codes.length + '只）';
+      }
+      const banner = node('premarket-events-banner');
+      if (banner) {
+        const notes = [];
+        for (const item of info.gap_cancelled || []) notes.push(item.name + '（' + item.code + '）集合竞价高开超 Ecap，当日计划作废');
+        for (const ev of info.corporate_events || []) notes.push(ev.code + ' ' + ev.kind + '：' + ev.detail);
+        banner.hidden = !notes.length;
+        banner.innerHTML = notes.length ? '<strong>盘前风险提示：</strong>' + list(notes) : '';
+      }
+    } catch {}
+  }
+  if (premarketBtn) {
+    premarketBtn.addEventListener('click', async () => {
+      let codes = [];
+      try { codes = JSON.parse(premarketBtn.dataset.codes || '[]'); } catch {}
+      if (!codes.length) return;
+      premarketBtn.disabled = true;
+      try {
+        const res = await actionApi('/api/premarket-check/confirm-sellable', 'POST', {codes});
+        showToast(res.message || '已确认昨日老仓今日可卖数量');
+        premarketBtn.hidden = true;
+        await refresh();
+      } catch (error) { showToast(error.message, true); }
+      finally { premarketBtn.disabled = false; }
+    });
+  }
+  loadPremarket();
   for (const id of ['execution-mode','native-sound']) node(id).addEventListener('change', () => { preferencesDirty = true; });
   node('save-execution').addEventListener('click', async () => {
     try {

@@ -1,7 +1,9 @@
 """Offline V1 daily research path, independent of saved plans and old buy rules."""
 from copy import deepcopy
+from datetime import datetime
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import json
 import unittest
@@ -90,28 +92,124 @@ class Phase2V1Tests(unittest.TestCase):
         self.assertEqual(len(errors),2)
         self.assertIn('日线仅到2026-11-09',errors[0])
 
-    def test_empty_shortlist_can_be_current_after_successful_verification(self):
+    def test_global_market_gate_needs_verified_current_day_and_matches_setup(self):
+        h,b=history()
+        clock=datetime(2026,11,9,16,tzinfo=phase2.CST)
+        self.assertEqual(phase2.v1_market_gate(b,'2026-11-09',now=clock)['market_gate'],'pass')
+        self.assertEqual(phase2.v1_market_gate(b,'2026-11-10',now=clock)['market_gate'],'unknown')
+        self.assertEqual(phase2.v1_market_gate(b.tail(119),'2026-11-09',now=clock)['market_gate'],'unknown')
+        downhill=b.copy()
+        for field in ('open','high','low','close'):
+            downhill[field]=downhill[field].iloc[::-1].to_numpy()
+        gate=phase2.v1_market_gate(downhill,'2026-11-09',now=clock)
+        self.assertEqual(gate['market_gate'],'blocked')
+        from strategy_setup import build_setup
+        self.assertFalse(build_setup(h,downhill,now=clock)['eligible'])
+
+    def test_full_scope_resume_and_source_errors(self):
+        config=cfg()
+        config['history_pause_seconds']=0
+        hist,bench=history()
+        raw=candidates()
+        raw.loc[1,'amount']=0
+        clock=datetime(2026,11,9,16,tzinfo=phase2.CST)
+        args=SimpleNamespace(mode='live',top=1,full_v1=True)
+        pick=phase2.filter_universe(raw,1,config)
+        with TemporaryDirectory() as folder, patch.object(phase2,'OUT',Path(folder)), \
+                patch.object(phase2,'v1_benchmark_history',return_value=(bench,None)), \
+                patch.object(phase2,'stock_history',side_effect=[hist,ValueError('无日线'),hist]) as provider:
+            _,errors,partial=phase2._v1_scan(raw,pick,args,config,'2026-11-09',clock,source_incomplete=False)
+            self.assertIn('无日线',errors[0])
+            self.assertFalse(partial['coverage_complete'])
+            self.assertEqual(partial['scanned_count'],1)
+            self.assertEqual(partial['universe_count'],2)
+            _,errors,complete=phase2._v1_scan(raw,pick,args,config,'2026-11-09',clock,source_incomplete=False)
+            self.assertEqual(errors,[])
+            self.assertTrue(complete['coverage_complete'])
+            self.assertEqual(complete['eligible_codes'],['600001','600002'])
+            self.assertEqual(provider.call_count,3)
+            _,_,unconfirmed=phase2._v1_scan(raw,pick,args,config,'2026-11-09',clock,source_incomplete=True)
+            self.assertFalse(unconfirmed['coverage_complete'])
+
+    def test_closed_market_gate_covers_scope_without_skipping_daily_sample(self):
+        config=cfg()
+        config['history_pause_seconds']=0
+        hist,bench=history()
+        for field in ('open','high','low','close'):
+            bench[field]=bench[field].iloc[::-1].to_numpy()
+        raw=candidates()
+        clock=datetime(2026,11,9,16,tzinfo=phase2.CST)
+        args=SimpleNamespace(mode='live',top=1,full_v1=True)
+        with TemporaryDirectory() as folder, patch.object(phase2,'OUT',Path(folder)), \
+                patch.object(phase2,'v1_benchmark_history',return_value=(bench,None)), \
+                patch.object(phase2,'stock_history',return_value=hist) as provider:
+            reviewed,errors,summary=phase2._v1_scan(raw,raw,args,config,'2026-11-09',clock,source_incomplete=True)
+        self.assertEqual(errors,[])
+        self.assertEqual(provider.call_count,1)
+        self.assertEqual(summary['market_gate'],'blocked')
+        self.assertEqual(summary['eligible_codes'],[])
+        self.assertTrue(summary['coverage_complete'])
+        self.assertEqual(len(select_research(reviewed.to_dict('records'),config,expected_day='2026-11-09')),1)
+
+    def test_daily_observe_uses_intraday_quotes_and_ignores_completed_scan(self):
+        from datetime import timedelta
+        from live_daily_observe import LiveDailyObserve
         from web_dashboard import create_app
+
+        now=datetime(2026,11,26,10,5,tzinfo=phase2.CST)
+        day=now.date().isoformat()
+        config=cfg()
+        config['daily_excludes']=['600003']
+        rows=[
+            ('600001','主板',9,100,6), ('000002','主板',9,200,4),
+            ('688001','科创板',19,300,10), ('301001','创业板',15,200,3),
+            ('300001','创业板',1,100,1), ('300002','创业板',0,100,1),
+            ('600003','手动排除',30,100,1), ('000006','*ST 风险',30,100,1),
+            ('600004','时间过期',30,100,91), ('600005','没有成交',30,0,1),
+            ('600006','未来时间',30,100,-1), ('600007','昨天行情',30,100,86400),
+        ]
+        frame=pd.DataFrame([
+            dict(code=code,name=name,pct=pct,amount=amount,price=10,
+                 source_timestamp=(now-timedelta(seconds=age)).isoformat())
+            for code,name,pct,amount,age in rows
+        ])
+        service=LiveDailyObserve(lambda **kwargs: (frame, '', ['腾讯全市场批次超时']))
         with TemporaryDirectory() as folder:
             root=Path(folder)
             output=root/'output'
             output.mkdir()
-            (root/'config.json').write_text(json.dumps(cfg()))
-            (output/'run_meta.json').write_text(json.dumps({
-                'mode':'live','scan_ok':True,'verified_asof':'2026-11-13',
-            }))
+            (root/'config.json').write_text(json.dumps(config))
+            (output/'strategy_calendar.json').write_text(json.dumps({'verified':True,'dates':[day]}))
+            (output/'run_meta.json').write_text(json.dumps({'mode':'demo','scan_ok':False}))
             (output/'daily_observe.json').write_text(json.dumps({
-                'mode':'live','asof':None,'shortlist':[],'strategy_version':'1.0',
+                'mode':'live','asof':day,'shortlist':[{'code':'600010'}],
             }))
-            client=create_app(root).test_client()
-            with patch('web_dashboard.strategy.latest_completed_day',return_value='2026-11-13'):
-                latest=client.get('/api/daily-observe').get_json()
-            with patch('web_dashboard.strategy.latest_completed_day',return_value='2026-11-16'):
-                older=client.get('/api/daily-observe').get_json()
-        self.assertEqual(latest['asof'],'2026-11-13')
-        self.assertEqual(latest['count'],0)
-        self.assertFalse(latest['stale'])
-        self.assertTrue(older['stale'])
+            with patch('web_dashboard.LiveDailyObserve',return_value=service):
+                client=create_app(root).test_client()
+            with patch('web_dashboard.datetime') as clock, patch('live_daily_observe.Thread') as worker:
+                clock.now.return_value=now
+                waiting=client.get('/api/daily-observe').get_json()
+                self.assertEqual(waiting['phase'],'waiting')
+                self.assertEqual(waiting['shortlist'],[])
+                client.get('/api/daily-observe')
+                worker.assert_called_once()
+                task=worker.call_args.kwargs
+                task['target'](*task['args'])
+                live=client.get('/api/daily-observe').get_json()
+                for hour,minute,phase in ((11,30,'break'),(15,0,'closed')):
+                    clock.now.return_value=now.replace(hour=hour,minute=minute)
+                    paused=client.get('/api/daily-observe').get_json()
+                    self.assertEqual(paused['phase'],phase)
+                    self.assertEqual(paused['shortlist'],[])
+                    self.assertIsNone(paused['asof'])
+        self.assertEqual(live['phase'],'live')
+        self.assertEqual([item['code'] for item in live['shortlist']],
+                         ['688001','301001','000002','600001','300001'])
+        self.assertEqual(live['asof'],(now-timedelta(seconds=1)).isoformat())
+        self.assertEqual(live['count'],5)
+        self.assertEqual(live['universe_count'],7)
+        self.assertEqual(live['invalid_rows'],4)
+        self.assertTrue(live['coverage_partial'])
 
     def test_scope_and_old_snapshot_filters_do_not_create_second_entry(self):
         universe=candidates();universe.loc[1,'code']='300001'

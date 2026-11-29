@@ -1,4 +1,5 @@
 import unittest
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -56,6 +57,26 @@ class CloseReviewTests(unittest.TestCase):
         self.assertEqual(row["quantity"] % 100, 0)
         self.assertIn("单只市值", row["reason"])
 
+    def test_convertible_partial_sale_uses_ten_bond_lot(self):
+        stamp = self.snapshot["asof"]
+        self.snapshot.update(positions=[{"code":"110001","type":"convertible","quantity":50}],
+                             available_cash=25000)
+        quote = {"110001":{"price":100,"previous_close":100,"source_timestamp":stamp}}
+        result = build_close_review(self.config, self.snapshot, quote, data_verified=True)
+        self.assertEqual(result["sell_plan"][0]["quantity"], 10)
+
+    def test_sale_covers_individual_cap_after_estimated_fees(self):
+        stamp = self.snapshot["asof"]
+        self.snapshot.update(positions=[{"code":"600001","type":"stock","quantity":1000}],
+                             available_cash=50000)
+        quote = {"600001":{"price":10,"previous_close":10,"source_timestamp":stamp}}
+        model = {'stock': {'commission_per_10k': 5, 'minimum_commission': 5}}
+        result = build_close_review(self.config, self.snapshot, quote, data_verified=True, fee_model=model)
+        self.assertEqual(result["sell_plan"][0]["quantity"], 200)
+        self.snapshot["available_cash"] += 100
+        result = build_close_review(self.config, self.snapshot, quote, data_verified=True, fee_model=model)
+        self.assertEqual(result["sell_plan"][0]["quantity"], 100)
+
     def test_incomplete_data_blocks_execution(self):
         result = build_close_review(self.config, self.snapshot, {"600001": self.quotes["600001"]},
                                     data_verified=False)
@@ -71,19 +92,21 @@ class CloseReviewTests(unittest.TestCase):
         self.assertFalse(result["buy_plan"][0]["approved"])
         self.assertEqual(result["buy_plan"][0]["quantity"], 0)
 
-    def test_unavailable_t1_quantity_is_reported_separately(self):
+    def test_t1_quantity_enters_next_session_sell_plan(self):
         self.set_stop("600001", 19)
         snapshot = {**self.snapshot, "positions": [
             {**row, "available_quantity": 0 if row["code"] == "600001" else row["available_quantity"]}
             for row in self.snapshot["positions"]
         ]}
         result = build_close_review(self.config, snapshot, self.quotes, data_verified=True)
-        pending = next(item for item in result["pending_sell_plan"] if item["code"] == "600001")
-        self.assertEqual(pending["quantity"], 500)
-        self.assertEqual(pending["available_now"], 0)
-        self.assertEqual(pending["trigger"], "stop")
+        sale = next(item for item in result["sell_plan"] if item["code"] == "600001")
+        self.assertEqual(sale["quantity"], 500)
+        self.assertEqual(sale["trigger"], "stop")
+        self.assertEqual(result["positions"][0]["sellable"], 0)
+        self.assertEqual(result["positions"][0]["next_session_sellable"], 500)
+        self.assertEqual(result["pending_sell_plan"], [])
 
-    def test_cash_policy_exposes_immediate_and_full_plan_values(self):
+    def test_cash_policy_includes_next_session_sales(self):
         self.set_stop("600001", 19)
         snapshot = {**self.snapshot, "positions": [
             {**row, "available_quantity": 0 if row["code"] == "600001" else row["available_quantity"]}
@@ -91,10 +114,11 @@ class CloseReviewTests(unittest.TestCase):
         ]}
         result = build_close_review(self.config, snapshot, self.quotes, data_verified=True)
         policy = result["cash_policy"]
-        self.assertGreaterEqual(policy["cash_after_all_planned_sales"], policy["cash_after_planned_sales"])
+        self.assertEqual(policy["cash_after_all_planned_sales"], policy["cash_after_planned_sales"])
         self.assertIn("available_after_all_planned_sales", policy)
         self.assertEqual(policy["broker_available_cash"], 10000)
         self.assertEqual(policy["broker_withdrawable_cash"], 3000)
+        self.assertGreater(policy["estimated_proceeds_sellable"], 0)
         self.assertEqual(policy["cash_after_planned_sales"], 10000 + policy["estimated_proceeds_sellable"])
 
     def test_close_review_shares_the_preview_fee_model_and_preserves_reserve(self):
@@ -132,25 +156,26 @@ class CloseReviewTests(unittest.TestCase):
         stale = build_close_review(self.config, self.snapshot, self.quotes, data_verified=False)
         holding = next(row for row in stale["positions"] if row["code"] == "600004")
         self.assertEqual(holding["fixed_exit"]["status"], "收盘行情待核验")
+        self.assertIsNone(holding["next_session_sellable"])
         self.assertEqual(stale["sell_plan"], [])
         self.assertIsNone(stale["cash_policy"]["estimated_proceeds_sellable"])
 
-    def test_first_profit_uses_unsold_target_quantity_and_distinguishes_unknown_sellable(self):
+    def test_first_profit_uses_remaining_lots_when_same_day_sellable_is_unknown(self):
         self.config["trade_plans"] = {"600001": {
             "entry_price": 16, "stop_loss": 15, "take_profit_1": 17, "take_profit_2": 20,
             "actual_entry": 16, "initial_quantity": 600, "tp1_sold_quantity": 150,
         }}
         row = self.snapshot["positions"][0]
-        row.update(quantity=450, available_quantity=150)
+        row.update(quantity=450, available_quantity=0)
         self.snapshot.update(positions=[row], available_cash=100000)
         result = build_close_review(self.config, self.snapshot, self.quotes, data_verified=True)
         self.assertEqual(result["sell_plan"][0]["quantity"], 100)
-        self.assertEqual(result["pending_sell_plan"][0]["quantity"], 50)
-        self.assertEqual(result["pending_sell_plan"][0]["trigger"], "take_profit_1")
+        self.assertEqual(result["sell_plan"][0]["trigger"], "take_profit_1")
+        self.assertEqual(result["pending_sell_plan"], [])
         row.pop("available_quantity")
         unknown = build_close_review(self.config, self.snapshot, self.quotes, data_verified=True)
-        self.assertEqual(unknown["sell_plan"], [])
-        self.assertIsNone(unknown["pending_sell_plan"][0]["available_now"])
+        self.assertEqual(unknown["sell_plan"], result["sell_plan"])
+        self.assertEqual(unknown["positions"][0]["next_session_sellable"], 450)
 
     def test_industry_cap_combines_manually_classified_etf_and_stock(self):
         self.snapshot["positions"] = self.snapshot["positions"][:4]
@@ -203,13 +228,23 @@ class CloseReviewTests(unittest.TestCase):
                 patch("web_dashboard.latest_broker_snapshot", return_value=self.snapshot), \
                 patch("web_dashboard.strategy.latest_completed_day", return_value="2026-11-13"), \
                 patch("web_dashboard.snapshot_selected_tencent", return_value=(feed, [])):
+            output = Path(folder)/'output'
+            output.mkdir()
+            (output/'daily_observe.json').write_text(json.dumps({
+                'mode': 'live', 'asof': '2026-11-13',
+                'shortlist': [{'code': '600006', 'asof': '2026-11-13', 'entry_price': 10, 'stop_loss': 9}],
+            }))
             client = create_app(Path(folder)).test_client()
             response = client.get("/api/close-review")
             self.assertEqual(response.status_code, 200)
             page = client.get("/close-review")
             self.assertEqual(page.status_code, 200)
             self.assertIn('id="withdrawable"', page.get_data(as_text=True))
+            self.assertIn('下一交易日卖出计划', page.get_data(as_text=True))
+            self.assertNotIn('待确认可卖', page.get_data(as_text=True))
+            self.assertNotIn('id="buys"', page.get_data(as_text=True))
         result = response.get_json()
+        self.assertEqual(result["buy_plan"], [])
         self.assertTrue(result["data_verified"])
         self.assertEqual(result["sell_plan"][0]["trigger"], "stop")
         self.assertEqual(result["cash_policy"]["broker_withdrawable_cash"], 3000)

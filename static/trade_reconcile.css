@@ -8,7 +8,7 @@ fieldset { border: 0; margin: 12px 0 0; padding: 0; min-width: 0; }
 .wide { grid-column: 1 / -1; }
 .form-grid .wide { margin: 0; }
 form label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); }
-input, select {
+input, select, textarea {
   padding: 8px;
   min-width: 0;
   border: 1px solid #cbd6e4;
@@ -17,6 +17,20 @@ input, select {
   background: white;
   font: inherit;
 }
+form label:has(input[type="checkbox"]) {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  margin: 8px 0;
+}
+textarea[name="holdings_table"] {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  resize: vertical;
+}
+.snapshot-ocr, .snapshot-table-entry { margin: 12px 0; }
+.snapshot-ocr button, .snapshot-table-entry button { margin-top: 6px; }
+.snapshot-ocr input { width: max-content; max-width: 100%; }
 form select[name="mode"] { width: fit-content; }
 #broker-positions input { width: 110px; }
 #preview-button, #confirm { margin-top: 12px; }

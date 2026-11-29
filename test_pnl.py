@@ -1,8 +1,8 @@
 """No-network tests for two new account P&L panels and conservative missing data."""
 import copy
 import sys
-import types
 from pathlib import Path
+from unittest.mock import patch
 from app import snapshot_akshare, portfolio
 from portfolio_test_fixture import account_fixture
 from risk_engine import compute
@@ -45,8 +45,8 @@ class API:
     def fund_etf_spot_em():return Frame({'代码':'159929','名称':'医药ETF','最新价':1.348,'昨收':1.362})
     @staticmethod
     def bond_zh_hs_cov_spot():return Frame({'code':'123290','name':'申菱转债','trade':132.5,'pricechange':2.5})
-sys.modules['akshare']=API
-q,errors=snapshot_akshare()
+with patch.dict(sys.modules, {'akshare': API}):
+    q,errors=snapshot_akshare()
 assert not errors,errors
 assert q[('stock','300274')][2]==85.14
 assert q[('etf','159929')][2]==1.362
@@ -56,7 +56,8 @@ assert q[('stock','300274')][:2]==(81.97,'阳光电源')
 
 # Insufficient source fields never fabricate a previous close.
 API.bond_zh_hs_cov_spot=staticmethod(lambda:Frame({'code':'123290','name':'申菱转债','trade':132.5}))
-q,_=snapshot_akshare()
+with patch.dict(sys.modules, {'akshare': API}):
+    q,_=snapshot_akshare()
 assert q[('convertible','123290')][2] is None
 
 print('PASS: 浮动盈亏/当日参考盈亏/昨收缺失处理/快照字段映射/代码兼容')

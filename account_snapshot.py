@@ -62,6 +62,11 @@ def _holdings(cfg):
     return result
 
 
+def holding_codes(cfg):
+    return {str(row['code']).zfill(6) for row in cfg.get('positions', [])
+            if row.get('quantity', 0) > 0}
+
+
 def _validated(cfg, *, config_hash, market_time, fetched_at, quotes, risk):
     """Validate values independently of the caller's live/historical flags."""
     if config_hash != _config_hash(cfg):

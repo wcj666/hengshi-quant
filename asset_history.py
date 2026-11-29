@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 
-_TX_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
+_TX_URL = 'https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get'
+_TX_LEGACY_URL = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
 _CST = ZoneInfo('Asia/Shanghai')
 
 

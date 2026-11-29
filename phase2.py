@@ -8,15 +8,17 @@ import pandas as pd
 import numpy as np
 
 from app import ROOT, OUT, load_config, code_str, stock_history, score_stock, snapshot_akshare, portfolio, scenarios
+from account_snapshot import holding_codes
 from portfolio_quotes import tencent_full_snapshot
 from trade_levels import make_levels
 from chan_analysis import analyze_chan
 from daily_observe import select_five, select_research
 from strategy_v1 import enabled as strategy_enabled
-from strategy_runtime import CST, calendar_dates, latest_completed_day, write
+from strategy_runtime import CST, calendar_dates, latest_completed_day, read, write
 
 FIELDS = {'代码':'code','名称':'name','最新价':'price','涨跌幅':'pct','成交额':'amount','换手率':'turnover','量比':'volume_ratio', '总市值':'market_cap'}
 SECTOR_FIELDS={'板块名称':'name','涨跌幅':'pct','上涨家数':'up','下跌家数':'down','领涨股票':'leader','领涨股票-涨跌幅':'leader_pct','总市值':'market_cap'}
+FULL_V1_WINDOW_SECONDS = 1200
 
 
 def full_snapshot(mode, *, expected_quote_day=None):
@@ -71,16 +73,21 @@ def sector_snapshot(mode, *, use_eastmoney=True):
     return frame,'行业来源：东方财富'
 
 
+def _v1_universe(df):
+    mainboard = df[df.code.str.fullmatch(r'(?:60|00)\d{4}', na=False)]
+    mainboard = mainboard[mainboard.name.notna() & ~mainboard.name.astype(str).str.contains(r'ST|退',case=False,regex=True)]
+    return mainboard.sort_values('amount',ascending=False,kind='stable').drop_duplicates('code')
+
+
 def filter_universe(df, top_n,cfg=None):
     q=df.copy()
     if strategy_enabled(cfg or {}):
-        q=q[q.code.str.match(r'^(60\d{4}|00\d{4})$')]
-        q=q[~q.name.astype(str).str.contains(r'ST|退',case=False,regex=True)]
+        q=_v1_universe(q)
         q=q[(q.price>0)&(q.amount>0)]
         # Snapshot liquidity only orders the limited history fetch queue. Entry
         # qualification comes exclusively from complete daily V1 setup checks.
         q['初筛分']=0.
-        return q.sort_values('amount',ascending=False).head(top_n)
+        return q.head(top_n)
     # 排除北交所、科创板、B股，保留沪深主板+创业板；排除ST、退市及无效数据。
     q=q[q.code.str.match(r'^(60\d{4}|00\d{4}|30\d{4})$')]
     q=q[~q.name.astype(str).str.contains(r'ST|退',case=False,regex=True)]
@@ -119,7 +126,24 @@ def v1_benchmark_history(mode):
         return pd.DataFrame(),'沪深300完整日线不可用：'+type(exc).__name__
 
 
-def _verify_v1_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=None,*,expected_day=None):
+def v1_market_gate(benchmark_hist, expected_day, *, now=None):
+    from strategy_setup import completed_history
+    complete,error=completed_history(benchmark_hist,now)
+    if not expected_day or error or complete is None or len(complete)<120 or str(complete.date.iloc[-1])!=expected_day:
+        return {'market_gate':'unknown','market_reason':'缺少最近完整交易日的沪深300日线，暂不能核验V1市场条件。'}
+    close=complete.close
+    ma20=close.rolling(20).mean()
+    last,average,prior=map(float,(close.iloc[-1],ma20.iloc[-1],ma20.iloc[-6]))
+    # Use the same completed closes and lookback as strategy_setup.build_setup.
+    passed=last>average and average>prior
+    reason=f'沪深300收盘 {last:.2f}，20日均线 {average:.2f}，5个交易日前的20日均线 {prior:.2f}。'
+    if not passed:
+        reason+='市场条件未通过，全部V1标的暂停开仓。'
+    return {'market_gate':'pass' if passed else 'blocked','market_reason':reason,
+            'benchmark_close':last,'benchmark_ma20':average,'benchmark_ma20_prior':prior}
+
+
+def _verify_v1_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=None,*,expected_day=None,deadline=None):
     from strategy_setup import build_setup,completed_history
     rows=[];errors=[]
     if benchmark_hist is None:
@@ -131,6 +155,9 @@ def _verify_v1_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=Non
         if not errors:errors.append('沪深300日线待核，暂停生成V1形态候选')
     begin=(pd.Timestamp.today()-pd.Timedelta(days=3*365+60)).strftime('%Y%m%d')
     for _,snapshot in candidates.head(max_calls).iterrows():
+        if deadline is not None and time.monotonic()>=deadline:
+            errors.append('本轮V1日线核验达到时间上限，再运行可继续核验未完成的股票。')
+            break
         code=code_str(snapshot['code'])
         if not code.startswith(('00','60')):continue
         try:
@@ -166,6 +193,46 @@ def _verify_v1_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=Non
         except Exception as exc:errors.append(f'{code} {snapshot["name"]}: {type(exc).__name__}: {exc}')
         if mode=='live' and pause>0:time.sleep(pause)
     return pd.DataFrame(rows),errors
+
+
+def _v1_scan(universe, pick, args, cfg, expected_day, clock, *, source_incomplete):
+    all_stocks = _v1_universe(universe)
+    benchmark, error = v1_benchmark_history(args.mode)
+    gate = v1_market_gate(benchmark, expected_day, now=clock)
+    active = gate['market_gate'] == 'pass'
+    full = active and getattr(args,'full_v1',False)
+    resume_file = OUT/'v1_scan_resume.json'
+    resume_key = {'asof':expected_day,'benchmark':[gate.get(key) for key in
+                  ('benchmark_close','benchmark_ma20','benchmark_ma20_prior')]}
+    cached = read(resume_file) if active else {}
+    listed = dict(zip(all_stocks.code,all_stocks.name))
+    retained = {}
+    if isinstance(cached,dict) and cached.get('scope') == resume_key:
+        cached_rows=cached.get('rows')
+        if isinstance(cached_rows,list):
+            retained = {row['股票代码']:row for row in cached_rows if isinstance(row,dict)
+                        and row.get('日期') == expected_day and row.get('股票代码') in listed
+                        and listed[row['股票代码']]==row.get('股票名称') and isinstance(row.get('V1形态通过'),bool)}
+    queue = all_stocks if full else pick.head(args.top)
+    queue = queue[~queue.code.isin(retained)]
+    verified, errors = _verify_v1_candidates(
+        queue,args.mode,len(queue),float(cfg.get('history_pause_seconds',0.5)),cfg,benchmark,expected_day=expected_day,
+        deadline=time.monotonic()+FULL_V1_WINDOW_SECONDS if full else None)
+    if error:
+        errors.insert(0,error)
+    if retained:
+        verified = pd.concat([verified,pd.DataFrame(retained.values())],ignore_index=True)
+    if not verified.empty:
+        order = {code:rank for rank, code in enumerate(all_stocks.code)}
+        verified = verified.sort_values('股票代码',key=lambda codes:codes.map(order)).reset_index(drop=True)
+    if active:
+        write(resume_file,{'scope':resume_key,'rows':json.loads(verified.to_json(orient='records'))})
+    eligible = [] if not active or verified.empty else verified.loc[verified['V1形态通过'].eq(True),'股票代码'].tolist()
+    metadata = {**gate,'asof':expected_day,'universe_count':len(all_stocks),'scanned_count':len(verified),
+                'coverage_complete':gate['market_gate']=='blocked' or
+                                    (active and not source_incomplete and len(verified)==len(all_stocks)>0),
+                'eligible_codes':eligible}
+    return verified, errors, metadata
 
 
 def verify_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=None,*,expected_day=None):
@@ -229,10 +296,13 @@ def rank_sectors(df):
 
 def alert_rules(cfg,prices,universe, verified, mode):
     alerts=[]
+    held = holding_codes(cfg)
     # 用户自定义的关键观察位。仅是“行情信号”，不是自动买卖指令。
     levels=cfg.get('alert_levels',[])
     for item in levels:
         code=code_str(item['code'])
+        if code not in held:
+            continue
         row=universe[universe.code==code]
         if row.empty:
             continue
@@ -245,21 +315,19 @@ def alert_rules(cfg,prices,universe, verified, mode):
             alerts.append({'code':code,'name':item['name'],'type':'突破关注位','price':price,'level':high,'detail':f'快照价 {price:.3f} 高于 {high:.3f}；需量价和收盘确认'})
     # 止损止盈单独标识；它们与技术突破/跌破观察位互不混淆。
     # Live mode only: demo reports may show alerts, but will never trigger native notifications.
-    watchcodes={code_str(x['code']):x['name'] for x in cfg.get('watchlist',[])}
-    positions={code_str(x['code']):x for x in cfg.get('positions',[])
-               if not strategy_enabled(cfg) or int(x.get('quantity',0))>0}
-    for code,name in {**{x: p['name'] for x,p in positions.items()},**watchcodes}.items():
-        pos=positions.get(code)
+    positions={code_str(row['code']):row for row in cfg.get('positions',[]) if code_str(row['code']) in held}
+    for code,pos in positions.items():
+        name=pos['name']
         px=None
         row=universe[universe.code==code]
         if not row.empty:
             try:px=float(row.iloc[0]['price'])
             except (TypeError,ValueError):pass
-        elif pos is not None:
+        else:
             pair=prices.get((pos['type'],code))
             if pair: px=float(pair[0])
         if px is None or not np.isfinite(px) or px<=0:continue
-        plan=make_levels(cfg,code,price=px,position=pos,asset_type=pos['type'] if pos else 'stock',price_label='行情快照价')
+        plan=make_levels(cfg,code,price=px,position=pos,asset_type=pos['type'],price_label='行情快照价')
         if not plan or not plan['valid_order']:continue
         if px<=plan['stop_loss']:
             alerts.append({'code':code,'name':name,'type':'触及止损参考','price':px,'level':plan['stop_loss'],
@@ -285,9 +353,10 @@ def alert_rules(cfg,prices,universe, verified, mode):
             levels_by_code[code]=make_levels(cfg,code,price=px,position=p,asset_type=p['type'])
         for field,attr in [('止损参考价','stop_loss'),('第一止盈价','take_profit_1'),('第二止盈价','take_profit_2')]:
             p_df[field]=p_df['代码'].map(lambda x: (levels_by_code.get(str(x).zfill(6)) or {}).get(attr))
-    if missing:
-        alerts.append({'code':'PORT','name':'组合风控','type':'数据缺失','price':None,'level':None,'detail':'持仓行情缺失，不能计算预算: '+','.join(missing)})
-    elif loss is not None and not strategy_enabled(cfg):
+    missing_held = [code for code in missing if code_str(code) in held]
+    if missing_held:
+        alerts.append({'code':'PORT','name':'组合风控','type':'数据缺失','price':None,'level':None,'detail':'持仓行情缺失，不能计算预算: '+','.join(missing_held)})
+    elif held and loss is not None and not strategy_enabled(cfg):
         if loss>=cfg['max_additional_loss']*.8:
             alerts.append({'code':'PORT','name':'组合风控','type':'预算接近/超额','price':equity,'level':cfg['baseline_equity']-cfg['max_additional_loss'],'detail':f'账户快照累计额外亏损¥{loss:.2f}，风险预算¥{cfg["max_additional_loss"]:.2f}，请核对实际持仓及成交价'})
     if strategy_enabled(cfg):
@@ -322,7 +391,10 @@ def persist_alerts(df,mode,notify=False):
 def produce_report(mode, universe, pick, verified, sectors, alerts, p_df, missing, equity, loss, errors, sources, max_candidates, daily):
     OUT.mkdir(exist_ok=True)
     for name,table in [('market_candidates.csv',pick),('verified_top.csv',verified),('sector_rank.csv',sectors),('alerts.csv',alerts),('portfolio.csv',p_df)]:
-        table.to_csv(OUT/name,index=False,encoding='utf-8-sig')
+        dest=OUT/name
+        pending=dest.with_suffix('.csv.tmp')
+        table.to_csv(pending,index=False,encoding='utf-8-sig')
+        pending.replace(dest)
     def table(df,limit=25):
         if df.empty:return '<p>暂无可展示数据</p>'
         return df.head(limit).to_html(index=False,escape=True,border=0,classes='t',na_rep='—')
@@ -354,7 +426,10 @@ def produce_report(mode, universe, pick, verified, sectors, alerts, p_df, missin
     if v1:
         doc=doc.replace('缠论只做简化结构辅助，未经完整一二三买验证。','按趋势、量价与流动性排序，V1入场另行核验。')
         doc=doc.replace(str(daily['asof'])+'；不满足筛选条件',str(daily.get('research_asof',daily['asof']))+'；不满足筛选条件')
-        doc=doc.replace('三、日线复核强势榜','三、V1完整日线形态复核')
+        evidence=verified[verified['V1形态通过'].eq(True)] if 'V1形态通过' in verified else verified.iloc[:0]
+        doc=doc.replace('三、日线复核强势榜</h2><div class="scroll">'+table(verified,30),
+                        '三、V1完整日线形态复核</h2><div class="scroll">'+table(evidence,30))
+        doc=doc.replace('四、全市场快照初筛榜','四、行情覆盖样本')
         if daily.get('blockers'):
             doc=doc.replace('<h2>数据错误与限制</h2>','<h2>数据错误与限制</h2><p>'+html.escape('；'.join(daily['blockers']))+'</p>')
     (OUT/'report_v2.html').write_text(doc,encoding='utf-8')
@@ -378,7 +453,12 @@ def run_scan(args, cfg):
     if args.mode=='live' and not expected_day:
         errors.append('交易日历待核验，日线只作历史观察')
     pick=filter_universe(universe,max(args.top*2,100),cfg)
-    verified,fail=verify_candidates(pick,args.mode,args.top,float(cfg.get('history_pause_seconds',0.5)),cfg,expected_day=expected_day)
+    v1_screen=None
+    if args.mode=='live' and strategy_enabled(cfg):
+        verified,fail,v1_screen=_v1_scan(universe,pick,args,cfg,expected_day,clock,
+                                        source_incomplete=bool(universe.attrs.get('source_errors')))
+    else:
+        verified,fail=verify_candidates(pick,args.mode,args.top,float(cfg.get('history_pause_seconds',0.5)),cfg,expected_day=expected_day)
     errors.extend(fail)
     try:sector,desc=sector_snapshot(args.mode,use_eastmoney=not source.startswith('腾讯'));sources.append(desc);sectors=rank_sectors(sector)
     except Exception as e:
@@ -400,7 +480,8 @@ def run_scan(args, cfg):
     temp.write_text(json.dumps(daily,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
     temp.replace(dest)
     sent=persist_alerts(alerts,args.mode,args.notify)
-    produce_report(args.mode,universe,pick,verified,sectors,alerts,p_df,missing,equity,loss,errors,sources,args.top,daily)
+    report_limit=v1_screen['universe_count'] if v1_screen and getattr(args,'full_v1',False) else max(args.top,len(verified))
+    produce_report(args.mode,universe,pick,verified,sectors,alerts,p_df,missing,equity,loss,errors,sources,report_limit,daily)
     # Dashboard quote cache: snapshot prices have no exchange-confirmed timestamps.
     watch_codes={code_str(x['code']) for x in cfg.get('watchlist',[])}
     watch=universe[universe.code.isin(watch_codes)].copy()
@@ -414,6 +495,8 @@ def run_scan(args, cfg):
               'source_notes':sources,'errors_count':len(errors),
               'quote_time_verified':False,'daily_observe_count':len(daily.get('research_shortlist',daily['shortlist'])),
               'daily_observe_asof':daily.get('research_asof',daily['asof'])}
+    if v1_screen is not None:
+        metadata['v1_screen']=v1_screen
     tmp=OUT/'run_meta.json.tmp'
     tmp.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
     tmp.replace(OUT/'run_meta.json')
@@ -426,6 +509,7 @@ def main():
     ap.add_argument('--mode',choices=['demo','live'],default='demo')
     ap.add_argument('--config',default=str(ROOT/'config.json'))
     ap.add_argument('--top',type=int,default=80,help='历史日线复核最多几只，建议30-100')
+    ap.add_argument('--full-v1',action='store_true',help='市场条件通过时逐只核验沪深主板；同日未完成可续扫')
     ap.add_argument('--notify',action='store_true',help='仅macOS本机通知（不保证送达）')
     args=ap.parse_args()
     if not 1<=args.top<=300:ap.error('top 要在1—300间')

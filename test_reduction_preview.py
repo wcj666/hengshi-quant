@@ -154,6 +154,15 @@ class ReductionPreviewTests(unittest.TestCase):
         self.cfg['positions'][0]['quantity'] = 2001
         self.assertTrue(self.build({'159971': 2001})['preview']['valid'])
 
+    def test_limit_down_and_unknown_limits_keep_sales_hypothetical(self):
+        for verified, down in ((True, True), (False, False)):
+            with self.subTest(verified=verified, down=down):
+                self.state['quotes'][0].update(limit_status_verified=verified, at_limit_down=down)
+                result = self.build({'159971': 100})
+                self.assertEqual(result['positions'][0]['sellable'], 0)
+                self.assertEqual(result['preview']['execution_status'], '按假设全部成交测算')
+                self.assertTrue(result['preview']['unverified'])
+
     def test_endpoint_only_reads_account_and_requires_csrf_for_post(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

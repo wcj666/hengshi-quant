@@ -39,6 +39,12 @@ def _tencent_symbol(code):
     raise ValueError('暂不支持该证券交易所代码')
 
 
+def _tencent_target_symbol(kind, code):
+    if kind == 'index' and _key(code) == '000001':
+        return 'sh000001'
+    return _tencent_symbol(code)
+
+
 def _parse_tencent_quotes(text, targets):
     """Parse the provider's GB18030-decoded response without executing its JS.
 
@@ -47,7 +53,7 @@ def _parse_tencent_quotes(text, targets):
     """
     expected = {}
     for kind, code in targets:
-        expected.setdefault(_tencent_symbol(code), []).append((kind, _key(code)))
+        expected.setdefault(_tencent_target_symbol(kind, code), []).append((kind, _key(code)))
     rows = {}
     for symbol, body in re.findall(r'v_((?:sh|sz)\d{6})\s*=\s*"([^"\r\n]*)"\s*;', text):
         if symbol in expected:
@@ -76,6 +82,8 @@ def _parse_tencent_quotes(text, targets):
         metadata={'open':_price(fields[5]) if len(fields)>5 else None,'upper_limit':limit,'lower_limit':lower,'limit_status_verified':limit is not None and lower is not None,
                   'at_limit_down':bool(_price(fields[3])<=lower+0.000001) if lower is not None else None,
                   'at_limit_up':bool(_price(fields[3])>=limit-0.000001) if limit is not None else None}
+        metadata.update(high=_price(fields[33]) if len(fields)>33 else None,
+                        low=_price(fields[34]) if len(fields)>34 else None)
         # Snapshot order book for conservative PAPER fills only. Missing sizes
         # remain missing; neither last price nor daily volume substitutes for it.
         for name,index in (('bid1',9),('ask1',19)):
@@ -88,21 +96,27 @@ def _parse_tencent_quotes(text, targets):
     return feed, errors
 
 
-def _tencent_batch(_unused, targets):
-    symbols = sorted({_tencent_symbol(code) for _, code in targets})
+def _tencent_batch(_unused, targets, *, attempts=2):
+    symbols = sorted({_tencent_target_symbol(kind, code) for kind, code in targets})
     # Retry one transient transport failure inside the observer's bounded wait;
     # the endpoint-wide flight prevents another poll overlapping a late retry.
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             response = requests.get('https://qt.gtimg.cn/', params={'q': ','.join(symbols)},
                 headers={'Referer': 'https://gu.qq.com/', 'User-Agent': 'Mozilla/5.0'}, timeout=(3, 4))
             response.raise_for_status()
             break
         except requests.RequestException:
-            if attempt:
+            if attempt + 1 == attempts:
                 raise
     # Tencent's Chinese names use GBK/GB18030; requests' guessed Latin-1 corrupts them.
     return _parse_tencent_quotes(response.content.decode('gb18030'), targets)
+
+
+def snapshot_index_openings(codes):
+    """Read the provider's open, prior close and timestamp in a single index batch."""
+    feed, _ = _tencent_batch(None, {('index', code) for code in codes}, attempts=1)
+    return feed
 
 
 def snapshot_selected_tencent(cfg, *, include_watch=True, deadline_seconds=7.5):
@@ -170,7 +184,8 @@ def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None):
         response=requests.get('https://qt.gtimg.cn/',params={'q':','.join(chunk)},
             headers={'Referer':'https://gu.qq.com/','User-Agent':'Mozilla/5.0'},timeout=(3,8))
         response.raise_for_status()
-        return response.content.decode('gb18030','replace')
+        received_at=datetime.now(now_cn.tzinfo)
+        return response.content.decode('gb18030','replace'), received_at
 
     rows=[];errors=[];invalid_dates=0
     now_cn=started.astimezone(ZoneInfo('Asia/Shanghai'))
@@ -182,7 +197,7 @@ def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None):
             if future not in finished:
                 errors.append('腾讯全市场批次超时');continue
             try:
-                text=future.result()
+                text,received_at=future.result()
                 for symbol,body in re.findall(r'v_((?:sh|sz)\d{6})\s*=\s*"([^"\r\n]*)"\s*;',text):
                     fields=body.split('~')
                     if len(fields)<39 or symbol not in requested or fields[2]!=symbol[2:]:continue
@@ -192,7 +207,7 @@ def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None):
                         stamp=datetime.strptime(fields[30],'%Y%m%d%H%M%S').replace(tzinfo=now_cn.tzinfo)
                     except ValueError:
                         invalid_dates+=1;continue
-                    if stamp>now_cn or (expected_day and stamp.date().isoformat()!=expected_day):
+                    if stamp>received_at or (expected_day and stamp.date().isoformat()!=expected_day):
                         invalid_dates+=1;continue
                     amount=None
                     if len(fields)>35:

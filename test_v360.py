@@ -117,6 +117,6 @@ for elem in ['risk-tier-banner','reduction-form','reduction-result','manual-trad
     assert elem in parser.ids,elem
 assert 'V3.6.1' in html and (root/'VERSION.txt').read_text().strip()=='3.6.1'
 assert "EXPECTED_VERSION = '3.6.1'" in (root/'setup_autostart.py').read_text()
-assert '3.6.1' in (root/'检查网页版本.command').read_text()
+assert '--verify-build' in (root/'检查网页版本.command').read_text()
 subprocess.run(['node','--check',str(root/'static/dashboard.js')],check=True)
 print('PASS: quote provenance, missing/freeze/jump, 50/80/100 risk tiers, reduction scenarios, manual trade journal, forward-only equity series, Chan/MACD crosscheck, mocked polling, DOM IDs, syntax and installer version')

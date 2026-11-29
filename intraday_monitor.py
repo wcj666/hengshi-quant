@@ -24,7 +24,9 @@ from trade_signals import build_signals
 from quote_health import assess, parse_provider_time
 from risk_extensions import tier_alerts,risk_level
 from portfolio_journal import record_equity
-from account_snapshot import save_display_snapshot
+from account_snapshot import holding_codes, save_display_snapshot
+from action_center import holding_reminders
+from sell_execution import review_sell_signals
 from alert_journal import capture_rows, persist_cycle, followup_signals, ledger_notice
 from reminder_policy import apply_policy
 import strategy_runtime as strategy
@@ -193,17 +195,16 @@ def evaluate(cfg, feed, *, demo=False,strategy_account=None,execution_costs=None
     events=[]
     for c in cfg.get('alert_levels',[]):
         code=code_str(c['code']);r=quotes.get(code)
-        if not r or r['price'] is None:continue
+        if code not in positions or not r or r['price'] is None:continue
         price=r['price'];lo=valid_price(c.get('below'));hi=valid_price(c.get('above'))
         if lo is not None and price<=lo:
             events.append({'code':code,'name':r['name'],'kind':'跌破观察价','level':lo,'price':price})
         if hi is not None and price>=hi:
             events.append({'code':code,'name':r['name'],'kind':'突破观察价','level':hi,'price':price})
-    for code,r in quotes.items():
+    for code,position in positions.items():
+        r=quotes[code]
         if r['price'] is None:continue
-        # Only positions or manually locked trade plans can trigger stop/take-profit alarms.
-        if code not in positions and code not in cfg.get('trade_plans',{}):continue
-        lv=make_levels(cfg,code,price=r['price'],position=positions.get(code),asset_type=r['asset_type'])
+        lv=make_levels(cfg,code,price=r['price'],position=position,asset_type=r['asset_type'])
         if not lv or not lv.get('valid_order'):continue
         price=r['price']
         if price<=lv['stop_loss']:
@@ -215,12 +216,12 @@ def evaluate(cfg, feed, *, demo=False,strategy_account=None,execution_costs=None
     held_prices={code:r['price'] for code,r in quotes.items() if code in positions and r['price'] is not None}
     risk=compute(cfg,held_prices,fresh=all(code in held_prices for code in positions),strategy_account=strategy_account,
                  previous_closes=previous_closes,watch_quotes=[{'code':r['code'],'name':r['name'],'price':r['price'],'asset_type':r['asset_type']}
-                               for r in quotes.values() if r['asset_type'] in ('stock','etf')],
+                               for r in quotes.values() if r['held'] and r['asset_type'] in ('stock','etf')],
                  execution_costs=execution_costs)
     if demo:
         from pnl_engine import calculate as calculate_pnl
         risk['pnl']=calculate_pnl(cfg,{},valid=False)
-    if risk['valid']:
+    if positions and risk['valid']:
         events.extend(tier_alerts(risk))
     return quotes,events,risk
 
@@ -239,55 +240,46 @@ def dedup_events(events,day, *, demo):
     return new
 
 
+def _is_urgent_risk_notice(e):
+    return bool(
+        e.get('trigger') in ('stop', 'breakdown')
+        or e.get('code') == 'PORT'
+        or (isinstance(e.get('tier'), (int, float)) and e['tier'] >= 80)
+    )
+
+
+def voice_notice(e):
+    """Speak short Chinese warning on macOS for urgent stop/drawdown alerts when sound is enabled."""
+    if platform.system() != 'Darwin' or e.get('test') or not e.get('sound') or not _is_urgent_risk_notice(e):
+        return False
+    name = str(e.get('name') or e.get('code') or '账户')
+    kind = str(e.get('kind') or '风控提醒')
+    speech = f"注意，{name}，{kind}，请立即核对券商行情"
+    try:
+        subprocess.Popen(['say', speech], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
 def native_notice(e):
     if platform.system()!='Darwin':return False
-    observation = not e.get('side') and e.get('category') in ('t', 'reduce') and e.get('code') != 'PORT'
+    blocker = e.get('sell_execution_blocker')
+    observation = (not e.get('side') or blocker) and e.get('category') in ('t', 'reduce') and e.get('code') != 'PORT'
     msg = (e.get('reason') if ledger_notice(e) else '这是衡势桌面提醒测试，请查看横幅或通知中心。' if e.get('test') else
            f"{e['name']} {e['kind']}：价格/回撤 {e['price']}；参考位 {e['level']}，请核对券商行情"
-           + ('。仅条件观察，不提供下单数量。' if observation else ''))
+           + (f'。{blocker}。' if blocker else '。仅条件观察，不提供下单数量。' if observation else ''))
     applescript='display notification '+json.dumps(msg,ensure_ascii=False)+' with title "衡势 · 盘中提醒（非委托）"'
     if e.get('sound') is True:applescript+=' sound name "Glass"'
     try:
         subprocess.run(['osascript','-e',applescript],check=True,timeout=8,capture_output=True)
+        voice_notice(e)
         return True
     except subprocess.TimeoutExpired:return None
     except (OSError,subprocess.SubprocessError):return False
 
 
-def journal_diagnostics(cfg, quotes, snapshot, active_signals, now):
-    """Archive relevant V1 gates when a prepared candidate reaches its trigger."""
-    if not strategy.enabled(cfg):
-        return []
-    from strategy_setup import evaluate_entry
-    dates = snapshot.get('trading_dates') or []
-    today = str(now.date())
-    if today not in dates or dates.index(today) == 0:
-        return []
-    previous = dates[dates.index(today) - 1]
-    active = {row['code'] for row in active_signals if row.get('trigger') == 'v1_entry'}
-    blocked = []
-    for code, plan in cfg.get('trade_plans', {}).items():
-        quote = quotes.get(code, {})
-        price = valid_price(quote.get('price'))
-        trigger = valid_price(plan.get('trigger_price'))
-        if (code in active or quote.get('held') or not price or not trigger or price < trigger
-                or plan.get('signal_date') != previous or plan.get('setup_verified') is not True):
-            continue
-        result = evaluate_entry(cfg, code, quote, snapshot, now=now)
-        if not result['blockers']:
-            continue
-        key = f'{today}|entry_blocked|{code}|{trigger}|{result["blockers"]}'
-        blocked.append({
-            'id': hashlib.sha256(key.encode()).hexdigest()[:20], 'code': code,
-            'name': quote.get('name', code), 'title': 'V1新增条件受阻', 'trigger': 'v1_entry',
-            'category': 'diagnostic', 'price': price, 'level': trigger,
-            'reason': '已进入计划观察范围，继续等待条件复核。',
-            'blockers': result['blockers'],
-        })
-    return blocked
-
-
-def inactive_alert_reason(row, quotes, state, diagnostics, now):
+def inactive_alert_reason(row, quotes, state, now):
     if row.get('config_hash') and row['config_hash'] != state.get('config_hash'):
         return '持仓或设置已更新，原提醒随旧台账失效。'
     if (state.get('quote_health') or {}).get('block_trade_signals'):
@@ -316,15 +308,13 @@ def inactive_alert_reason(row, quotes, state, diagnostics, now):
         current = next((item for item in observations if item.get('code') == code), None)
         if current and current.get('reason'):
             return current['reason']
-    blocked = next((s for s in diagnostics if s.get('code') == code and s.get('trigger') == trigger), None)
-    if blocked and blocked.get('blockers'):
-        return '；'.join(blocked['blockers'])
     return '后续轮询未再满足原提醒条件，未记录更具体的失效原因。'
 
 
 def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     cycle_started_monotonic=time.monotonic()
     now=now_cn();cfg=load_config(ROOT/'config.json')
+    held_codes=holding_codes(cfg)
     demo=(mode=='demo');market_open=in_session(now)
     cal_ok,cal_msg=verified_trading_date(now.date(),demo)
     auction_phase=current_auction_phase(now)
@@ -346,8 +336,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
            'trade_signals':[],'new_trade_signals':[],'recent_trade_signals':[],
            'warning':'仅参考提醒、不自动交易；数据可能延迟、冻结或缺失；本地轮询并非交易所级实时行情。'}
     if SIGNAL_HISTORY.exists():
-        try:state['recent_trade_signals']=[json.loads(x) for x in
-            SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if x.strip()]
+        try:state['recent_trade_signals']=holding_reminders(held_codes, [json.loads(x) for x in
+            SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if x.strip()])
         except (OSError,ValueError):pass
     if not should_fetch:
         if market_open and not cal_ok: state['status']='交易日历核验失败，已暂停行情和提醒'
@@ -460,19 +450,25 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     # Live trade-review signals are not order instructions. Only regular-session,
     # calendar-verified polling data can create popup events; auction/demo/probe cannot.
     state['fetch_finished_at']=dt.datetime.now(dt.timezone.utc).isoformat()
-    active_signals=build_signals(cfg,quotes,risk,trading_day=now.date(),snapshot=state,now=dt.datetime.now(CST),
+    held_quotes={code:quote for code,quote in quotes.items() if code in held_codes}
+    signal_cfg={**cfg, 'watchlist':holding_reminders(held_codes, cfg.get('watchlist', []))}
+    active_signals=build_signals(signal_cfg,held_quotes,risk,trading_day=now.date(),snapshot=state,now=dt.datetime.now(CST),
         market_session=market_open and not probe and not health['block_trade_signals'],calendar_ok=cal_ok,demo=demo)
+    active_signals=holding_reminders(held_codes,active_signals)
     if not demo and not probe:
         if t_runtime.settings(cfg)['enabled']:
             t_runtime.refresh_minutes_async(OUT,cfg,now)
-        state['t_observe']=t_runtime.observe(OUT,cfg,quotes,risk,now=dt.datetime.now(CST),
+        state['t_observe']=t_runtime.observe(OUT,cfg,held_quotes,risk,now=dt.datetime.now(CST),
             market_session=market_open,calendar_ok=cal_ok)
+        for key in ('rows','signals'):
+            state['t_observe'][key]=holding_reminders(held_codes,state['t_observe'].get(key,[]))
         active_signals.extend(s for s in state['t_observe'].get('signals',[])
                               if not health['block_trade_signals'] or ledger_notice(s))
         book = t_runtime.ledger(OUT, cfg, now)
         active_signals = apply_policy(OUT, cfg, active_signals, now=now)
         active_signals = followup_signals(OUT, active_signals, cfg.get('positions', []),
             book.get('availability') or {}, cfg.get('reconciled_trades', []), now=now)
+        active_signals = review_sell_signals(cfg, active_signals, held_quotes, book.get('availability') or {}, now)
     state['trade_signals']=active_signals
     seen=read_json(SIGNAL_SENT,{'date':str(now.date()),'ids':[]})
     seen_ids=set(seen.get('ids',[])) if seen.get('date')==str(now.date()) else set()
@@ -488,11 +484,12 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
         fresh_signals=[]
     state['new_trade_signals']=[{**x,'at':now.isoformat(timespec='seconds')} for x in fresh_signals]
     if SIGNAL_HISTORY.exists() and mode=='live':
-        try:state['recent_trade_signals']=[json.loads(line) for line in
-            SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if line.strip()]
+        try:state['recent_trade_signals']=holding_reminders(held_codes, [json.loads(line) for line in
+            SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if line.strip()])
         except (OSError,ValueError):pass
-    no_required_prices=not any(x['price'] is not None for x in quotes.values())
+    no_required_prices=not any(x['price'] is not None for x in held_quotes.values())
     state['status']=('演示数据，仅验证程序' if demo else '休市期间连接测试（无交易信号）' if probe and not market_open
+                      else '当前无持仓，盘中提醒暂停' if not held_codes
                       else '行情接口异常或无价格，暂停提醒' if no_required_prices
                       else '持仓报价缺失：'+ '、'.join(health['missing'])+'，暂停本轮新信号' if health['missing']
                       else '报价异常/停滞疑似，暂停本轮新信号' if health['block_new_signals']
@@ -504,12 +501,10 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
         try:
             recording_signals = []
             recording_events = []
-            diagnostics = []
             if not no_required_prices and not health['block_trade_signals']:
                 recording_events = events
-                diagnostics = journal_diagnostics(cfg, quotes, state, active_signals, journal_clock)
-                recording_signals = active_signals + diagnostics
-            else:
+                recording_signals = active_signals
+            elif held_codes:
                 gaps = ['、'.join(health.get(key, [])) for key in
                         ('missing', 'stale_source', 'unverified_source', 'invalid_jump', 'suspected_freeze')]
                 affected = '、'.join(gap for gap in gaps if gap)
@@ -528,7 +523,7 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                 send=lambda row:native_notice({**row,'sound':(cfg.get('execution_preferences') or {}).get('native_sound') is True}),
                 clock=now_cn, trades=cfg.get('reconciled_trades',[]),
                 inactive_reason=lambda row: inactive_alert_reason(
-                    row, quotes, state, diagnostics, journal_clock),
+                    row, held_quotes, state, journal_clock),
             )
             if archived['attempted']:
                 state['notifications_attempted']=archived['attempted']
@@ -551,7 +546,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     recent=[]
     if not demo and HISTORY_FILE.exists():
         try:
-            recent=[json.loads(x) for x in HISTORY_FILE.read_text(encoding='utf-8').splitlines()[-20:] if x.strip()]
+            recent=holding_reminders(held_codes, [json.loads(x) for x in
+                HISTORY_FILE.read_text(encoding='utf-8').splitlines()[-20:] if x.strip()])
         except (OSError,ValueError):pass
     state['recent_alerts']=recent
     state['fetch_finished_at']=dt.datetime.now(dt.timezone.utc).isoformat()

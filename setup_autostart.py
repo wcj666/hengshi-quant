@@ -269,6 +269,14 @@ def print_status():
         print('日志目录:', OUTPUT)
     print('持仓配置:', APP / 'config.json')
 
+def verify_build():
+    from release_build import check_running_release, release_info
+
+    installed = release_info(APP)
+    print(f'已安装程序 V{installed["version"]} · 构建 {installed["build"]}')
+    checked = check_running_release(URL, installed)
+    print(f'运行构建 {installed["build"]} · {len(checked)} 项页面与接口检查通过')
+
 
 def install():
     if sys.platform != 'darwin':
@@ -306,6 +314,7 @@ def install():
     actual = served_version()
     if actual != EXPECTED_VERSION:
         raise RuntimeError(f'升级未完成：网页目前显示 V{actual}，目标是 V{EXPECTED_VERSION}。请将上方检测结果发给我，别以旧网页作为新功能使用。')
+    verify_build()
     import webbrowser
     webbrowser.open(URL)
     print('\n以后每天：Mac登录后，直接双击桌面快捷方式或浏览器书签，不需要打开终端。')
@@ -341,11 +350,13 @@ def main():
     g.add_argument('--install', action='store_true')
     g.add_argument('--uninstall', action='store_true')
     g.add_argument('--status', action='store_true')
+    g.add_argument('--verify-build', action='store_true')
     g.add_argument('--open', action='store_true')
     a = p.parse_args()
     if a.install: install()
     elif a.uninstall: uninstall()
     elif a.status: print_status()
+    elif a.verify_build: verify_build()
     elif a.open: open_dashboard()
 
 

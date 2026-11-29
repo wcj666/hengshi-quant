@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 
+from broker_snapshot import adopted_broker_snapshot
 from trade_reconciliation import CN, CODE, cents, decimal, integer, position_signature, timestamp
 
 
@@ -24,7 +25,8 @@ def prepare(cfg, body, *, now=None, previous_snapshot=None):
     if asof.date() != now.date():
         raise ValueError('余额核对须使用今天的券商账户时间')
     previous = cfg.get('trade_reconciliation') or {}
-    anchors = [previous.get('broker_asof'), (previous_snapshot or {}).get('asof')]
+    anchors = [previous.get('broker_asof'), (previous_snapshot or {}).get('asof'),
+               adopted_broker_snapshot(cfg).get('asof')]
     anchors += [row.get('executed_at') for row in
                 cfg.get('reconciled_trades', []) + cfg.get('reconciled_cashflows', []) if isinstance(row, dict)]
     for value in filter(None, anchors):

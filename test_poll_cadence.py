@@ -12,9 +12,9 @@ script=(ROOT/'setup_autostart.py').read_text(encoding='utf-8')
 js=(ROOT/'static/dashboard.js').read_text(encoding='utf-8')
 web=(ROOT/'web_dashboard.py').read_text(encoding='utf-8')
 assert "'--interval', '10', '--notify'" in script
-assert 'setInterval(refreshMonitor,6000)' in js
+assert "if(visibleSection('overview','risk','intraday','signals-reduce','signals-t'))void refreshMonitor();},6000)" in js
 assert 'setInterval(refreshMarketContext,6000)' in js
-assert "state.get('config_hash')!=json_hash(current_cfg)" in web
+assert 'revision = json_hash(current_cfg)' in web and "state.get('config_hash')!=revision" in web
 assert "'positions':risk['positions'],'sizing':risk['sizing']" in (ROOT/'intraday_monitor.py').read_text(encoding='utf-8')
 assert 'renderSizing(r.sizing||[])' in js
 

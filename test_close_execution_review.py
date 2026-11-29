@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from alert_journal import capture_rows, persist_cycle, load_close_review, record_close_review
+from alert_journal import capture_rows, persist_cycle, load_close_review, load_journal, record_close_review
 from action_center import CN
 from portfolio_test_fixture import account_fixture
 from t_close_marks import capture_marks, load_marks, quote_targets
@@ -21,15 +22,16 @@ class CloseExecutionReviewTests(unittest.TestCase):
         self.during = datetime(2026, 11, 16, 10, 30, tzinfo=CN)
         self.close = self.during.replace(hour=15, minute=30)
         self.ident = 'a' * 20
-        self.code = '159971'
+        self.code = '159562'
 
-    def capture(self, ident=None, *, at=None, diagnostic=False):
+    def capture(self, ident=None, *, at=None, diagnostic=False, code=None):
         at = at or self.during
-        signal = dict(id=ident or self.ident, code=self.code, name='测试ETF', title='减仓提醒',
+        code = code or self.code
+        signal = dict(id=ident or self.ident, code=code, name='测试ETF', title='减仓提醒',
                       trigger='stop', category='diagnostic' if diagnostic else 'reduce',
                       price=.810, level=.820, shares=None if diagnostic else 300,
                       reason='跌到固定退出参考', blockers=['缺少完整行情'] if diagnostic else [])
-        return capture_rows([], [signal], {self.code:{'source_timestamp':at.isoformat()}},
+        return capture_rows([], [signal], {code:{'source_timestamp':at.isoformat()}},
                             {}, now=at, source='synthetic', config_hash='hash')[0]
 
     def fill(self, ident=None, quantity=200):
@@ -120,6 +122,45 @@ class CloseExecutionReviewTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(app.get(url, query_string={'day':self.day}).json['alerts']['summary']['missed'], 1)
         self.assertEqual(cfg.read_bytes(), before)
+
+    def test_views_hide_watchlist_and_zero_quantity_reminders_already_on_disk(self):
+        cfg = account_fixture()
+        cfg['positions'].append({**cfg['positions'][0], 'code': '600010', 'quantity': 0})
+        (self.root/'config.json').write_text(json.dumps(cfg))
+        watch = '600406'
+        old = 'b' * 20
+        persist_cycle(self.output, [self.capture(), self.capture(old, code=watch),
+                      self.capture('c' * 20, code='600010')], now=self.during)
+        client = create_app(self.root).test_client()
+        url = '/api/close-execution-review'
+        report = client.get(url, query_string={'day':self.day}).json['alerts']
+        self.assertEqual(report['summary']['total'], 1)
+        self.assertEqual([row['code'] for row in report['rows']], [self.code])
+        self.assertEqual([row['code'] for row in client.get('/api/alert-journal').json['rows']], [self.code])
+        response = client.post(url+'/'+old, headers={'X-CSRF-Token':CSRF},
+                               json={'day':self.day, 'outcome':'missed', 'reason':'合成测试'})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(len(load_journal(self.output, now=self.close)['rows']), 3)
+
+    def test_old_intraday_snapshot_only_exposes_current_holding_reminders(self):
+        from web_dashboard import json_hash
+
+        cfg = account_fixture()
+        (self.root/'config.json').write_text(json.dumps(cfg))
+        rows = [{'code': code} for code in (self.code, '600406', 'PORT')]
+        lists = ('alerts', 'recent_alerts', 'trade_signals', 'new_trade_signals', 'recent_trade_signals')
+        with patch('web_dashboard.datetime') as clock:
+            clock.now.return_value = self.during
+            clock.fromisoformat.side_effect = datetime.fromisoformat
+            state = {key: rows for key in lists}
+            state.update(fetch_finished_at=self.during.isoformat(), status='盘中', config_hash=json_hash(cfg),
+                         risk={'sizing': rows[:2]})
+            self.output.mkdir()
+            (self.output/'intraday_status.json').write_text(json.dumps(state))
+            data = create_app(self.root).test_client().get('/api/intraday').json
+        for key in lists:
+            self.assertEqual([row['code'] for row in data[key]], [self.code, 'PORT'], key)
+        self.assertEqual(data['risk']['sizing'], rows[:1])
 
 
 if __name__ == '__main__':

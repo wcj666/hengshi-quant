@@ -5,12 +5,32 @@ of segment feature sequences or recursive multi-timeframe Chan buy/sell points.
 Signals are structural *candidates* only and require second-level validation.
 """
 from __future__ import annotations
+from datetime import time, timedelta
 from typing import Any
 import math
 import pandas as pd
 
+CHAN_WINDOW_LABEL = '最近1年'
 MIN_BARS = 120
 OLD_PEN_CENTER_GAP = 4  # centers at least four standardized bars apart => at least 5 total
+
+
+def chan_window(clock):
+    """Return the one-year chart window bounded by completed daily bars."""
+    cutoff = clock.date() - timedelta(days=1) if clock.time() < time(15, 5) else clock.date()
+    start = clock.date() - timedelta(days=365)
+    return start, cutoff
+
+
+def limit_daily_window(history, start, cutoff):
+    """Apply the date bounds even if the provider returns a wider history."""
+    dates = pd.to_datetime(history['date'], errors='coerce')
+    mask = dates.notna() & dates.dt.date.between(start, cutoff)
+    if 'complete' in history:
+        mask &= history['complete'].eq(True)
+    result = history.loc[mask].copy()
+    result['date'] = dates[mask]
+    return result.sort_values('date').reset_index(drop=True)
 
 
 def _r(v: float) -> float:
@@ -198,12 +218,12 @@ def _point_candidates(strokes: list[dict], zones: list[dict], raw: list[dict]) -
 
 
 def analyze_chan_history(df: pd.DataFrame) -> dict[str,Any]:
-    """Use >=120 finished historical daily OHLC bars, with zero lookahead."""
+    """Analyze the supplied completed OHLC bars without lookahead."""
     try:raw=_as_ohlc(df)
     except (ValueError,KeyError) as exc:
         return {'valid':False,'reason':str(exc),'engine':'history-oldpen-v1','points':[]}
     if len(raw)<MIN_BARS:
-        return {'valid':False,'reason':f'真实完整日K线不足：仅{len(raw)}根；历史结构要求至少{MIN_BARS}根。上市时间短的转债不做缠论买卖点判断。',
+        return {'valid':False,'reason':f'真实完整日K线不足，仅{len(raw)}根，至少需要{MIN_BARS}根确认历史结构。',
                 'raw_count':len(raw),'engine':'history-oldpen-v1','points':[],
                 'interpretation':{'action':'继续观察','phase':'历史K线不足','summary':'历史样本不足，不做顶底或一二三类点判断。'}}
     merged=_merge(raw)

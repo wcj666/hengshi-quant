@@ -57,8 +57,6 @@ function render(data) {
   byId('after-sales').textContent = '预留后保守现金 ' + money(cash.cash_after_planned_sales)
     + ' · 预计手续费 ' + (cash.estimated_fees == null ? '待补' : money(cash.estimated_fees))
     + ' · 额外预留 ' + money(cash.safety_reserve);
-  byId('buy-budget').textContent = '全部成交后保守现金 ' + money(cash.cash_after_all_planned_sales)
-    + '（预留不代表实际损失）';
   byId('reserve').textContent = money(cash.minimum_reserve);
   byId('count').textContent = '当前持仓 ' + data.position_count + ' 只';
 
@@ -70,10 +68,6 @@ function render(data) {
       + ' · 额外预留 ' + money(item.safety_reserve)
       + ' · 仓位预计减少 ' + item.exposure_reduction_pct.toFixed(2) + ' 个百分点'),
     explanation(item.reason),
-  ));
-  rows('pending-sells', data.pending_sell_plan, '当前没有待确认可卖计划', item => tableRow(
-    cell(item.name, item.code), cell(quantity(item.quantity)), cell(quantity(item.available_now)),
-    cell(price(item.price)), explanation(item.reason, item.detail),
   ));
 
   const groups = [
@@ -89,15 +83,9 @@ function render(data) {
   byId('concentration-note').textContent = note.join(' · ');
   rows('concentrations', groups, data.data_verified ? '暂无已归组持仓' : '待核验收盘行情', item => tableRow(
     cell(item.name, item.group), cell(item.codes.join('、')), cell(money(item.value)),
-    cell(pct(item.pct)), cell(pct(item.pct_after_available)), cell(pct(item.pct_after_all)),
-  ), 6);
-
-  rows('buys', data.buy_plan, '暂无次日研究候选', item => tableRow(
-    cell(item.name, item.code), cell('待盘中核验'),
-    cell(price(item.trigger_price) + ' / ' + price(item.entry_price)),
-    cell([item.stop_loss, item.take_profit_1, item.take_profit_2].map(price).join(' / ')),
-    cell(item.reason),
+    cell(pct(item.pct)), cell(pct(item.pct_after_all)),
   ));
+
   rows('positions', data.positions, '暂无持仓', item => {
     const daily = cell(pct(item.daily_pct));
     daily.className = item.daily_pct > 0 ? 'gain' : item.daily_pct < 0 ? 'loss' : '';
@@ -106,7 +94,7 @@ function render(data) {
       + ' · 目标 ' + [exit.take_profit_1, exit.take_profit_2].map(price).join(' / ');
     return tableRow(
       cell(item.name, [item.code, item.sector || '行业待补'].join(' · ')),
-      cell(quantity(item.quantity), '可卖 ' + quantity(item.sellable_verified ? item.sellable : null)),
+      cell(quantity(item.quantity), '次日预计可卖 ' + quantity(item.next_session_sellable)),
       cell(price(item.price)), daily, cell(money(item.value)), cell(exit.status, levels),
     );
   }, 6);

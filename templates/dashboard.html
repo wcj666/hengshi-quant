@@ -6,11 +6,12 @@
   <meta name="csrf-token" content="{{ csrf }}">
   <title>衡势 · A股量化研究台</title>
   <link rel="icon" type="image/svg+xml" href="/static/hengshi-logo.svg">
-  <link rel="stylesheet" href="/static/dashboard.css?v=3.6.1-daily">
-  <script defer src="/static/dashboard.js?v=3.6.1-daily"></script>
+  <link rel="stylesheet" href="/static/dashboard.css?v=3.6.1-ledger-sync">
+  <script defer src="/static/dashboard.js?v=3.6.1-daily-live"></script>
+  <script defer src="/static/market_maxims.js?v=3"></script>
   {% include '_live_reminder_assets.html' %}
   <link rel="stylesheet" href="/static/reduction_preview.css?v=1">
-  <script defer src="/static/reduction_preview.js?v=2"></script>
+  <script defer src="/static/reduction_preview.js?v=3"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -29,8 +30,6 @@
       <details class="nav-group"><summary>交易观察</summary>
         <a href="/alert-journal" class="nav-link">◷ <span>盘中提醒记录</span></a>
         <a href="#signals-reduce" class="nav-link">↘ <span>减仓复核</span><b class="nav-counter" id="nav-count-reduce">0</b></a>
-        <a href="#signals-add" class="nav-link">↗ <span>新增观察</span><b class="nav-counter" id="nav-count-add">0</b></a>
-        <a href="#signals-switch" class="nav-link">⇄ <span>换仓比较</span><b class="nav-counter" id="nav-count-switch">0</b></a>
         <a href="#signals-t" class="nav-link">↔ <span>做T观察</span><b class="nav-counter" id="nav-count-t">0</b></a>
       </details>
       <details class="nav-group"><summary>更多工具</summary>
@@ -43,52 +42,12 @@
     <div class="side-footer"><div class="secure-dot"></div>仅本地运行<br><small>127.0.0.1 · 不连接券商 · 不自动交易</small></div>
   </aside>
   <main class="main">
-    <header class="topbar"><div><h1>A股量化研究台 <span class="version">v3.6.1</span></h1><p>看持仓 · 查风险 · 做研究</p></div><div class="top-actions"><span id="clock" class="clock">—</span><button id="refresh" class="btn ghost">↻ 更新显示</button></div></header>
+    <header class="topbar"><div><h1>A股量化研究台 <span class="version">v3.6.1</span></h1><p>看持仓 · 查风险 · 做研究</p></div><div class="top-actions"><span id="clock" class="clock">—</span><button id="focus-mode-toggle" class="btn ghost" type="button" aria-pressed="false">盘中专注视图</button><button id="refresh" class="btn ghost">↻ 更新显示</button></div></header>
     <div id="toast" role="status" aria-live="polite" class="toast hidden"></div>
     <div id="strong-alerts" class="strong-alerts" aria-live="polite"></div>
     <section id="overview">
       <div class="section-heading"><div><span class="eyebrow">01 / ACCOUNT OVERVIEW</span><h2>账户概览</h2></div><span id="data-badge" class="pill muted">数据状态待检查</span></div>
-      <div id="data-note" class="data-note">尚未加载行情</div>
-      <div class="panel action-panel">
-        <div class="panel-head"><div><h3>当前行动 · 先核条件再执行</h3><p id="action-status">正在读取行情与持仓。</p></div><button class="btn ghost" id="action-refresh" type="button">更新行动卡</button></div>
-        <div class="action-controls"><label>账户模式 <select id="execution-mode"><option value="normal">正常观察（保留所有风控）</option><option value="exit_only">退出休息（暂停新增和做T）</option></select></label><label><input id="native-sound" type="checkbox">桌面通知带声音</label><button class="btn ghost" id="save-execution" type="button">保存模式与通知</button><button class="btn ghost" id="enable-action-sound" type="button">启用并试听网页声音</button><button class="btn ghost" id="mute-action-sound" type="button">关闭网页声音</button><button class="btn ghost" id="test-action-desktop" type="button">测试桌面通知</button></div>
-        <p class="tip" id="action-sound-status" role="status">网页声音未启用，可点击试听。</p>
-        <p class="tip" id="action-desktop-status" role="status">正在读取桌面通知设置。</p>
-        <p class="tip">桌面通知是 Mac 系统横幅；底部弹窗显示在打开的衡势页面。网页声音需点击启用。重要持仓条件观察提醒一次；可执行复核未处理时最多提醒三次。行情失效或收盘后停止实时提醒。</p>
-        <div id="action-cards" class="action-grid"></div><p class="tip" id="action-note"></p>
-        <p class="tip">数量是当前核验上限，卖价不保证成交。暂无条件时等待；未确认的计划请到“我的持仓”核对。</p>
-      </div>
-      <section class="panel reduction-preview" id="reduction-preview" aria-labelledby="reduction-preview-title">
-        <div class="panel-head">
-          <div>
-            <h3 id="reduction-preview-title">组合减仓预览</h3>
-            <p>选择持仓并调整拟卖数量，按同一批行情测算卖后现金和仓位。</p>
-          </div>
-          <button class="btn ghost" type="button" id="reduction-preview-refresh">刷新数据</button>
-        </div>
-        <p id="reduction-preview-status" class="reduction-status" role="status">正在读取持仓和估算行情。</p>
-        <p id="reduction-preview-source" class="tip"></p>
-        <div class="reduction-controls">
-          <button class="btn primary" type="button" id="reduction-preview-suggest" disabled>套用规则草案</button>
-          <button class="btn ghost" type="button" id="reduction-preview-clear" disabled>清空选择</button>
-          <span class="tip" id="reduction-preview-draft"></span>
-        </div>
-        <div class="reduction-table-wrap" tabindex="0" role="region" aria-label="组合减仓预览持仓表">
-          <table class="reduction-table">
-            <thead>
-              <tr>
-                <th scope="col">选入</th><th scope="col">证券</th><th scope="col">当前参考</th>
-                <th scope="col">券商可卖记录</th><th scope="col">拟卖股/份</th>
-                <th scope="col">卖后持仓</th><th scope="col">预计净回款</th>
-              </tr>
-            </thead>
-            <tbody id="reduction-preview-positions"></tbody>
-          </table>
-        </div>
-        <div id="reduction-preview-notes" class="reduction-details"></div>
-        <dl class="reduction-metrics" id="reduction-preview-metrics" hidden></dl>
-        <p class="tip">回款按参考价、每只一次卖出及预估费用计算。卖后现金为账户可用资金估算，可取金额以券商为准。草案只用于预览。</p>
-      </section>
+      <div class="risk-tier-banner" id="risk-tier-banner" role="status" aria-live="polite">等待当前账户风险规则</div>
       <div class="stats market-stats" aria-label="账户资产快照">
         <div class="stat hero-stat">
           <div class="hero-upper">
@@ -122,9 +81,65 @@
         <div class="stat sub-stat cash-stat"><span>可用现金 <small>手动维护台账</small></span><strong id="cash">—</strong><div>交易后请更新持仓和现金</div></div>
         <div class="stat sub-stat accent remaining-stat"><span>剩余回撤预算</span><strong id="remaining">—</strong><div id="remaining-sub">等待核验</div></div>
       </div>
-      <div class="overview-shortcuts"><a class="btn primary" href="#risk">查看持仓</a><a class="btn ghost" href="#watch">自选分析</a><a class="btn ghost" href="#daily-observe">每日观察</a><span>行情自动更新 · 手动维护持仓与现金</span></div>
-      <div class="risk-tier-banner" id="risk-tier-banner" role="status" aria-live="polite">等待当前账户风险规则</div>
+      <div class="overview-shortcuts"><a class="btn primary" href="#risk">查看持仓</a><a class="btn ghost" href="/trade-reconcile#broker-sync">持仓同步</a><a class="btn ghost" href="/trade-reconcile">录入实际成交</a></div>
 
+      <div id="data-note" class="data-note">尚未加载行情</div>
+      <div class="panel action-panel">
+        <div class="panel-head"><div><h3>当前持仓行动</h3><p id="action-status">正在读取行情与持仓。</p></div><div class="btn-row"><button class="btn ghost" id="premarket-confirm-sellable" type="button" hidden>一键确认昨日老仓可卖</button><button class="btn ghost" id="action-refresh" type="button">更新行动卡</button></div></div>
+        <div id="closeout-checklist-banner" class="signal-note blocked" role="status" hidden></div>
+        <div id="premarket-events-banner" class="signal-note" role="status" hidden></div>
+        <div id="safety-distance-wrap" class="table-wrap" hidden></div>
+        <div id="action-cards" class="action-grid"></div><p class="tip" id="action-note"></p>
+        <a class="btn small ghost" href="#action-preferences">账户模式与提醒设置</a>
+        <p class="tip">数量是当前核验上限，卖价不保证成交。暂无条件时等待；未确认的计划请到“我的持仓”核对。</p>
+      </div>
+      <section class="panel" id="limit-up-playbook" aria-labelledby="limit-up-playbook-title">
+        <div class="panel-head"><h3 id="limit-up-playbook-title">龙头打板</h3></div>
+        <div class="strategy-rules">
+          <div><strong>板块与回封</strong><span>同板块多只票同步走强，领涨股开板后有买盘承接并回封。单票急拉或反复开板时跳过。</span></div>
+          <div><strong>先模拟，小仓试单</strong><span>优先管理现有持仓。正式试单只做一只，单笔最多用总资产的 5%。</span></div>
+          <div><strong>先定次日退出</strong><span>买入前写好次日离场条件。A 股当日新买的股票，从下一个交易日起可卖。</span></div>
+        </div>
+      </section>
+      <div id="market-maxims" class="market-maxims" data-status="loading" aria-labelledby="market-maxims-label">
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <div class="market-maxims-heading">
+            <span id="market-maxims-label" class="market-maxims-label">大A祖训</span>
+            <strong id="market-maxims-title">正在核对行情</strong>
+            <div class="market-maxims-session">
+              <span id="market-maxims-phase" hidden></span>
+              <time id="market-maxims-date" hidden></time>
+            </div>
+          </div>
+          <p id="market-maxims-match-meta" class="market-maxims-match-meta" hidden></p>
+          <p id="market-maxims-action" class="market-maxims-action" hidden><strong>怎么办</strong> <span id="market-maxims-action-text"></span></p>
+          <p id="market-maxims-detail" class="market-maxims-detail"></p>
+        </div>
+        <details id="market-maxims-more" class="market-maxims-more" hidden>
+          <summary id="market-maxims-more-title">其他命中</summary>
+          <ul id="market-maxims-matches" class="market-maxims-matches" role="list"></ul>
+        </details>
+        <ul id="market-maxims-indices" class="market-maxims-indices" aria-label="三大指数开盘涨幅" hidden></ul>
+        <small id="market-maxims-source" class="market-maxims-source" hidden></small>
+        <details id="market-maxims-catalog" class="market-maxims-catalog" hidden>
+          <summary id="market-maxims-catalog-title">祖训清单</summary>
+          <div id="market-maxims-rules"></div>
+        </details>
+      </div>
+      <div class="panel" id="market-activity" aria-labelledby="market-activity-title">
+        <div class="panel-head">
+          <div><h3 id="market-activity-title">大盘异动</h3><p>沪深合计 5 分钟成交额与指数方向</p></div>
+          <span id="market-activity-status" class="pill muted" role="status">读取中</span>
+        </div>
+        <div id="market-activity-metrics" class="scan-details" hidden>
+          <div><span>5 分钟成交额</span><strong id="market-activity-amount">—</strong></div>
+          <div><span>近期同期</span><strong id="market-activity-ratio">—</strong></div>
+          <div><span>上证指数</span><strong id="market-activity-sh">—</strong></div>
+          <div><span>深证成指</span><strong id="market-activity-sz">—</strong></div>
+        </div>
+        <p id="market-activity-time" class="tip" hidden></p>
+        <p id="market-activity-last" class="signal-note" hidden></p>
+      </div>
       <div class="panel strategy-panel" id="strategy-panel">
         <div class="panel-head"><div><h3>交易体系 V1 · 1～2周波段</h3><p>上升趋势缩量回调后转强 · 固定计划 · 每天最多新开1只 · 不加仓、不摊平</p></div><span id="strategy-status" class="pill muted">加载规则中</span></div>
         <div class="strategy-rules" id="strategy-rules"></div>
@@ -144,6 +159,37 @@
       </div>
       <details class="disclosure"><summary>净值历史记录</summary>      <div class="panel" id="curve-panel"><div class="panel-head"><div><h3>净值估算记录（从本版启用后开始）</h3><p>每个交易日最后一次有效公开快照，非券商正式收盘净值；持仓或现金变更可能造成曲线跳变。</p></div><button class="btn ghost" id="curve-refresh">↻ 更新曲线</button></div><div id="equity-curve-chart" class="equity-curve-chart">尚无有效快照记录。</div><p id="curve-source" class="tip">不填造历史收益。</p></div></details>
     </section>
+      <section class="panel reduction-preview" id="reduction-preview" aria-labelledby="reduction-preview-title">
+        <div class="panel-head">
+          <div>
+            <h3 id="reduction-preview-title">组合减仓预览</h3>
+            <p>选择持仓并调整拟卖数量，按同一批行情测算卖后现金和仓位。</p>
+          </div>
+          <button class="btn ghost" type="button" id="reduction-preview-refresh">刷新数据</button>
+        </div>
+        <p id="reduction-preview-status" class="reduction-status" role="status">正在读取持仓和估算行情。</p>
+        <p id="reduction-preview-source" class="tip"></p>
+        <div class="reduction-controls">
+          <button class="btn primary" type="button" id="reduction-preview-suggest" disabled>套用规则草案</button>
+          <button class="btn ghost" type="button" id="reduction-preview-clear" disabled>清空选择</button>
+          <span class="tip" id="reduction-preview-draft"></span>
+        </div>
+        <div class="reduction-table-wrap" tabindex="0" role="region" aria-label="组合减仓预览持仓表">
+          <table class="reduction-table">
+            <thead>
+              <tr>
+                <th scope="col">选入</th><th scope="col">证券</th><th scope="col">当前参考</th>
+                <th scope="col">券商可卖记录</th><th scope="col">拟卖股/份</th>
+                <th scope="col">卖后持仓</th><th scope="col">预计净回款</th>
+              </tr>
+            </thead>
+            <tbody id="reduction-preview-positions"></tbody>
+          </table>
+        </div>
+        <div id="reduction-preview-notes" class="reduction-details"></div>
+        <dl class="reduction-metrics" id="reduction-preview-metrics" hidden></dl>
+        <p class="tip">回款按参考价、每只一次卖出及预估费用计算。卖后现金为账户可用资金估算，可取金额以券商为准。草案只用于预览。</p>
+      </section>
     <section id="risk"><div class="section-heading"><div><span class="eyebrow">02 / PORTFOLIO CONTROL</span><h2>我的持仓</h2><p>按现金、单股仓位、个股止损距离及全账户预算估算新增股数，所有关键价位均单独标记。</p></div></div>
       <div class="panel"><div class="panel-head"><h3>现有持仓 <small>仅修改本地台账，不会向券商下单</small></h3><button id="chan-check-holdings" class="btn ghost">分析全部持仓（1～2周）</button></div><div id="chan-holdings-results" class="chan-holdings-results"></div><div id="positions-table" class="table-wrap"></div><details class="disclosure" id="position-editor"><summary>新增 / 编辑持仓</summary><h3 id="position-form-title">增加/更新持仓记录</h3><form id="position-form" class="position-form"><label>证券代码<input name="code" inputmode="numeric" maxlength="6" required placeholder="300274"></label><label>名称<input name="name" required maxlength="36" placeholder="阳光电源"></label><label>类型<select name="type"><option value="stock">股票</option><option value="etf">ETF</option><option value="convertible">可转债</option></select></label><label>行业（ETF按标的归组）<input name="sector" maxlength="40" placeholder="如：电力设备；未知可暂留空"></label><label>组合主题（选填）<input name="theme" maxlength="40" placeholder="如：半导体"></label><label>数量<input type="number" name="quantity" min="0" step="1" required></label><label>持仓成本<input type="number" name="cost" min="0.001" step="0.001" required></label><label>基准参考价<input type="number" name="baseline_price" min="0.001" step="0.001" required></label><div class="form-actions"><button class="btn primary" type="submit" id="position-save">保存台账</button><button type="button" class="btn ghost" id="position-clear">清空表单</button></div></form><p class="tip">成交之后，需要同步修改数量、现金和新持仓记录；不能仅删除持仓但不增加卖出所得现金。基准参考价只供显示，不用于假装交易成交。</p></details></div>
       <div class="panel"><div class="panel-head"><h3>V1新开仓额度核验</h3><span class="pill">买入以100股整数倍计算</span></div><div id="sizing-table" class="table-wrap"></div><p class="tip">只对后端通过V1的固定计划计算；额度包含至少20元费用滑点预留。少于100股取消，不通过挪近止损凑手数。实际成交可能超出计划风险。</p></div>
@@ -151,7 +197,7 @@
         <form id="reduction-form" class="inline-form"><label>选择现有持仓<select name="code" id="reduction-code" required><option value="">请选择持仓</option></select></label><label>假设卖出数量<input name="quantity" type="number" min="1" step="1" placeholder="如100" required></label><button type="submit" class="btn primary">模拟减仓</button></form>
         <div id="reduction-result" class="signal-note">本工具仅计算风险情景，不会向券商下单，也不会登记成交。</div>
       </div></details>
-      <div class="panel"><div class="panel-head"><div><h3>更新实际成交</h3><p>按券商数据确认后，同步更新本地持仓和现金。</p></div><a class="btn primary" href="/trade-reconcile">成交对账</a></div></div>
+      <div class="panel"><div class="panel-head"><div><h3>更新实际成交</h3><p>按券商数据确认后，同步更新本地持仓和现金。</p></div><div class="btn-row"><a class="btn primary" href="/trade-reconcile#broker-sync">持仓同步</a><a class="btn ghost" href="/trade-reconcile">录入实际成交</a></div></div></div>
       <details class="disclosure"><summary>成交历史与仅记笔记</summary>      <div class="panel" id="trade-ledger"><div class="panel-head"><div><h3>成交记录</h3><p>仅记笔记适用于持仓和现金已经更新的成交。</p></div><button class="btn ghost" id="trades-refresh">↻ 查看历史</button></div>
         <form id="manual-trade-form" class="trade-entry-form">
           <label>成交日期<input type="date" name="date" required></label><label>证券代码<input name="code" maxlength="6" inputmode="numeric" placeholder="300274" required></label>
@@ -164,7 +210,7 @@
         <p class="tip">成交记录仅存在Mac本地，不会与券商账户自动同步，也不会自动调整持仓成本、数量或现金。请避免重复登记。</p>
         <div id="trades-table" class="table-wrap">暂无成交记录。</div>
       </div></details>
-      <div class="panel"><h3>更新账户现金</h3><form id="account-form" class="inline-form"><label>券商可用现金（元）<input name="cash" type="number" min="0" step="0.01" required></label><button class="btn primary" type="submit">保存现金</button></form></div>
+      <div class="panel"><h3>更新账户现金</h3><form id="account-form" class="inline-form"><label>券商可用现金（元）<input name="cash" type="number" min="0" step="0.01" required></label><button class="btn primary" type="submit">保存现金</button><button class="btn ghost" type="reset">撤销修改</button></form></div>
     </section>
     <section id="intraday"><div class="section-heading"><div><span class="eyebrow">03 / INTRADAY POLLING</span><h2>盘中行情与风控提醒</h2><p>仅在A股交易时段自动抓取公开快照；无交易所级行情时间戳校验，提示需与券商核对。</p></div><span class="pill muted" id="monitor-pill">未启动</span></div>
       <div class="panel"><div class="panel-head"><div><h3>轮询进程状态</h3><p id="monitor-status">尚未发现后台监控进程</p></div><button id="monitor-refresh" class="btn ghost">↻ 刷新监控</button></div>
@@ -173,22 +219,37 @@
       <div id="quote-health-banner" class="signal-note">数据源质量：尚未检查。源时间戳与本机抓取时间分开展示。</div>
       <div id="quote-health-table" class="table-wrap"></div>
       <h3>持仓及自选股最新抓取价格</h3><div class="table-wrap" id="intraday-quotes">暂无数据</div>
-      <h3>本次新触发提醒</h3><div class="table-wrap" id="intraday-alerts">暂无新提醒</div>
+      <h3>当前持仓提醒</h3><div class="table-wrap" id="intraday-alerts">暂无新提醒</div>
       <p id="monitor-errors" class="tip"></p></div>
       <div class="panel"><h3>启动盘中监控</h3><div class="btn-row"><button type="button" id="test-trade-popup" class="btn ghost">测试底部弹窗（纯演示）</button></div><p>本地网页登录后台服务保持运行，另开一个终端启动监控进程。也可安装登录后自动监控，无需一直保持网页打开。</p>
       <div class="command">python intraday_monitor.py --mode live --interval 10 --notify</div>
       <p>登录自动启动：</p><div class="command">python install_intraday_mac.py --interval 10</div>
       <p class="tip">macOS时区可以是日本时间，监控仍按北京时间识别A股交易时段。务必检查持仓与现金台账是否为最新。</p></div>
     </section>
-    <section id="scanner"><div class="section-heading"><div><span class="eyebrow">04 / STOCK SCANNER</span><h2>强势股票筛选</h2><p>先批量快照筛选，再对候选做日线验证；评分只是研究排序。</p></div></div>        <div class="panel"><div class="panel-head"><div><h3>最近扫描</h3><p>扫描需要数分钟，完成后自动更新。</p></div></div><div class="scan-details"><div><span>报告模式</span><strong id="scan-mode">—</strong></div><div><span>生成时间</span><strong id="scan-time">—</strong></div><div><span>收到报价</span><strong id="scan-count">—</strong></div><div><span>日线复核</span><strong id="verify-count">—</strong></div></div><div class="btn-row"><button class="btn primary" id="live-scan">联网执行筛选</button><details class="demo-option"><summary>演示测试</summary><button class="btn ghost" id="demo-scan">运行演示（会替换报告）</button></details><a class="btn ghost" href="/report" target="_blank" rel="noopener">查看完整报告 ↗</a></div><p id="scan-source" class="tip"></p><p id="job-message" class="job-msg" role="status">本次网页会话未运行扫描</p></div>
-<div class="panel"><div class="table-tabs"><button class="table-tab selected" data-tab="verified">日线验证榜</button><button class="table-tab" data-tab="candidate">快照初筛榜</button><span class="table-help">最多显示前30名</span></div><div id="ranking-table" class="table-wrap"></div></div></section>
+    <section id="scanner">
+      <div class="section-heading"><div><h2>全市场筛选 · V1 买入</h2><p>按完整日线筛选，再核对盘中触发区间、交易计划和账户风控。</p></div></div>
+      <div class="panel">
+        <div class="panel-head"><h3>最近扫描</h3><button class="btn primary" id="live-scan">联网执行筛选</button></div>
+        <div class="scan-details"><div><span>日线日期</span><strong id="scan-time">—</strong></div><div><span>扫描范围</span><strong id="scan-count">—</strong></div><div><span>日线已复核</span><strong id="verify-count">—</strong></div><div><span>V1 形态通过</span><strong id="v1-eligible-count">—</strong></div></div>
+        <p id="scan-source" class="tip"></p><p id="job-message" class="job-msg" role="status">等待扫描</p>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>盘中可执行买入</h3><span id="v1-executable-count" class="pill muted">—</span></div>
+        <p id="v1-screen-message" class="signal-note" role="status">读取 V1 筛选结果…</p>
+        <div id="ranking-table" class="table-wrap"></div>
+        <details id="v1-pending-panel" class="analysis-details" hidden>
+          <summary>已通过 V1 形态，入场待核 <span id="v1-pending-count"></span></summary>
+          <div id="v1-pending-table" class="table-wrap"></div>
+        </details>
+      </div>
+    </section>
     <section id="daily-observe" class="daily-section">
-      <div class="section-heading"><div><h2>每日观察 · 最多 5 只</h2><p>按最近完整日线推荐研究候选，买入请另行查看交易计划。</p></div><span id="daily-pill" class="pill muted">读取中</span></div>
+      <div class="section-heading"><div><h2>每日观察 · 盘中最强 5 只</h2><p>沪深 A 股按当日涨幅排序，同涨幅按成交额排序。交易时段每分钟刷新公开行情快照。</p></div><span id="daily-pill" class="pill muted">读取中</span></div>
       <p id="daily-warning" class="signal-note blocked" role="status" hidden></p>
       <div class="daily-grid" id="daily-list"></div>
-      <div class="panel"><div class="panel-head"><h3>观察区管理</h3><button class="btn ghost" id="daily-refresh">↻ 更新显示</button></div>
+      <div class="panel"><div class="panel-head"><h3>榜单管理</h3><button class="btn ghost" id="daily-refresh">↻ 刷新盘中榜单</button></div>
       <form class="inline-form" id="daily-restore-form"><label>恢复被排除的股票代码<input name="code" inputmode="numeric" maxlength="6" placeholder="如 600406" required></label><button class="btn ghost" type="submit">取消排除</button></form>
-      <p id="daily-excludes" class="tip"></p></div>
+      <p class="tip">榜单排除 ST、退市及手动排除的股票。</p><p id="daily-excludes" class="tip" hidden></p></div>
     </section>
     <section id="sectors"><div class="section-heading"><div><span class="eyebrow">06 / SECTOR MOMENTUM</span><h2>行业强度排行榜</h2><p>按当日涨跌幅与上涨家数占比计算；不代表资金净流入。</p></div></div><div class="panel"><div id="sector-table" class="table-wrap"></div></div></section>
     <section id="watch"><div class="section-heading"><div><span class="eyebrow">07 / WATCHLIST</span><h2>我的证券观察池</h2><p>随时新增、删除；可在分析图上查看红色止损线、第一和第二止盈线，并自行锁定价位。</p></div></div>
@@ -218,20 +279,10 @@
         <p id="global-status" class="tip">来源：AKShare东方财富全球指数；海外市场时间按纽约、东京、首尔分别解释。</p>
       </div>
     </section>
-    <section id="signals-add" class="trade-section">
-      <div class="section-heading"><div><span class="eyebrow">SIGNALS / ADD · WATCH ONLY</span><h2>新增观察 · V1</h2><p>仅显示后端通过V1的次日固定计划；9:45后进入触发区间才复核，最多新开1只，已有仓位不加仓。</p></div><span id="signal-add-badge" class="pill muted">未监测</span></div>
-      <div id="signal-add-note" class="signal-note">需要盘中真实轮询数据，演示、竞价或历史数据不会触发新增。</div>
-      <div id="signal-add-list" class="signal-list"></div>
-    </section>
     <section id="signals-reduce" class="trade-section">
       <div class="section-heading"><div><span class="eyebrow">SIGNALS / REDUCE · RISK FIRST</span><h2>提示减仓</h2><p>持仓止损、跌破观察价、两级止盈、全账户回撤预警会列在这里，先复核实际报价。</p></div><span id="signal-reduce-badge" class="pill muted">未监测</span></div>
       <div id="signal-reduce-note" class="signal-note">信号不等于必须卖出，止损无法确保成交或封顶亏损。</div>
       <div id="signal-reduce-list" class="signal-list"></div>
-    </section>
-    <section id="signals-switch" class="trade-section">
-      <div class="section-heading"><div><span class="eyebrow">SIGNALS / SWITCH · TWO-STEP REVIEW</span><h2>提示换仓</h2><p>把“需复核减仓的持仓”与“突破且预算允许的观察股”做对照；不是一键卖出买入。</p></div><span id="signal-switch-badge" class="pill muted">未监测</span></div>
-      <div id="signal-switch-note" class="signal-note">必须先确认减仓在券商实际成交，再手动更新持仓、现金和预算，才可重新评价买入。</div>
-      <div id="signal-switch-list" class="signal-list"></div>
     </section>
     <section id="signals-t" class="trade-section">
       <div class="section-heading"><div><span class="eyebrow">SIGNALS / T · HOLDINGS ONLY</span><h2>做T条件观察</h2><p>只观察当前持仓：冲高回落后先卖，登记真实成交，再等价差和企稳接回。普通减仓不自动接回。</p></div><span id="t-count" class="pill muted">等待分钟行情</span></div>
@@ -257,7 +308,13 @@
         <div id="t-availability-list" class="table-wrap"></div><div id="t-cycle-list" class="table-wrap"></div>
       </div>
     </section>
-    <section id="settings"><div class="section-heading"><div><span class="eyebrow">08 / RULES</span><h2>交易规则参数</h2><p>V1固定规则通过下表核对；保存本地规则不会产生交易委托。</p></div></div><div class="panel"><h3>V1风险上限</h3><form id="strategy-settings-form" class="risk-form"><label>全部权益仓位上限 %<input name="max_exposure_pct" type="number" min="1" max="60" step="0.1" required></label><label>单一证券上限 %<input name="max_position_pct" type="number" min="1" max="15" step="0.1" required></label><label>同一行业上限 %<input name="max_sector_pct" type="number" min="1" max="30" step="0.1" required></label><label>最多持仓只数<input name="max_positions" type="number" min="1" max="4" step="1" required></label><label>费用滑点预留（元，至少20）<input name="fee_reserve" type="number" min="20" step="1" required></label><label>单笔总计划风险（元）<input name="per_trade_risk" type="number" min="21" max="150" step="1" required></label><label>账户风险预算（元）<input name="account_risk_budget" type="number" min="1" max="1000" step="1" required></label><button class="btn primary" type="submit">保存V1上限</button></form><p class="tip">仅可收紧已约定的上限；放宽规则需要新版本和明确复核，不作为盘中临时调整。</p></div><details class="disclosure"><summary>旧版比例模拟参数（V1不据此发信号）</summary><div class="panel"><p class="tip">以下仅影响旧版模拟，不替代V1固定价位、行业约束或费用预算。</p><form id="risk-form" class="risk-form"><label>普通个股模拟止损 %<input name="stop_stock" type="number" min="0.5" max="30" step="0.5" required></label><label>ETF模拟止损 %<input name="stop_etf" type="number" min="0.5" max="30" step="0.5" required></label><label>可转债模拟止损 %<input name="stop_convertible" type="number" min="0.5" max="30" step="0.5" required></label><label>默认第一止盈 %<input name="tp1_pct" type="number" min="1" max="100" step="1" required></label><label>默认第二止盈 %<input name="tp2_pct" type="number" min="1" max="100" step="1" required></label><label>单笔计划最大损失（元）<input name="per_trade_risk" type="number" min="1" required></label><label>单一股票仓位上限 %<input name="max_position_pct" type="number" min="1" max="60" step="1" required></label><label>最低收益 / 风险比<input name="min_reward_risk" type="number" min="1" max="10" step="0.1" required></label><label>突破后最多偏离 %<input name="max_breakout_extension_pct" type="number" min="0" max="10" step="0.5" required></label><button class="btn primary" type="submit">保存旧版模拟参数</button></form></div></details><div class="panel"><h3>每日自动执行</h3><p>关闭浏览器后，macOS 的 launchd 仍可按已设置的时间执行原有 <code>phase2.py</code>，网页下次打开会读取最新报告。安装前应先成功运行联网扫描。</p><div class="command">python install_schedule_mac.py --hour 16 --minute 45 --top 60</div><p class="tip">这里的16:45是Mac系统本地时间。若系统为日本时区，对应北京时间15:45。电脑关机、休眠或网络故障时不保证准时完成；周末及法定休市日也需要人工核对数据日期。</p></div></section>
+    <section id="settings"><div class="section-heading"><div><span class="eyebrow">08 / RULES</span><h2>交易规则参数</h2><p>V1固定规则通过下表核对；保存本地规则不会产生交易委托。</p></div></div><div class="panel" id="action-preferences"><h3>账户模式与提醒设置</h3>
+        <div class="action-controls"><label>账户模式 <select id="execution-mode"><option value="normal">正常观察（保留所有风控）</option><option value="exit_only">退出休息（暂停新增和做T）</option></select></label><label><input id="native-sound" type="checkbox">桌面通知带声音</label><button class="btn ghost" id="save-execution" type="button">保存模式与通知</button><button class="btn ghost" id="enable-action-sound" type="button">启用并试听网页声音</button><button class="btn ghost" id="mute-action-sound" type="button">关闭网页声音</button><button class="btn ghost" id="test-action-desktop" type="button">测试桌面通知</button></div>
+        <p class="tip" id="action-sound-status" role="status">网页声音未启用，可点击试听。</p>
+        <p class="tip" id="action-desktop-status" role="status">正在读取桌面通知设置。</p>
+        <p class="tip">桌面通知是 Mac 系统横幅；底部弹窗显示在打开的衡势页面。网页声音需点击启用。重要持仓条件观察提醒一次；可执行复核未处理时最多提醒三次。行情失效或收盘后停止实时提醒。</p>
+      </div>
+      <div class="panel"><h3>V1风险上限</h3><form id="strategy-settings-form" class="risk-form"><label>全部权益仓位上限 %<input name="max_exposure_pct" type="number" min="1" max="60" step="0.1" required></label><label>单一证券上限 %<input name="max_position_pct" type="number" min="1" max="15" step="0.1" required></label><label>同一行业上限 %<input name="max_sector_pct" type="number" min="1" max="30" step="0.1" required></label><label>最多持仓只数<input name="max_positions" type="number" min="1" max="4" step="1" required></label><label>费用滑点预留（元，至少20）<input name="fee_reserve" type="number" min="20" step="1" required></label><label>单笔总计划风险（元）<input name="per_trade_risk" type="number" min="21" max="150" step="1" required></label><label>账户风险预算（元）<input name="account_risk_budget" type="number" min="1" max="1000" step="1" required></label><button class="btn primary" type="submit">保存V1上限</button><button class="btn ghost" type="reset">撤销修改</button><small id="strategy-draft-status" role="status"></small></form><p class="tip">仅可收紧已约定的上限；放宽规则需要新版本和明确复核，不作为盘中临时调整。</p></div><details class="disclosure"><summary>旧版比例模拟参数（V1不据此发信号）</summary><div class="panel"><p class="tip">以下仅影响旧版模拟，不替代V1固定价位、行业约束或费用预算。</p><form id="risk-form" class="risk-form"><label>普通个股模拟止损 %<input name="stop_stock" type="number" min="0.5" max="30" step="0.5" required></label><label>ETF模拟止损 %<input name="stop_etf" type="number" min="0.5" max="30" step="0.5" required></label><label>可转债模拟止损 %<input name="stop_convertible" type="number" min="0.5" max="30" step="0.5" required></label><label>默认第一止盈 %<input name="tp1_pct" type="number" min="1" max="100" step="1" required></label><label>默认第二止盈 %<input name="tp2_pct" type="number" min="1" max="100" step="1" required></label><label>单笔计划最大损失（元）<input name="per_trade_risk" type="number" min="1" required></label><label>单一股票仓位上限 %<input name="max_position_pct" type="number" min="1" max="60" step="1" required></label><label>最低收益 / 风险比<input name="min_reward_risk" type="number" min="1" max="10" step="0.1" required></label><label>突破后最多偏离 %<input name="max_breakout_extension_pct" type="number" min="0" max="10" step="0.5" required></label><button class="btn primary" type="submit">保存旧版模拟参数</button><button class="btn ghost" type="reset">撤销修改</button></form></div></details><div class="panel"><h3>每日自动执行</h3><p>关闭浏览器后，macOS 的 launchd 仍可按已设置的时间执行原有 <code>phase2.py</code>，网页下次打开会读取最新报告。安装前应先成功运行联网扫描。</p><div class="command">python install_schedule_mac.py --hour 16 --minute 45 --top 60</div><p class="tip">这里的16:45是Mac系统本地时间。若系统为日本时区，对应北京时间15:45。电脑关机、休眠或网络故障时不保证准时完成；周末及法定休市日也需要人工核对数据日期。</p></div></section>
     <dialog class="plan-dialog" id="plan-dialog" aria-labelledby="plan-title">
       <div class="modal-head"><div><div class="eyebrow">TRADE PLAN · FIXED LEVELS</div><h3 id="plan-title">设置关键止盈止损价</h3></div><button class="btn small ghost" type="button" id="plan-close">关闭 ×</button></div>
       <p id="plan-description" class="tip">红色为止损，绿色为第一止盈，蓝色为第二止盈。这些价格是参考线，不会自动下单。</p>
@@ -287,7 +344,7 @@
       <div class="popup-actions"><button class="btn small primary" id="trade-popup-detail">查看分栏</button><button class="btn small ghost" id="trade-popup-dismiss">知道了</button></div>
       <small>仅公开行情研究提示，未核验交易所级时间戳；不会自动下单。</small>
     </div>
-    <footer>衡势 v3.6.1 · 公开行情仅供研究 · 本地台账，不自动交易</footer>
+    <footer>衡势 v3.6.1 · 公开行情仅供研究 · 本地台账，不自动交易 · <small id="running-build" data-build="{{ release.build }}">构建 {{ release.build }}</small></footer>
   </main>
 </body>
 </html>

@@ -15,7 +15,7 @@ class StrategyDashboardTests(unittest.TestCase):
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const nodes=new Map();
 function element(id){if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',className:'',style:{},classList:{add(){},remove(){}},addEventListener(){},close(){this.closed=true;},showModal(){this.open=true;}});return nodes.get(id);}
-const context={console,Intl,Date,JSON,Number,String,Math,Set,Map,Array,Error,Promise,encodeURIComponent,
+const context={assert,console,Intl,Date,JSON,Number,String,Math,Set,Map,Array,Error,Promise,encodeURIComponent,
  document:{querySelector(){return {content:'csrf'};},getElementById:element,addEventListener(){}},
  localStorage:{getItem(){return '[]';},setItem(){}},setTimeout(){return 1;},clearTimeout(){},setInterval(){},
  window:{addEventListener(){}},confirm(){return true;}};
@@ -24,6 +24,71 @@ vm.runInContext(CODE,context);
 '''.replace('CODE', json.dumps(code))
         result = subprocess.run(['node', '-e', harness], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_draft_survives_polling_focus_change_and_resets_to_current_rules(self):
+        self.run_js(r'''
+const form=$('strategy-settings-form'),listeners={};
+form.id='strategy-settings-form';
+form.addEventListener=(name,fn)=>{listeners[name]=fn;};
+form.elements=Object.fromEntries(STRATEGY_FIELDS.map(key=>[key,{value:''}]));
+STRATEGY={enabled:true,settings:{max_exposure_pct:55,fee_reserve:22},account:{}};
+trackDraft(form,()=>renderStrategy());
+renderStrategy();
+form.elements.max_exposure_pct.value='40';listeners.input();
+document.activeElement=form.elements.fee_reserve;
+STRATEGY.settings.max_exposure_pct=51;
+renderStrategy();
+assert.equal(form.elements.max_exposure_pct.value,'40');
+listeners.reset({preventDefault(){}});
+assert.equal(form.elements.max_exposure_pct.value,51);
+assert.equal(editedForms.size,0);
+''')
+
+    def test_state_and_live_quote_response_for_different_ledgers_do_not_mix(self):
+        self.run_js(r'''
+(async()=>{
+ let events=[];
+ STORE={account_revision:'a',config:{cash:800,positions:[{code:'000111'}]}};
+ render=s=>{events.push(['state',s.account_revision,s.config.cash,s.config.positions[0].code]);};
+ refreshStrategy=async()=>{};
+ applyLiveAccountSnapshot=()=>{events.push(['monitor',STORE.account_revision]);return true;};
+ renderTradeSignals=()=>{};
+ api=async path=>{
+  if(path==='/api/state')return {account_revision:'b',config:{cash:1200,positions:[{code:'000222'}]}};
+  return {account_revision:'b',mode:'live',market_session:true,calendar_ok:true,risk:{valid:true},quote_health:{all_held_usable:true}};
+ };
+ await refreshMonitor();
+ assert.deepEqual(events,[['state','b',1200,'000222'],['monitor','b']]);
+ let releaseOld;
+ api=()=>new Promise(resolve=>{releaseOld=resolve;});
+ const stale=refreshMonitor();
+ stateRead++;STORE={account_revision:'c',config:{}};
+ releaseOld({account_revision:'b'});
+ await stale;
+ assert.equal(events.length,2);
+})();
+''')
+
+    def test_broker_total_pnl_and_homepage_task_order(self):
+        template=(ROOT/'templates/dashboard.html').read_text(encoding='utf-8')
+        self.assertLess(template.index('id="equity"'),template.index('id="action-cards"'))
+        self.assertLess(template.index('id="risk-tier-banner"'),template.index('id="action-cards"'))
+        self.assertLess(template.index('id="action-cards"'),template.index('id="market-maxims"'))
+        self.assertIn('href="/trade-reconcile#broker-sync"',template)
+        self.assertIn('id="running-build"',template)
+        self.run_js(r'''
+let pnl;
+applyHistoricalAccountSnapshot=s=>{pnl=s.risk.pnl.floating_pnl;return true;};
+const broker={broker_total_pnl:24,broker_floating_pnl:11,positions:[]};
+applyBrokerAccountSnapshot(broker);
+assert.equal(pnl,24);
+assert.ok($('floating-label').innerHTML.includes('总盈亏'));
+applyBrokerAccountSnapshot({...broker,broker_total_pnl:0});
+assert.equal(pnl,0);
+delete broker.broker_total_pnl;
+applyBrokerAccountSnapshot(broker);
+assert.equal(pnl,11);
+''')
 
     def test_unknown_fixed_stop_retains_complete_assets_and_pnl(self):
         self.run_js(r'''
@@ -56,23 +121,69 @@ refresh=async()=>{calls.push('refresh');return true;};
 })();
 ''')
 
-    def test_daily_cards_show_research_without_exposing_execution_levels(self):
+    def test_daily_cards_show_current_quotes_and_clear_when_market_data_is_unavailable(self):
         self.run_js(r'''
-const entry={code:'600150',name:'中国船舶',asof:'2026-11-18',close:34.71,pct:2.15,volume_ratio:1.41,
- reasons:['收在日内高点','放量转强'],stop_loss:33.69,take_profit_1:36.41,max_buy_shares:100};
-DAILY={mode:'live',asof:entry.asof,stale:false,shortlist:[entry],status:'V1账户未通过',disclaimer:'旧文案'};
+const sourceTime='2026-11-26T10:04:02+08:00';
+const entry={code:'600150',name:'中国船舶',source_timestamp:sourceTime,price:34.71,pct:2.15,amount:241000000,
+ close:34.31,stop_loss:33.69,take_profit_1:36.41,max_buy_shares:100};
+const shortlist=Array.from({length:6},(_,index)=>({...entry,code:String(600150+index)}));
+DAILY={phase:'live',asof:sourceTime,shortlist,excluded:['600199']};
 renderDailyObserve();
 const card=$('daily-list').innerHTML;
-for(const value of ['中国船舶','600150','34.71','+2.15%','收在日内高点','加入自选','不再推荐']){
- if(!card.includes(value))throw Error('missing research card detail: '+value);
+for(const value of ['中国船舶','600150','最新价','34.710','+2.15%','2.41 亿元','10:04:02','加入自选','从榜单排除','#5']){
+ assert.ok(card.includes(value),`missing live card detail: ${value}`);
 }
-for(const value of ['止损','止盈','33.69','36.41','理论最多']){
- if(card.includes(value))throw Error('research card exposed an execution field: '+value);
+for(const value of ['600155','收盘','34.31','止损','止盈','33.69','36.41','理论最多']){
+ assert.ok(!card.includes(value),`live card exposed an unrelated field: ${value}`);
 }
-if(!$('daily-warning').hidden)throw Error('obsolete gate status remains visible');
-DAILY.stale=true;
+assert.equal($('nav-count-daily').textContent,5);
+assert.ok($('daily-pill').textContent.includes('10:04:02'));
+assert.ok($('daily-excludes').textContent.includes('600199'));
+assert.ok($('daily-warning').hidden);
+DAILY.coverage_partial=true;
 renderDailyObserve();
-if($('daily-warning').hidden||!$('daily-warning').textContent.includes('历史名单'))throw Error('historical data not labeled');
+assert.ok($('daily-warning').textContent.includes('部分股票暂无有效报价'));
+for(const phase of ['waiting','break','closed','unavailable']){
+ DAILY={...DAILY,phase,status:'等待当日盘中行情'};
+ renderDailyObserve();
+ assert.equal($('daily-list').innerHTML,'');
+ assert.equal($('nav-count-daily').textContent,0);
+ assert.ok($('daily-warning').textContent.includes('等待当日盘中行情'));
+}
+const poll=[];
+setTimeout=(_,delay)=>poll.push(delay);
+api=async()=>({phase:'live',asof:sourceTime,shortlist,next_refresh_in:3});
+(async()=>{
+ await refreshDailyObserve();
+ assert.ok($('daily-list').innerHTML.includes('600150'));
+ api=async()=>{throw Error('network failed');};
+ await refreshDailyObserve();
+ assert.equal($('daily-list').innerHTML,'');
+ assert.ok($('daily-warning').textContent.includes('更新失败'));
+ assert.deepEqual(poll,[3000,10000]);
+})();
+''')
+
+    def test_v1_screen_exposes_entry_levels_only_for_executable_rows(self):
+        self.run_js(r'''
+const live={code:'600150',name:'中国船舶',close:34.71,pct:2.15,trigger_price:34.72,entry_price:35,
+ stop_loss:34,take_profit_1:37,take_profit_2:38,entry_status:'已核验',max_buy_shares:100,can_buy_now:true,
+ expires_at:new Date(Date.now()+5000).toISOString()};
+const waiting={...live,code:'600900',name:'长江电力',entry_status:'待人工核对',entry_reason:'尚未保存固定计划',can_buy_now:false};
+v1Screen={asof:'2026-11-18',universe_count:6000,scanned_count:150,eligible_count:2,coverage_complete:false,
+ message:'仅覆盖已复核样本',rows:[live,waiting]};
+renderRanking();
+const main=$('ranking-table').innerHTML,pending=$('v1-pending-table').innerHTML;
+for(const amount of ['中国船舶','34.720','35.000','34.000','37.000','38.000','100 股/份']){
+ if(!main.includes(amount))throw Error('executable row missing '+amount);
+}
+if(main.includes('长江电力')||pending.includes('100 股/份')||pending.includes('35.000'))throw Error('pending row shows executable guidance');
+if(!pending.includes('长江电力')||!pending.includes('尚未保存固定计划'))throw Error('missing pending reason');
+if($('v1-screen-message').textContent!=='仅覆盖已复核样本')throw Error('scan coverage status is hidden');
+live.expires_at=new Date(Date.now()-5000).toISOString();renderRanking();
+if($('ranking-table').innerHTML||!$('v1-pending-table').innerHTML.includes('报价已过期'))throw Error('expired quote still executable');
+scanStarting=true;renderRanking();
+if($('ranking-table').innerHTML||!$('v1-pending-panel').hidden)throw Error('rendered previous results during a scan');
 ''')
 
     def test_budget_resume_is_explicit_and_only_shown_for_latched_accounts(self):

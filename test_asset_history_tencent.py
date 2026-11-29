@@ -61,6 +61,7 @@ class TencentDailyTests(unittest.TestCase):
         with patch.object(history,'datetime',fixed),patch('requests.get',return_value=response) as get:
             df=history.tencent_history('300274','stock','20261112','20261112')
         self.assertEqual(len(df),1)
+        self.assertEqual(get.call_args.args[0], 'https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get')
         self.assertEqual(get.call_args.kwargs['params'],{'param':'sz300274,day,,,640,qfq'})
         self.assertEqual(get.call_args.kwargs['timeout'],(3,5))
 

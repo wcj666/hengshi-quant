@@ -28,7 +28,8 @@ class PracticalWorkflowTests(unittest.TestCase):
         return {'mode':'live','market_session':True,'calendar_ok':True,'stale':False,
                 'fetch_finished_at':now.isoformat(),'risk':{'valid':True,'equity':2000},
                 'quote_health':{'all_held_usable':True,'block_trade_signals':False},
-                'quotes':[{'code':'159971','price':1.,'source_timestamp':now.isoformat()}],
+                'quotes':[{'code':'159971','price':1.,'source_timestamp':now.isoformat(),
+                           'limit_status_verified':True,'at_limit_down':False}],
                 'trade_signals':[self.signal]}
 
     def test_partial_sale_reappears_only_with_newly_confirmed_remaining_inventory(self):
