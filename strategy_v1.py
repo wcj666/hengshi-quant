@@ -3,7 +3,10 @@ from __future__ import annotations
 import math
 from trade_levels import config_plan, make_levels, num
 from pnl_engine import calculate as calculate_pnl
-from portfolio_risk_overlay import combine_risk_scaling, drawdown_scale
+from portfolio_risk_overlay import (
+    combine_risk_scaling, cppi_drawdown_scale, drawdown_scale,
+    dynamic_fee_reserve, progressive_exposure_scale, resolve_dynamic_limits,
+)
 from strategy_defaults import V1_DEFAULTS
 from v1_execution import entry_economics, execution_fee
 
@@ -130,7 +133,7 @@ def _fees(plan,settings,remaining=False):
 
 
 def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=None,strategy_account=None,
-                     legacy_settings=None,*,execution_costs=None):
+                     legacy_settings=None,*,execution_costs=None,portfolio_risk_only=False):
     from risk_engine import cash_balances
     settings=dict(legacy_settings or {});settings.update(strategy_prefs(cfg))
     quotes=quotes or {};cash,frozen_cash=cash_balances(cfg);base=float(cfg['baseline_equity'])
@@ -163,6 +166,9 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                      'future_fee_reserve':fee,'planned_stress':round(planned,2) if planned is not None else None})
     valid=bool(fresh and not missing)
     equity=round(cash+frozen_cash+exposure,2) if valid else None
+    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
+    settings=resolve_dynamic_limits(equity,settings,raw_v1)
+    cap=settings['account_risk_budget']
     pnl=calculate_pnl(cfg,quotes,previous_closes,valid=valid)
     for row in rows:row.update(pnl.get('positions',{}).get(row['code'],{}))
     account,blockers,account_verified=_account_state(strategy_account,settings)
@@ -194,11 +200,15 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         blockers.append(f"已达每日新开{settings['max_daily_opens']}只上限")
     if remaining is not None and (remaining<=0 or (planned_stress is not None and planned_stress>=remaining)):
         blockers.append('账户剩余计划风险预算不足')
-    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
     dd_info=drawdown_scale(used,account.get('consecutive_losses',0),settings,
                            enabled=raw_v1.get('drawdown_scaling') is True)
+    cppi_info=cppi_drawdown_scale(used,settings,enabled=raw_v1.get('cppi_drawdown') is True)
+    vol_info=account.get('vol_target') if raw_v1.get('vol_target_pct') else None
+    prog_info=progressive_exposure_scale(account.get('recent_pnls'),
+                                         enabled=raw_v1.get('progressive_exposure') is True)
     account_overlay=combine_risk_scaling(
         settings, regime_info=account.get('market_regime'), dd_info=dd_info,
+        vol_info=vol_info, progressive_info=prog_info, cppi_info=cppi_info,
         regime_sizing=raw_v1.get('regime_sizing') is True,
     )
     if account_overlay['blocked']:
@@ -216,17 +226,20 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
              'exposure':round(exposure,2) if valid else None,'missing':missing,
              'stop_breaches':breaches,'over_budget':over_budget,'positions':rows,'settings':settings,
              'sizing':[],'pnl':pnl,
-             'strategy':{'enabled':True,'version':'1.0','blockers':blockers,'transition':transition,
+             'strategy':{'enabled':True,'version':'1.0','sizing_mode':settings.get('sizing_mode','fixed_yuan'),
+                         'blockers':blockers,'transition':transition,
                          'new_entries_allowed':not blockers,
                          'exposure_pct':round(exposure_pct,2) if exposure_pct is not None else None,
                          'position_count':count,'sector_exposure':sector_exposure,
                          'unknown_stops':unknown_stops,'unknown_sectors':unknown_sectors,
                          'single_excess':single_excess,'account':account,'account_verified':account_verified,
-                         'drawdown_scale':dd_info,'risk_overlay':account_overlay,
+                         'drawdown_scale':dd_info,'cppi_scale':cppi_info,'vol_target':vol_info,
+                         'progressive_exposure':prog_info,'risk_overlay':account_overlay,
                          'budget_occupancy':round(used+planned_stress,2) if used is not None and planned_stress is not None else None}}
     held={row['code']:row for row in rows}
     corr_guard=raw_v1.get('correlation_guard') is True
     corr_action=raw_v1.get('correlation_action','halve')
+    use_dynamic_fee=raw_v1.get('dynamic_fee_reserve') is True
     for item in watch_quotes or []:
         code=str(item['code']).zfill(6);price=num(item.get('price'));plan=config_plan(cfg,code)
         kind=asset_type_for(code,item);levels=make_levels(cfg,code,price=price,asset_type=kind)
@@ -243,14 +256,18 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         item_overlay=combine_risk_scaling(
             settings, regime_info=account.get('market_regime'), dd_info=dd_info,
             corr_info=item.get('correlation') if corr_guard else None,
+            vol_info=vol_info, progressive_info=prog_info, cppi_info=cppi_info,
             regime_sizing=raw_v1.get('regime_sizing') is True,
             correlation_action=corr_action,
         )
         if item_overlay['blocked']:
             reasons.extend(item_overlay['notes'])
-        eff_per_trade_risk=item_overlay['per_trade_risk']
+        eff_per_trade_risk=None if portfolio_risk_only else item_overlay['per_trade_risk']
+        entry_budget=available if eff_per_trade_risk is None else min(eff_per_trade_risk,available)
         eff_exposure_pct=item_overlay['max_exposure_pct']
         quantity=0;fee=_fees(plan,settings)
+        if use_dynamic_fee and levels:
+            fee=dynamic_fee_reserve(kind,levels['reference']*100,execution_costs)
         economics={};notional=None;tested_quantity=None
         if not reasons and levels and valid and equity and price:
             entry=levels['reference'];stop=levels['stop_loss'];distance=entry-stop
@@ -262,26 +279,30 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                 f"单只仓位{settings['max_position_pct']:g}%":equity*settings['max_position_pct']/100/entry,
                 f"总仓位{eff_exposure_pct:g}%":(equity*eff_exposure_pct/100-exposure)/entry,
                 f"行业仓位{settings['max_sector_pct']:g}%":(equity*settings['max_sector_pct']/100-sector_value)/entry,
-                '单笔风险':(eff_per_trade_risk-fee)/distance,
                 '剩余账户风险':(available-fee)/distance,
             }
+            if eff_per_trade_risk is not None:
+                limits['单笔风险']=(eff_per_trade_risk-fee)/distance
             shares=min(limits.values())
             quantity=max(0,math.floor((shares+1e-10)/100)*100)
             reasons.extend(f'{label}额度不足一手（100股/份）' for label, limit in limits.items() if limit+1e-8<100)
             while quantity>=100:
                 tested_quantity=quantity
-                economics=entry_economics(kind,quantity,entry,stop,levels['take_profit_1'],fee,execution_costs)
-                entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
-                if (economics['total_planned_risk']<=min(eff_per_trade_risk,available)
+                leg_fee=dynamic_fee_reserve(kind,entry*quantity,execution_costs) if use_dynamic_fee else fee
+                economics=entry_economics(kind,quantity,entry,stop,levels['take_profit_1'],leg_fee,execution_costs)
+                entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else leg_fee
+                if (economics['total_planned_risk']<=entry_budget
                         and entry*quantity+entry_cost<=cash+1e-8):
+                    fee=leg_fee
                     break
                 quantity-=100
             if tested_quantity is not None:
                 if quantity<100:
-                    entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else fee
+                    leg_fee=dynamic_fee_reserve(kind,entry*tested_quantity,execution_costs) if use_dynamic_fee else fee
+                    entry_cost=economics['expected_entry_fee'] if economics.get('estimated_costs_known') else leg_fee
                     if entry*tested_quantity+entry_cost>cash+1e-8:
                         reasons.append('按预计入场费用核算后可用现金不足一手')
-                    if economics['total_planned_risk']>eff_per_trade_risk:
+                    if eff_per_trade_risk is not None and economics['total_planned_risk']>eff_per_trade_risk:
                         reasons.append('计入预计费用与滑点后单笔风险额度不足一手')
                     if economics['total_planned_risk']>available:
                         reasons.append('计入预计费用与滑点后剩余账户风险不足一手')

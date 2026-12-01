@@ -12,7 +12,7 @@ import math
 import os
 import secrets
 import threading
-from strategy_defaults import V1_DEFAULTS
+from strategy_defaults import T_V2_RECOMMENDED, V1_DEFAULTS, V2_RECOMMENDED, v2_setup_kwargs
 from strategy_v1 import enabled, strategy_prefs
 
 CST=ZoneInfo('Asia/Shanghai')
@@ -100,6 +100,110 @@ def validate_settings(body):
     return out
 
 
+def v2_recommended_view():
+    return {
+        **V2_RECOMMENDED,
+        't_adaptive_atr': T_V2_RECOMMENDED['adaptive_atr'],
+        't_strong_trend_guard': T_V2_RECOMMENDED['strong_trend_guard'],
+    }
+
+
+def v2_settings_view(cfg):
+    from replay_parameters import strategy_rules
+    rules = strategy_rules(cfg)
+    t_raw = cfg.get('t_settings') if isinstance(cfg.get('t_settings'), dict) else {}
+    return {
+        'sizing_mode': rules['sizing_mode'],
+        'per_trade_risk_pct': rules['per_trade_risk_pct'] if rules['per_trade_risk_pct'] is not None else 0.5,
+        'loss_budget_pct': rules['loss_budget_pct'] if rules['loss_budget_pct'] is not None else 4.0,
+        'pause_drawdown_pct': rules['pause_drawdown_pct'] if rules['pause_drawdown_pct'] is not None else 2.0,
+        'reduce_drawdown_pct': rules['reduce_drawdown_pct'] if rules['reduce_drawdown_pct'] is not None else 3.2,
+        'max_per_trade_risk_yuan': rules['max_per_trade_risk_yuan'],
+        'vol_target_pct': rules['vol_target_pct'],
+        'min_close_position': rules['min_close_position'],
+        'breakeven_r': rules['breakeven_r'],
+        'max_pair_correlation': rules['max_pair_correlation'],
+        'correlation_action': rules['correlation_action'],
+        'pullback_mode': rules['pullback_mode'],
+        'trailing_mode': rules['trailing_mode'],
+        'trailing_atr_mult': rules['trailing_atr_mult'],
+        'cppi_drawdown': rules['cppi_drawdown'],
+        'drawdown_scaling': rules['drawdown_scaling'],
+        'regime_sizing': rules['regime_sizing'],
+        'correlation_guard': rules['correlation_guard'],
+        'progressive_exposure': rules['progressive_exposure'],
+        'dynamic_fee_reserve': rules['dynamic_fee_reserve'],
+        'adaptive_stop_cap': rules['adaptive_stop_cap'],
+        'require_positive_rs': rules['require_positive_rs'],
+        'rank_by_strength': rules['rank_by_strength'],
+        't_adaptive_atr': t_raw.get('adaptive_atr') is True,
+        't_strong_trend_guard': t_raw.get('strong_trend_guard') is True,
+    }
+
+
+def validate_v2_settings(body):
+    if not isinstance(body, dict):
+        raise ValueError('V2 参数格式无效')
+    sizing_mode = body.get('sizing_mode', 'percent')
+    if sizing_mode not in ('percent', 'fixed_yuan'):
+        raise ValueError('定仓模式须为 percent（净值百分比）或 fixed_yuan（固定金额）')
+    pullback_mode = body.get('pullback_mode', 'fixed_3d')
+    if pullback_mode not in ('fixed_3d', 'vcp'):
+        raise ValueError('回调形态模式须为 fixed_3d 或 vcp')
+    trailing_mode = body.get('trailing_mode', 'fixed')
+    if trailing_mode not in ('fixed', 'atr', 'ma10', 'ema10', 'ema20'):
+        raise ValueError('跟踪止盈模式无效')
+    corr_action = body.get('correlation_action', 'halve')
+    if corr_action not in ('halve', 'block', 'warn'):
+        raise ValueError('高相关处理方式须为 halve、block 或 warn')
+
+    def opt_num(key, low, high, label):
+        raw = body.get(key)
+        if raw in (None, ''):
+            return None
+        if isinstance(raw, bool):
+            raise ValueError(f'{label}须为有效数值')
+        val = number(raw, low, high)
+        return round(val, 4)
+
+    risk_pct = opt_num('per_trade_risk_pct', 0.05, 1.5, '单笔计划风险占比（0.05%~1.5%）')
+    budget_pct = opt_num('loss_budget_pct', 0.5, 10.0, '账户总回撤预算占比（0.5%~10%）')
+    pause_pct = opt_num('pause_drawdown_pct', 0.25, 10.0, '暂停新增回撤占比')
+    reduce_pct = opt_num('reduce_drawdown_pct', 0.25, 10.0, '减风险复核回撤占比')
+    if sizing_mode == 'percent':
+        risk_pct = 0.5 if risk_pct is None else risk_pct
+        budget_pct = 4.0 if budget_pct is None else budget_pct
+        pause_pct = round(budget_pct * 0.5, 4) if pause_pct is None else pause_pct
+        reduce_pct = round(budget_pct * 0.8, 4) if reduce_pct is None else reduce_pct
+        if not pause_pct <= reduce_pct <= budget_pct:
+            raise ValueError('暂停线 ≤ 减风险线 ≤ 总回撤预算占比')
+    v1_patch = {
+        'sizing_mode': sizing_mode,
+        'per_trade_risk_pct': risk_pct,
+        'loss_budget_pct': budget_pct,
+        'pause_drawdown_pct': pause_pct,
+        'reduce_drawdown_pct': reduce_pct,
+        'max_per_trade_risk_yuan': opt_num('max_per_trade_risk_yuan', 50.0, 1e8, '单笔风险绝对封顶'),
+        'vol_target_pct': opt_num('vol_target_pct', 5.0, 40.0, '市场年化波动率目标（5%~40%）'),
+        'min_close_position': opt_num('min_close_position', 0.0, 1.0, '强收盘位置门槛（0~1）'),
+        'breakeven_r': opt_num('breakeven_r', 0.5, 5.0, '浮盈保本倍数（0.5~5R）'),
+        'max_pair_correlation': opt_num('max_pair_correlation', 0.5, 0.95, '最大两两相关系数（0.5~0.95）') or 0.75,
+        'correlation_action': corr_action,
+        'pullback_mode': pullback_mode,
+        'trailing_mode': trailing_mode,
+        'trailing_atr_mult': opt_num('trailing_atr_mult', 1.0, 5.0, 'ATR跟踪倍数（1~5）') or 2.0,
+    }
+    for flag in ('cppi_drawdown', 'drawdown_scaling', 'regime_sizing', 'correlation_guard',
+                 'progressive_exposure', 'dynamic_fee_reserve', 'adaptive_stop_cap',
+                 'require_positive_rs', 'rank_by_strength'):
+        v1_patch[flag] = body.get(flag) is True
+    t_patch = {
+        'adaptive_atr': body.get('t_adaptive_atr') is True,
+        'strong_trend_guard': body.get('t_strong_trend_guard') is True,
+    }
+    return v1_patch, t_patch
+
+
 def calendar_dates(output, now=None):
     cache=read(Path(output)/'strategy_calendar.json')
     ds=cache.get('dates',[])
@@ -166,6 +270,23 @@ def _account_view(output,cfg,account,now):
         if review.get('net_pnl',0)<0:losses+=1
         else:break
     account['consecutive_losses']=losses
+    account['recent_pnls']=[float(r['net_pnl']) for r in reviews[-10:]
+                            if isinstance(r,dict) and isinstance(r.get('net_pnl'),(int,float))
+                            and not isinstance(r.get('net_pnl'),bool) and math.isfinite(float(r['net_pnl']))]
+    raw_v1=cfg.get('strategy_v1') if isinstance(cfg.get('strategy_v1'),dict) else {}
+    if raw_v1.get('regime_sizing') is True or raw_v1.get('vol_target_pct'):
+        try:
+            bench=history_frame(evidence(output,'benchmark'))
+            if bench is not None and len(bench)>=21:
+                from portfolio_risk_overlay import market_regime, volatility_target_scale
+                if raw_v1.get('regime_sizing') is True and len(bench)>=60:
+                    account['market_regime']=market_regime(bench)
+                if raw_v1.get('vol_target_pct'):
+                    account['vol_target']=volatility_target_scale(
+                        bench, target_annual_vol=float(raw_v1['vol_target_pct'])
+                    )
+        except Exception:
+            pass
     pauses=[x for x in reviews if x.get('pause_trigger')]
     if pauses:
         last=pauses[-1]; ds=calendar_dates(output)
@@ -318,7 +439,8 @@ def status(output,cfg):
     if account.get('needs_reconcile'):blockers.append('持仓或现金、外部转账发生变动，需核对台账')
     if account.get('paused'):blockers.append(account.get('pause_reason') or '连续亏损/违规冷静期')
     blockers.extend(f"{p['name']}待补：{'、'.join(p['missing'])}" for p in legacy if p['missing'])
-    return {'enabled':enabled(cfg),'settings':settings(cfg),'account':account,'blockers':blockers,
+    return {'enabled':enabled(cfg),'settings':settings(cfg),'v2_settings':v2_settings_view(cfg),
+            'v2_recommended':v2_recommended_view(),'account':account,'blockers':blockers,
             'legacy_positions':legacy,'plans':plans,'flows':cashflows(output,cfg),
             'reviews':read(Path(output)/'strategy_reviews.json',[]),'calendar_verified':bool(calendar_dates(output))}
 
@@ -422,7 +544,7 @@ def prepare(output,cfg,code):
     item=next((p for p in cfg.get('positions',[])+cfg.get('watchlist',[]) if str(p['code'])==code),None)
     if item is None:raise ValueError('先添加为观察证券')
     hist=history_frame(evidence(output,code));bench=history_frame(evidence(output,'benchmark'))
-    result=build_setup(hist if hist is not None else pd.DataFrame(),bench if bench is not None else pd.DataFrame(),asset_type=item.get('type','stock'),name=item.get('name',''))
+    result=build_setup(hist if hist is not None else pd.DataFrame(),bench if bench is not None else pd.DataFrame(),asset_type=item.get('type','stock'),name=item.get('name',''),**v2_setup_kwargs(cfg))
     ds=calendar_dates(output)
     if not ds:result.setdefault('blockers',[]).append('交易日历未核验')
     if result.get('signal_date'):

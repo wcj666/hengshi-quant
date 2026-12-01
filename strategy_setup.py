@@ -77,7 +77,8 @@ def _limit_factor(asset_type, name, price_limit_pct=None):
 
 
 def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=None, *, now=None,
-                price_limit_pct=None, min_close_position=None, require_positive_rs=False):
+                price_limit_pct=None, min_close_position=None, require_positive_rs=False,
+                pullback_mode='fixed_3d', adaptive_stop_cap=False):
     """Fixed T-3..T-1 pullback, complete signal-day bars and fixed Ecap levels.
 
     Amount must already be in RMB; it is never inferred from volume. Financial,
@@ -114,12 +115,24 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     check('趋势', ma20.iloc[-1] > ma60.iloc[-1] and ma20.iloc[-1] > ma20.iloc[-6],
           '标的MA20须在MA60之上且高于5个交易日前')
     pull = x.iloc[-4:-1]
-    touches = any(low.iloc[i] <= ma10.iloc[i] and c.iloc[i] > ma20.iloc[i] for i in range(len(x)-4, len(x)-1))
-    above = all(c.iloc[i] > ma20.iloc[i] for i in range(len(x)-4, len(x)-1))
-    check('固定3日回调', touches and above,
-          'T-3至T-1至少一次最低价触及MA10，且三日收盘均守住MA20')
     pv3, pv5 = float(v.iloc[-4:-1].mean()), float(v.iloc[-9:-4].mean())
-    check('回调缩量', pv3 < pv5, '固定3日回调均量须小于此前5日均量')
+    range_pct = (h - low) / c
+    late_range = float(range_pct.iloc[-4:-1].mean())
+    early_range = float(range_pct.iloc[-9:-4].mean())
+    vcp_range_ratio = round(late_range / early_range, 4) if early_range > 0 else 1.0
+    if pullback_mode == 'vcp':
+        touches = any(low.iloc[i] <= ma10.iloc[i] * 1.01 and c.iloc[i] > ma20.iloc[i]
+                      for i in range(len(x)-6, len(x)-1))
+        above = all(c.iloc[i] > ma20.iloc[i] for i in range(len(x)-4, len(x)-1))
+        check('VCP弹性缩量整理', touches and above and late_range <= early_range,
+              '近5日须回踩MA10附近、近3日收在MA20之上，且后段振幅较前段收敛（VCP波动收缩）')
+        check('回调缩量', pv3 < pv5, 'VCP后段3日均量须低于前段5日均量（量能窒息）')
+    else:
+        touches = any(low.iloc[i] <= ma10.iloc[i] and c.iloc[i] > ma20.iloc[i] for i in range(len(x)-4, len(x)-1))
+        above = all(c.iloc[i] > ma20.iloc[i] for i in range(len(x)-4, len(x)-1))
+        check('固定3日回调', touches and above,
+              'T-3至T-1至少一次最低价触及MA10，且三日收盘均守住MA20')
+        check('回调缩量', pv3 < pv5, '固定3日回调均量须小于此前5日均量')
     prev5 = float(v.iloc[-6:-1].mean())
     check('信号日重新转强', c.iloc[-1] > h.iloc[-2] and c.iloc[-1] > ma5.iloc[-1] and v.iloc[-1] >= 1.2 * prev5,
           '信号收盘须突破前一日最高价、站回MA5且成交量至少为前5日均量1.2倍')
@@ -156,8 +169,11 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     ecap = _floor(float(h.iloc[-1]) + 0.25 * atr, tick)
     d_dec = Decimal(str(ecap)) - Decimal(str(stop))
     d = float(d_dec)
-    check('固定价格区间', 0 < stop < trigger <= ecap and 0 < d / ecap <= 0.06,
-          '固定触发区间须非空，初始结构止损距离不得超过Ecap的6%')
+    max_stop_pct = min(0.08, max(0.03, 2.5 * atr / ecap)) if adaptive_stop_cap and ecap > 0 else 0.06
+    min_stop_ok = (d >= 0.8 * atr) if adaptive_stop_cap and atr > 0 else True
+    check('固定价格区间', 0 < stop < trigger <= ecap and 0 < d / ecap <= max_stop_pct and min_stop_ok,
+          f'固定触发区间须非空，初始结构止损距离不得超过Ecap的{max_stop_pct*100:.1f}%'
+          + ('且不窄于0.8×ATR14' if adaptive_stop_cap else ''))
     result['levels'] = {'trigger_price': trigger, 'entry_price': ecap, 'stop_loss': stop,
                         'take_profit_1': float(Decimal(str(ecap)) + 2 * d_dec),
                         'take_profit_2': float(Decimal(str(ecap)) + 3 * d_dec),
@@ -165,6 +181,9 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     result['evidence'] = {'signal_high': float(h.iloc[-1]), 'signal_close': float(c.iloc[-1]),
                           'atr14': atr, 'pullback_low': float(pull.low.min()),
                           'pullback_dates': [d.isoformat() for d in pull.date],
+                          'pullback_mode': pullback_mode,
+                          'vcp_range_ratio': vcp_range_ratio,
+                          'max_stop_pct_applied': round(max_stop_pct * 100.0, 2),
                           'pullback_volume3': pv3, 'prior_volume5': pv5,
                           'signal_volume_ratio5': float(v.iloc[-1]) / prev5,
                           'close_position': round(close_pos, 4),
@@ -290,7 +309,7 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
     return result
 
 
-def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None):
+def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None, portfolio_risk_only=False):
     """Shared fail-closed execution gates for swing UI and monitor alerts."""
     from risk_engine import compute
     clock = _now(now)
@@ -360,7 +379,8 @@ def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None):
     prices = {str(r.get('code')).zfill(6): r.get('price') for r in snapshot.get('quotes', []) if r.get('held') and _number(r.get('price'))}
     computed = compute(cfg, prices, fresh=True, watch_quotes=[{'code': code, 'name': quote.get('name', code), 'price': price,
                                                              'asset_type': quote.get('asset_type', 'stock')}],
-                       strategy_account=account, execution_costs=snapshot.get('entry_execution_costs'))
+                       strategy_account=account, execution_costs=snapshot.get('entry_execution_costs'),
+                       portfolio_risk_only=portfolio_risk_only)
     gate = computed.get('strategy') or {}
     size = next((s for s in computed.get('sizing', []) if str(s.get('code')).zfill(6) == code), {})
     result['entry_economics'] = size

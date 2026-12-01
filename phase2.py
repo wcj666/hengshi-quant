@@ -167,7 +167,8 @@ def _verify_v1_candidates(candidates,mode,max_calls,pause,cfg,benchmark_hist=Non
             latest=complete.iloc[-1];prior=complete.iloc[-2] if len(complete)>1 else latest
             if expected_day and str(latest.date)!=expected_day:
                 raise ValueError(f'日线仅到{latest.date}，本次应复核{expected_day}')
-            setup=build_setup(hist,benchmark_hist,asset_type='stock',name=str(snapshot['name']))
+            from strategy_defaults import v2_setup_kwargs
+            setup=build_setup(hist,benchmark_hist,asset_type='stock',name=str(snapshot['name']),**v2_setup_kwargs(cfg))
             levels=setup.get('levels',{})
             research = None
             if not setup['valid'] and len(complete) >= 60:

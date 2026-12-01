@@ -135,6 +135,63 @@ class PaperViewTests(unittest.TestCase):
         headers = {'X-CSRF-Token': CSRF} if secure else {}
         return self.client.post('/api/paper-contest/trade/'+step, json=data, headers=headers)
 
+    def risk_operation(self, kind, step, data, *, secure=True):
+        headers = {'X-CSRF-Token': CSRF} if secure else {}
+        return self.client.post('/api/paper-contest/risk/'+kind+'/'+step, json=data, headers=headers)
+
+    def test_exit_plan_confirmation_uses_the_signed_draft_and_is_repeat_safe(self):
+        from paper_exit_plans import _fingerprint
+        now = datetime(2026,11,13,10,tzinfo=CN)
+        code = '600406'
+        before = self.file.read_bytes()
+        draft = {'code':code, 'asof':'2026-11-12', 'draft_day':'2026-11-13', 'status':'ready',
+                 'adoptable':True, 'position_revision':_fingerprint(self.state['positions'][code], {}),
+                 'plan':{'entry_price':10., 'stop_loss':9.5, 'take_profit_1':11., 'take_profit_2':11.5,
+                         'suggestion_method':'offline regression fixture'}}
+        with patch('paper_contest.clock_now', return_value=now), patch('paper_exit_plans.propose_exit_plan', return_value=draft):
+            preview = self.risk_operation('exit-plan','preview',{'code':code})
+            self.assertEqual(preview.status_code,200,preview.json)
+            self.assertEqual(self.file.read_bytes(),before)
+            data = {'token':preview.json['token']}
+            self.assertEqual(self.risk_operation('exit-plan','confirm',data,secure=False).status_code,403)
+            self.assertEqual(self.risk_operation('resume','confirm',data).status_code,409)
+            self.assertEqual(self.risk_operation('exit-plan','confirm',data).status_code,200)
+            self.assertTrue(self.risk_operation('exit-plan','confirm',data).json['repeated'])
+        after=json.loads(self.file.read_text())
+        self.assertEqual(after['plans'][code]['stop_loss'],9.5)
+        for key in ('cash','positions','trades','high_water','paused'):
+            self.assertEqual(after[key],self.state[key])
+        self.assertEqual(len(after['events']),1)
+
+    def test_resume_confirmation_rechecks_latest_risk_and_keeps_high_water(self):
+        now = datetime(2026,11,13,10,tzinfo=CN)
+        code = '600406'
+        self.state['paused']=True
+        self.state['plans'][code]={'entry_price':10.,'stop_loss':9.9,'take_profit_1':10.2,
+                                   'take_profit_2':10.3,'sector':'样例行业'}
+        observe(self.state,{code:{'price':10.,'source_timestamp':now.isoformat()}},now)
+        self.file.write_text(json.dumps(self.state))
+        with patch('paper_contest.clock_now', return_value=now):
+            preview = self.risk_operation('resume','preview',{'reason':'回撤及退出计划已复核'})
+            self.assertTrue(preview.json['review']['eligible'],preview.json)
+            data = {'token':preview.json['token']}
+            latest = json.loads(self.file.read_text())
+            observe(latest,{code:{'price':9.8,'source_timestamp':now.isoformat()}},now)
+            self.file.write_text(json.dumps(latest))
+            denied = self.risk_operation('resume','confirm',data)
+            self.assertEqual(denied.status_code,409,denied.json)
+            self.assertTrue(json.loads(self.file.read_text())['paused'])
+            observe(latest,{code:{'price':10.,'source_timestamp':now.isoformat()}},now)
+            self.file.write_text(json.dumps(latest))
+            saved = self.risk_operation('resume','confirm',data)
+            self.assertEqual(saved.status_code,200,saved.json)
+        after=json.loads(self.file.read_text())
+        self.assertFalse(after['paused'])
+        self.assertEqual(after['high_water'],self.state['high_water'])
+        self.assertEqual(after['maximum_drawdown'],40.)
+        self.assertEqual(after['trades'],[])
+        self.assertEqual(after['events'][-1]['kind'],'paper_buying_resumed')
+
     def test_web_preview_and_confirmation_are_separate_and_repeat_safe(self):
         now = datetime(2026,11,13,10,tzinfo=CN)
         body = self.sell_request()

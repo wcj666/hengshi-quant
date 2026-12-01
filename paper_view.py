@@ -3,6 +3,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 from paper_contest import CN, validate_state, sellable, money, _session, continuation_active, effective_calendar, date_allowed
+from paper_resume import resume_review
 from pnl_engine import valid_price
 from quote_health import parse_provider_time
 
@@ -71,6 +72,33 @@ def trading_status(state, now, rows):
             'sell_allowed': sell_allowed, 'sell_reason': None if sell_allowed else '当前没有已核对的可卖份额'}
 
 
+def discipline_review(state, rows, exposure):
+    policy = state['policy']
+    equity = state['last_equity']
+    drawdown = max(0, money(state['high_water'] - equity)) if exposure is not None else None
+    completed = state['closed_trades']
+    measured = [row for row in completed if row.get('net_r') is not None]
+    fills = state['trades']
+    return {
+        'drawdown': drawdown,
+        'pause_drawdown': policy['pause_drawdown'],
+        'reduce_drawdown': policy['reduce_drawdown'],
+        'max_exposure_pct': policy['max_exposure_pct'],
+        'max_position_pct': policy['max_position_pct'],
+        'max_positions': policy['max_positions'],
+        'missing_exit_plans': sum(row['stop_loss'] is None for row in rows),
+        'closed_count': len(completed),
+        'measured_count': len(measured),
+        'winning_count': sum(row['net_pnl'] > 0 for row in measured),
+        'average_net_r': round(sum(row['net_r'] for row in measured) / len(measured), 4) if measured else None,
+        'realized_pnl': money(sum(row['net_realized_contest_pnl'] for row in fills
+                                  if row['side'] == 'sell' and row.get('net_realized_contest_pnl') is not None)),
+        'fees_paid': money(sum(row['fee']['total'] for row in fills)),
+        'slippage_estimate': money(sum(row.get('slippage_estimate', 0) for row in fills)),
+        'minimum_reward_risk': policy['min_reward_risk'],
+    }
+
+
 def load_snapshot(store,now=None):
     state=json.loads((Path(store)/'state.json').read_text(encoding='utf-8'))
     validate_state(state)
@@ -129,12 +157,26 @@ def load_snapshot(store,now=None):
         daily.update(pnl=daily_pnl,return_pct=round(daily_pnl/baseline_value*100,4),
                      basis_asof=baseline_stamp.isoformat(),basis_label=basis_label,message=None)
     trade_totals = day_trade_totals(state['trades'], valuation_day) if usable else {}
+    from strategy_setup import exit_review
+    review_cfg = {'strategy_v1': state['policy']}
+    calendar = effective_calendar(state)
     for row in rows:
         mark = marks.get(row['code'], {})
         previous_close = valid_price(mark.get('previous_close')) if usable else None
         row['previous_close'] = previous_close
         row['daily_pnl'] = (daily_position_pnl(row, previous_close, trade_totals)
                             if usable and row['value'] is not None else None)
+        row['weight_pct'] = (round(100 * row['value'] / state['last_equity'], 2)
+                             if exposure is not None and state['last_equity'] > 0 else None)
+        plan = state['plans'].get(row['code'], {})
+        row['sector'] = plan.get('sector')
+        row['sector_source'] = plan.get('sector_source')
+        if row['stop_loss'] is not None:
+            review = exit_review(review_cfg, {**row, 'available_quantity': row['sellable']}, plan,
+                                 row['price'] if usable and not stale else None, trading_dates=calendar, now=now)
+            row['stop_loss'] = review['stop_loss']
+            row['exit_trigger'] = review['trigger']
+            row['exit_blocked'] = bool(review['trigger'] and review['blockers'])
     return {'mode':'paper_only','start':state['start'],'end':None if ongoing else state['end'],
             'ongoing':ongoing,'label':label,
             'before_start':before,'ended':ended,'stale':stale,'asof':asof,
@@ -146,6 +188,8 @@ def load_snapshot(store,now=None):
             'maximum_drawdown':state['maximum_drawdown'],'paused':state['paused'],
             'positions':rows,'trade_count':len(state['trades']),'trades':state['trades'][-100:],
             'trading':trading_status(state,now,rows), 'universe':state['universe'],
+            'discipline':discipline_review(state,rows,exposure),
+            'resume_review':resume_review(state,now),
             'refresh':read_status(store),'phase':phase,'phase_message':phase_message,
             'fees':state['fees'],'notes':state['notes'],
             'opening_broker_total_pnl':opening.get('broker_total_pnl'),

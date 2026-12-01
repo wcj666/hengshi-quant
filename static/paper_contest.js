@@ -10,6 +10,8 @@ const quantity = value => value == null ? '—' : Number(value).toLocaleString('
 const tone = value => value > 0 ? 'gain' : value < 0 ? 'loss' : 'neutral';
 const profit = value => value == null ? '—' : (value > 0 ? '+' : value < 0 ? '−' : '') + cash(Math.abs(value));
 const sideName = side => side === 'buy' ? '模拟买入' : '模拟卖出';
+const percent = value => value == null ? '—' : Number(value).toFixed(2) + '%';
+const exitLabels = {stop: '已触及固定止损', take_profit_1: '已触及第一目标', take_profit_2: '已触及第二目标'};
 const form = $('paper-order-form');
 const fields = form.elements;
 let csrf = '';
@@ -20,6 +22,11 @@ let snapshotVersion = 0;
 let refreshing = null;
 let previewing = false;
 let confirming = false;
+let exitPositionCode = null;
+const riskControls = Object.fromEntries([['exit-plan', 'exit'], ['resume', 'resume']].map(([kind, id]) =>
+  [kind, {form: $('paper-' + id + '-form'), details: $('paper-' + id + '-details'),
+    confirm: $('paper-' + id + '-confirm'), status: $('paper-' + id + '-status'),
+    version: 0, busy: false, token: null}]));
 
 async function api(path, body) {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -162,6 +169,161 @@ function prepareSale(position) {
   fields.quantity.focus({preventScroll: true});
 }
 
+function riskStatus(control, message, type = '') {
+  control.status.textContent = message;
+  control.status.className = 'operation-status' + (type ? ' ' + type : '');
+  control.status.hidden = !message;
+}
+
+function clearRiskReview(control) {
+  control.version++;
+  control.token = null;
+  control.details.hidden = true;
+  control.confirm.hidden = true;
+}
+
+function prepareExit(position) {
+  const control = riskControls['exit-plan'];
+  if (control.busy) return;
+  exitPositionCode = position.code;
+  control.form.elements.sector.value = position.sector || '';
+  control.form.elements.source.value = position.sector_source || '';
+  clearRiskReview(control);
+  riskStatus(control, '');
+  $('paper-exit-security').textContent = position.name + ' · ' + position.code + ' · ' + quantity(position.quantity) + ' 股／份';
+  $('paper-exit-review').hidden = false;
+  $('paper-exit-review').scrollIntoView({block: 'start'});
+  $('paper-exit-title').focus({preventScroll: true});
+}
+
+function renderResumeReview(d) {
+  const control = riskControls.resume;
+  const review = d.resume_review;
+  $('paper-resume-review').hidden = !d.paused && control.status.hidden;
+  control.form.hidden = !review?.eligible;
+  $('paper-resume-blockers').replaceChildren(...(d.paused ? review?.blockers || [] : []).map(message => {
+    const item = document.createElement('li');
+    item.textContent = message;
+    return item;
+  }));
+  if (!review?.eligible && !control.busy && control.token) {
+    clearRiskReview(control);
+    riskStatus(control, '恢复条件已变化，请复核最新状态。', 'error');
+  }
+}
+
+function drawRiskReview(control, kind, review) {
+  const plan = review.plan || {};
+  const values = kind === 'exit-plan' ? [
+    ['参考日', review.asof || '—'], ['参考价', price(plan.entry_price)],
+    ['固定止损', price(plan.stop_loss)], ['第一目标', price(plan.take_profit_1)],
+    ['第二目标', price(plan.take_profit_2)], ['止损距离', percent(review.stop_distance_pct)],
+    ['日线来源', review.source || '已存档计划'],
+  ] : [
+    ['估值时间', time(review.asof)], ['观察回撤', cash(review.drawdown)],
+    ['当前仓位', percent(review.exposure_pct)], ['剩余组合风险额度', cash(review.remaining_risk)],
+  ];
+  control.details.replaceChildren(...values.map(([label, value]) => {
+    const group = document.createElement('div');
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    term.textContent = label;
+    detail.textContent = value;
+    group.append(term, detail);
+    return group;
+  }));
+  control.details.hidden = false;
+}
+
+for (const [kind, control] of Object.entries(riskControls)) {
+  control.form.addEventListener('input', () => {
+    clearRiskReview(control);
+    riskStatus(control, '');
+  });
+  control.form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (control.busy) return;
+    clearRiskReview(control);
+    const version = control.version;
+    const values = control.form.elements;
+    let body;
+    if (kind === 'exit-plan') {
+      const sector = values.sector.value.trim();
+      const source = values.source.value.trim();
+      body = {code: exitPositionCode, classification: sector || source ? {sector, source} : null};
+    } else {
+      body = {reason: values.reason.value.trim()};
+    }
+    const submit = control.form.querySelector('button[type="submit"]');
+    control.busy = true;
+    submit.disabled = true;
+    riskStatus(control, '正在核验…');
+    try {
+      const data = await api('/api/paper-contest/risk/' + kind + '/preview', body);
+      if (version !== control.version) return;
+      const review = data.review;
+      control.token = data.token;
+      if (control.token || review.plan?.stop_loss != null) drawRiskReview(control, kind, review);
+      control.confirm.hidden = !control.token;
+      const message = [review.reason, ...(review.warnings || []), ...(review.blockers || [])].filter(Boolean).join('。');
+      riskStatus(control, message || '请核对复核结果并确认保存。', control.token ? '' : 'error');
+    } catch (error) {
+      if (version === control.version) riskStatus(control, error.message, 'error');
+    } finally {
+      control.busy = false;
+      submit.disabled = false;
+    }
+  });
+  control.confirm.addEventListener('click', async () => {
+    if (!control.token || control.busy) return;
+    control.busy = true;
+    control.confirm.disabled = true;
+    try {
+      const result = await api('/api/paper-contest/risk/' + kind + '/confirm', {token: control.token});
+      clearRiskReview(control);
+      riskStatus(control, result.message, 'success');
+      await refresh(false, true);
+    } catch (error) {
+      clearRiskReview(control);
+      riskStatus(control, error.message, 'error');
+    } finally {
+      control.busy = false;
+      control.confirm.disabled = false;
+    }
+  });
+}
+
+function renderDiscipline(d) {
+  const review = d.discipline;
+  if (!review) return;
+  const mode = d.paused ? '暂停新增' : '按核验计划复核';
+  const reduce = review.drawdown != null && review.drawdown >= review.reduce_drawdown ? ' · 已达减风险复核线' : '';
+  $('paper-discipline-mode').textContent = mode + reduce + ' · 按结构止损、交易成本和组合剩余风险核算仓位' +
+    ' · 含费用预计盈亏比至少 ' + review.minimum_reward_risk.toFixed(2);
+  const sample = review.measured_count ?
+    review.winning_count + '/' + review.measured_count + ' 笔盈利 · ' + review.average_net_r.toFixed(2) + 'R/笔' :
+    '暂无有初始风险记录的完整交易';
+  const values = [
+    ['观察回撤', cash(review.drawdown), '暂停线 ' + cash(review.pause_drawdown) + ' · 复核线 ' + cash(review.reduce_drawdown)],
+    ['风险敞口', percent(d.exposure_pct) + ' · ' + d.positions.length + ' 只', '总仓上限 ' + review.max_exposure_pct + '% · 最多 ' + review.max_positions + ' 只'],
+    ['退出计划', review.missing_exit_plans + ' 只待补', '单票仓位上限 ' + review.max_position_pct + '%'],
+    ['卖出已实现净盈亏', profit(review.realized_pnl), '累计费用 ' + cash(review.fees_paid) + ' · 估算滑点 ' + cash(review.slippage_estimate)],
+    ['完整交易', review.closed_count + ' 笔', sample],
+  ];
+  $('paper-discipline').replaceChildren(...values.map(([label, value, note]) => {
+    const group = document.createElement('div');
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    const hint = document.createElement('small');
+    term.textContent = label;
+    detail.textContent = value;
+    hint.textContent = note;
+    detail.append(hint);
+    group.append(term, detail);
+    return group;
+  }));
+}
+
 function render(d) {
   const prior = snapshot;
   snapshot = d;
@@ -192,11 +354,14 @@ function render(d) {
   $('trade-count').textContent = d.trade_count + ' 笔';
   $('drawdown').textContent = '最大观察回撤 ' + cash(d.maximum_drawdown);
   $('holding-count').textContent = d.positions.length + ' 只持仓';
+  renderDiscipline(d);
+  renderResumeReview(d);
   $('status').className = 'status' + (d.stale || d.paused ? ' warn' : '');
   $('status').textContent = d.label + ' · 来源时间 ' + time(d.asof) +
     (d.paused ? '。已暂停新增，继续管理旧仓风险。' : '。') +
     (d.trade_count ? '' : ' 尚未发生虚拟买卖，当前为承接开赛持仓的估值。');
   const focusedCode = document.activeElement?.dataset.paperSell;
+  const focusedExitCode = document.activeElement?.dataset.paperExit;
   let focusTarget;
   const holdings = d.positions.map(position => {
     const tr = document.createElement('tr');
@@ -208,16 +373,32 @@ function render(d) {
     sell.setAttribute('aria-label', '准备模拟卖出 ' + position.name);
     sell.addEventListener('click', () => prepareSale(position));
     if (focusedCode === position.code) focusTarget = sell;
+    const exit = document.createElement('button');
+    exit.type = 'button';
+    exit.textContent = '退出计划';
+    exit.className = 'holding-action';
+    exit.dataset.paperExit = position.code;
+    exit.setAttribute('aria-label', '复核退出计划 ' + position.name);
+    exit.addEventListener('click', () => prepareExit(position));
+    if (focusedExitCode === position.code) focusTarget = exit;
     const action = cell('');
-    action.append(sell);
+    const buttons = document.createElement('div');
+    buttons.className = 'holding-actions';
+    buttons.append(exit, sell);
+    action.append(buttons);
     const today = cell(profit(position.daily_pnl), position.previous_close != null ? '昨收 ' + price(position.previous_close) : null);
     today.className = tone(position.daily_pnl);
     const contest = cell(profit(position.contest_pnl));
     contest.className = tone(position.contest_pnl);
+    const weight = position.weight_pct == null ? '' : ' · 仓位 ' + percent(position.weight_pct) +
+      (position.weight_pct > d.discipline?.max_position_pct ? '（超上限）' : '');
+    const trigger = exitLabels[position.exit_trigger];
+    const exitPlan = position.stop_loss == null ? '固定退出条件待核验' : trigger ?
+      trigger + (position.exit_blocked ? ' · 可卖条件受限' : '') : '固定止损';
     tr.append(cell(position.name, position.code + ' · ' + (position.opening_inventory ? '承接开赛持仓' : '虚拟新买')),
       cell(quantity(position.quantity) + ' / ' + quantity(position.sellable)), cell(price(position.cost)),
-      cell(price(position.price) + ' / ' + cash(position.value), time(position.source_timestamp)),
-      today, contest, cell(price(position.stop_loss), position.stop_loss == null ? '固定退出条件待核验' : null), action);
+      cell(price(position.price) + ' / ' + cash(position.value), time(position.source_timestamp) + weight),
+      today, contest, cell(price(position.stop_loss), exitPlan), action);
     return tr;
   });
   table('holdings', holdings, '暂无模拟持仓', 8);
@@ -294,6 +475,10 @@ function drawPreview(item, trade) {
     values.push(['成交后可卖', quantity(item.sellable_after) + ' 股／份']);
   }
   if (item.slippage_estimate != null) values.push(['价格已含滑点', cash(item.slippage_estimate)]);
+  if (item.initial_risk != null) values.push(['止损风险估算（含成本）', cash(item.initial_risk)]);
+  if (item.stop_loss != null) values.push(['固定结构止损', price(item.stop_loss)]);
+  if (item.available_portfolio_risk != null) values.push(['买入前组合风险余量', cash(item.available_portfolio_risk)]);
+  if (item.net_reward_risk != null) values.push(['首目标计费盈亏比', item.net_reward_risk.toFixed(2)]);
   if (item.max_quantity != null) values.push(['本次可复核上限', quantity(item.max_quantity) + ' 股／份']);
   const details = values.map(([label, value]) => {
     const group = document.createElement('div');

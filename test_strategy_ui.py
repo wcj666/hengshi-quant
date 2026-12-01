@@ -234,6 +234,54 @@ api=async()=>({ok:true,prepared_id:'server-proof',setup:{signal_date:'2026-11-10
 prepareTradePlan().then(()=>{for(const [key,value] of Object.entries({prepared_id:'server-proof',signal_date:'2026-11-10',trigger_price:20,entry_price:20.2,stop_loss:19,take_profit_1:22.6,take_profit_2:23.8}))if(fields[key].value!==value)throw Error('missing server value '+key);});
 ''')
 
+    def test_v2_dynamic_settings_render_and_submit(self):
+        self.run_js(r'''
+const f2=$('strategy-v2-form'),listeners={};
+f2.id='strategy-v2-form';
+f2.addEventListener=(name,fn)=>{listeners[name]=fn;};
+f2.elements={};
+for(const k of [...V2_SEL_FIELDS,...V2_NUM_FIELDS])f2.elements[k]={value:''};
+for(const k of V2_BOOL_FIELDS)f2.elements[k]={checked:false};
+trackDraft(f2,()=>renderStrategy());
+STRATEGY={
+ enabled:true,
+ settings:{max_exposure_pct:60,max_position_pct:15,max_sector_pct:30,max_positions:4,fee_reserve:20,per_trade_risk:150,account_risk_budget:1000,pause_drawdown:500,reduce_drawdown:800},
+ v2_settings:{sizing_mode:'percent',per_trade_risk_pct:0.5,loss_budget_pct:4.0,pause_drawdown_pct:2.0,reduce_drawdown_pct:3.2,max_per_trade_risk_yuan:null,vol_target_pct:15,breakeven_r:1.2,min_close_position:0.6,pullback_mode:'vcp',trailing_mode:'ema10',correlation_action:'halve',cppi_drawdown:true,regime_sizing:true,correlation_guard:true,progressive_exposure:true,dynamic_fee_reserve:true,adaptive_stop_cap:true,require_positive_rs:true,rank_by_strength:true,t_adaptive_atr:true,t_strong_trend_guard:true},
+ account:{},
+};
+// Off-market (no live equity yet): still shows percent mode rather than fixed yuan
+renderStrategy(STRATEGY,{settings:{sizing_mode:'fixed_yuan',per_trade_risk:150,account_risk_budget:1000}});
+assert.ok($('strategy-rules').innerHTML.includes('V2 净值百分比'));
+assert.ok($('strategy-rules').innerHTML.includes('0.5% 净值'));
+assert.equal(f2.elements.sizing_mode.value,'percent');
+assert.equal(f2.elements.cppi_drawdown.checked,true);
+
+// Live equity available: displays converted yuan amounts alongside percentages
+renderStrategy(STRATEGY,{
+ equity:100000,
+ settings:{sizing_mode:'percent',per_trade_risk:500,per_trade_risk_pct:0.5,account_risk_budget:4000,loss_budget_pct:4,pause_drawdown:2000,pause_drawdown_pct:2,reduce_drawdown:3200,reduce_drawdown_pct:3.2,max_exposure_pct:60,max_position_pct:15,max_sector_pct:30,max_positions:4,fee_reserve:20},
+ strategy:{sizing_mode:'percent',blockers:[]},
+});
+assert.ok($('strategy-rules').innerHTML.includes('0.5%（¥500.00）'));
+assert.ok($('strategy-v2-preview').textContent.includes('100,000.00'));
+
+// Draft tracking survives polling and submits PUT /api/strategy/v2-settings
+f2.elements.per_trade_risk_pct.value='0.8';
+listeners.input();
+assert.ok($('strategy-v2-draft-status').textContent.includes('尚未保存'));
+let submitted=null;
+api=async(path,method,body)=>{submitted={path,method,body};return {ok:true,message:'ok'};};
+refresh=async()=>{};
+(async()=>{
+ await saveStrategyV2Settings({preventDefault(){},target:f2});
+ assert.equal(submitted.path,'/api/strategy/v2-settings');
+ assert.equal(submitted.method,'PUT');
+ assert.equal(submitted.body.per_trade_risk_pct,0.8);
+ assert.equal(submitted.body.cppi_drawdown,true);
+ assert.equal($('strategy-v2-draft-status').textContent,'');
+})();
+''')
+
 
 if __name__ == '__main__':
     unittest.main()

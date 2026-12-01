@@ -12,7 +12,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from portfolio_risk_overlay import correlation_check, market_regime
+from portfolio_risk_overlay import (
+    correlation_check, dynamic_fee_reserve, market_regime,
+    resolve_dynamic_limits, volatility_target_scale,
+)
 from price_review import structure_levels
 from replay_parameters import ASSET_KINDS, broker_terms, load_account_profile, normalize_rules
 from risk_engine import compute
@@ -184,7 +187,9 @@ class Replay:
         self.opens_today = 0
         self._structure_cache = {}
         self._regime_cache = {}
+        self._vol_cache = {}
         self._ma10_cache = {}
+        self._ema_cache = {}
 
     def structure_for(self, code, index):
         if index <= 0:
@@ -213,6 +218,20 @@ class Replay:
             else:
                 self._ma10_cache[key] = None
         return self._ma10_cache[key]
+
+    def ema_for(self, code, index, span):
+        if index <= 0:
+            return None
+        prior_day = self.calendar[index - 1]
+        key = (code, prior_day, span)
+        if key not in self._ema_cache:
+            daily = self.histories[code]
+            prefix = daily.loc[(daily['date'] <= prior_day) & daily['complete']]
+            if len(prefix) >= span and prefix.iloc[-1]['date'] == prior_day:
+                self._ema_cache[key] = float(prefix['close'].ewm(span=span, adjust=False).mean().iloc[-1])
+            else:
+                self._ema_cache[key] = None
+        return self._ema_cache[key]
 
     def consecutive_losses(self):
         losses = 0
@@ -293,6 +312,10 @@ class Replay:
         clock = execution_time(signal_day, '15:05')
         benchmark = self.benchmark.loc[self.benchmark['date'] <= signal_day]
         self._regime_cache[signal_day] = market_regime(benchmark)
+        if self.rules.get('vol_target_pct'):
+            self._vol_cache[signal_day] = volatility_target_scale(
+                benchmark, target_annual_vol=self.rules['vol_target_pct'],
+            )
         setups = {}
         for code in active_codes:
             if code in self.positions:
@@ -310,7 +333,9 @@ class Replay:
             setup = build_setup(prefix, benchmark, asset_type=item['type'],
                                 name=review.get('name', code), now=clock,
                                 min_close_position=self.rules.get('min_close_position'),
-                                require_positive_rs=self.rules.get('require_positive_rs', False))
+                                require_positive_rs=self.rules.get('require_positive_rs', False),
+                                pullback_mode=self.rules.get('pullback_mode', 'fixed_3d'),
+                                adaptive_stop_cap=self.rules.get('adaptive_stop_cap', False))
             if setup['signal_date'] != signal_day:
                 self.note(self.calendar[index], code, 'signal_data_missing',
                           detail='信号日或基准日线未确认完整')
@@ -336,7 +361,8 @@ class Replay:
         self.high_water = max(self.high_water, equity)
         drawdown = money(self.high_water - equity)
         self.observed_intraday_drawdown = max(self.observed_intraday_drawdown, drawdown)
-        if drawdown >= self.settings['loss_budget']:
+        eff_budget = resolve_dynamic_limits(self.high_water, self.settings, self.rules)['loss_budget']
+        if drawdown >= eff_budget:
             self.budget_locked = True
         return equity
 
@@ -382,6 +408,8 @@ class Replay:
                        paused=self.budget_locked or index <= self.pause_through, high_water=self.high_water,
                        drawdown=money(self.high_water - equity), adjusted_equity=equity, net_external_flow=0.0,
                        consecutive_losses=self.consecutive_losses(),
+                       recent_pnls=[row['net_pnl'] for row in self.closed_trades[-5:]],
+                       vol_target=self._vol_cache.get(signal_day),
                        market_regime=self._regime_cache.get(signal_day))
         result = compute(cfg, prices, fresh=True, strategy_account=account,
                          execution_costs=self.execution_costs,
@@ -439,9 +467,12 @@ class Replay:
             return False
         qty = min(sized['max_buy_shares'], round_lot(previous['volume'] * self.cost_model['prior_minute_participation']))
         eff_per_trade_risk = sized.get('effective_per_trade_risk', self.settings['per_trade_risk'])
+        use_dynamic_fee = self.rules.get('dynamic_fee_reserve') is True
         while qty >= 100:
+            fee_floor = (dynamic_fee_reserve(kind, qty * price, self.execution_costs)
+                         if use_dynamic_fee else self.settings['fee_reserve'])
             economics = entry_economics(kind, qty, price, levels['stop_loss'], levels['take_profit_1'],
-                                        self.settings['fee_reserve'], self.execution_costs)
+                                        fee_floor, self.execution_costs)
             buy_fee = economics['expected_entry_fee']
             risk = economics['total_planned_risk']
             reward_risk = economics['reward_risk']
@@ -475,10 +506,19 @@ class Replay:
         if ('take_profit_1' not in self.disabled_profit_targets and remaining > 0
                 and bar['high'] >= position.plan['take_profit_1']):
             return 'take_profit_1', remaining
-        if position.tp1_sold > 0 and self.rules.get('trailing_mode') == 'ma10':
-            ma10 = self.ma10_for(position.code, index)
-            if ma10 is not None and ma10 > position.entry_price and bar['close'] < ma10:
-                return 'trailing_ma10', position.quantity
+        if position.tp1_sold > 0:
+            t_mode = self.rules.get('trailing_mode')
+            if t_mode == 'ma10':
+                ma10 = self.ma10_for(position.code, index)
+                if ma10 is not None and ma10 > position.entry_price and bar['close'] < ma10:
+                    return 'trailing_ma10', position.quantity
+            elif t_mode in ('ema10', 'ema20'):
+                # Qullamaggie close-confirmed EMA trail: evaluate near session close (>= 14:45) to avoid intraday shakeouts.
+                span = 10 if t_mode == 'ema10' else 20
+                ema = self.ema_for(position.code, index, span)
+                if (ema is not None and ema > position.entry_price
+                        and bar.get('time', '15:00') >= '14:45' and bar['close'] < ema):
+                    return f'trailing_{t_mode}', position.quantity
         if self.rules['exit_mode'] == 'price_first':
             levels = self.structure_for(position.code, index)
             if levels is not None:

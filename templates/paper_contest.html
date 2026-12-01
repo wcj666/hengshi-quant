@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>模拟持仓 · 衡势</title><link rel="icon" href="/static/hengshi-logo.svg"><link rel="stylesheet" href="/static/paper_contest.css?v=2"><script src="/static/paper_contest.js?v=3" defer></script>{% include '_live_reminder_assets.html' %}</head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>模拟持仓 · 衡势</title><link rel="icon" href="/static/hengshi-logo.svg"><link rel="stylesheet" href="/static/paper_contest.css?v=4"><script src="/static/paper_contest.js?v=6" defer></script>{% include '_live_reminder_assets.html' %}</head>
 <body><main>
 <header><div class="brand"><img src="/static/hengshi-logo.svg" alt="衡势"><div><span class="eyebrow">衡势 · 模拟账户</span><h1>我的模拟持仓</h1></div></div><div class="actions"><a href="/">返回研究台</a><button id="refresh" type="button">刷新行情</button></div></header>
 <div class="intro"><p><strong>独立虚拟账户</strong> · 初始资金和持仓照录期初截图，之后独立模拟操作。</p><span id="period">读取交易安排…</span></div>
@@ -13,8 +13,38 @@
 <article><span>可用模拟现金</span><strong id="cash">—</strong><small id="exposure">—</small></article>
 <article><span>虚拟成交记录</span><strong id="trade-count">—</strong><small id="drawdown">—</small></article>
 </section>
+<section class="panel" aria-labelledby="paper-discipline-title">
+<div class="panel-head"><div><h2 id="paper-discipline-title">风控与复盘</h2><p id="paper-discipline-mode">正在读取模拟策略规则…</p></div><a href="/backtest/validation">回测验证</a></div>
+<dl id="paper-discipline" class="paper-discipline"></dl>
+<div id="paper-resume-review" class="risk-review operation" hidden>
+<h3>恢复开仓复核</h3>
+<ul id="paper-resume-blockers"></ul>
+<form id="paper-resume-form" hidden>
+<label class="reason-field">恢复依据<textarea name="reason" rows="2" maxlength="300" required></textarea></label>
+<div class="operation-actions"><button class="operation-primary" type="submit">预览恢复条件</button></div>
+</form>
+<dl id="paper-resume-details" class="risk-details" hidden></dl>
+<button id="paper-resume-confirm" class="operation-confirm" type="button" hidden>确认恢复模拟开仓</button>
+<p id="paper-resume-status" class="operation-status" role="status" hidden></p>
+</div>
+</section>
 <section class="panel"><div class="panel-head"><div><h2>当前模拟持仓</h2><p>逐只当日盈亏按行情昨收、当日虚拟成交和费用计算。账户当日盈亏也包含已清仓证券。</p></div><span id="holding-count" class="tag">—</span></div>
-<div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 可卖</th><th>账面成本</th><th>估值价 / 市值</th><th>当日盈亏</th><th>持仓模拟盈亏</th><th>固定止损</th><th>操作</th></tr></thead><tbody id="holdings"><tr><td colspan="8">账本加载中…</td></tr></tbody></table></div>
+<div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 可卖</th><th>账面成本</th><th>估值价 / 市值</th><th>当日盈亏</th><th>持仓模拟盈亏</th><th>退出复核</th><th>操作</th></tr></thead><tbody id="holdings"><tr><td colspan="8">账本加载中…</td></tr></tbody></table></div>
+</section>
+<section class="panel operation" id="paper-exit-review" aria-labelledby="paper-exit-title" hidden>
+<div class="panel-head"><div><h2 id="paper-exit-title" tabindex="-1">固定退出计划</h2><p id="paper-exit-security"></p></div></div>
+<div class="operation-content">
+<form id="paper-exit-form">
+<div class="order-fields risk-fields">
+<label>行业或 ETF 类别（可选）<input name="sector" maxlength="40" placeholder="按核验资料填写"></label>
+<label>分类来源（HTTPS）<input type="url" name="source" maxlength="500" placeholder="填写已核验来源链接"></label>
+</div>
+<div class="operation-actions"><button class="operation-primary" type="submit">预览退出计划</button></div>
+</form>
+<dl id="paper-exit-details" class="risk-details" hidden></dl>
+<button id="paper-exit-confirm" class="operation-confirm" type="button" hidden>确认保存计划</button>
+<p id="paper-exit-status" class="operation-status" role="status" hidden></p>
+</div>
 </section>
 <section class="panel operation" id="paper-operation" aria-labelledby="paper-operation-title">
 <div class="panel-head"><div><h2 id="paper-operation-title">模拟买卖</h2><p>先核验盘口与数量，确认后记入模拟账本。</p></div><span class="tag">虚拟账户</span></div>

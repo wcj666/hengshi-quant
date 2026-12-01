@@ -21,3 +21,22 @@
 .order-preview[hidden],.operation-status[hidden],.fill-sellable[hidden]{display:none}
 @media(max-width:700px){.operation-content{padding:0 18px 18px}.order-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(prefers-reduced-motion:reduce){.operation{scroll-behavior:auto}}
+
+.panel-head a{color:#37516f;text-underline-offset:3px;white-space:nowrap}
+.paper-discipline{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:15px;margin:0;padding:0 24px 22px}
+.paper-discipline div{min-width:0;border-top:1px solid #edf0f5;padding-top:11px}
+.paper-discipline dt{font-size:12px;color:#68788f}
+.paper-discipline dd{margin:8px 0 0;font-size:16px;font-weight:600}
+.paper-discipline small{display:block;margin-top:6px;color:#65748a;font-weight:400;font-size:12px;line-height:1.55}
+.risk-review{border-top:1px solid #edf0f5;margin:0 24px;padding:15px 0 20px}
+.risk-review h3{margin:0;font-size:16px}
+.risk-review ul{margin:10px 0;padding-left:20px;color:#8d5a2f;line-height:1.75}
+.risk-review ul:empty{display:none}
+.risk-review form{margin-top:12px}
+.risk-details{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin:15px 0}
+.risk-details dt{color:#65748a;font-size:12px}
+.risk-details dd{margin:5px 0 0;font-weight:600;overflow-wrap:anywhere}
+.risk-details[hidden]{display:none}
+.order-fields.risk-fields{grid-template-columns:minmax(0,1fr) minmax(0,2fr)}
+.holding-actions{display:flex;gap:7px}
+@media(max-width:700px){.risk-review{margin:0 18px}.order-fields.risk-fields{grid-template-columns:minmax(0,1fr)}}

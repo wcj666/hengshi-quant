@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import setup_autostart as installer
-from strategy_defaults import T_DEFAULTS, initial_v1_rules
+from strategy_defaults import initial_t_v2_settings, initial_v2_rules
 
 
 class RuleInitializationTests(unittest.TestCase):
@@ -25,8 +25,8 @@ class RuleInitializationTests(unittest.TestCase):
 
     def test_example_and_fresh_install_use_same_shared_rules(self):
         template = json.loads(Path(__file__).with_name('config.example.json').read_text(encoding='utf-8'))
-        self.assertEqual(template['strategy_v1'], initial_v1_rules())
-        self.assertEqual(template['t_settings'], T_DEFAULTS)
+        self.assertEqual(template['strategy_v1'], initial_v2_rules())
+        self.assertEqual(template['t_settings'], initial_t_v2_settings())
         with self.installation() as (home, target):
             # Stale example rules cannot override the shared defaults at install time.
             source = home / 'source' / 'config.example.json'

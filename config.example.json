@@ -41,6 +41,7 @@
   "strategy_v1": {
     "enabled": true,
     "version": "1.0",
+    "exit_mode": "price_first",
     "per_trade_risk": 150.0,
     "min_fees": 20.0,
     "max_position_pct": 15.0,
@@ -51,10 +52,32 @@
     "loss_budget": 1000.0,
     "pause_drawdown": 500.0,
     "reduce_drawdown": 800.0,
+    "min_reward_risk": 1.5,
     "fee_reserve": 20.0,
     "account_risk_budget": 1000.0,
-    "min_reward_risk": 1.5,
-    "exit_mode": "price_first"
+    "sizing_mode": "percent",
+    "per_trade_risk_pct": 0.75,
+    "loss_budget_pct": 5.0,
+    "pause_drawdown_pct": 2.5,
+    "reduce_drawdown_pct": 4.0,
+    "max_per_trade_risk_yuan": null,
+    "vol_target_pct": 15.0,
+    "cppi_drawdown": true,
+    "drawdown_scaling": false,
+    "regime_sizing": true,
+    "correlation_guard": true,
+    "max_pair_correlation": 0.75,
+    "correlation_action": "halve",
+    "progressive_exposure": true,
+    "dynamic_fee_reserve": true,
+    "pullback_mode": "vcp",
+    "adaptive_stop_cap": true,
+    "min_close_position": 0.6,
+    "require_positive_rs": true,
+    "rank_by_strength": true,
+    "breakeven_r": 1.2,
+    "trailing_mode": "ema10",
+    "trailing_atr_mult": 2.0
   },
   "t_settings": {
     "enabled": true,
@@ -64,6 +87,8 @@
     "max_cycles_per_code": 1,
     "last_open_time": "14:45",
     "stock_deviation_pct": 0.8,
-    "etf_deviation_pct": 0.4
+    "etf_deviation_pct": 0.4,
+    "adaptive_atr": true,
+    "strong_trend_guard": true
   }
 }

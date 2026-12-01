@@ -9,6 +9,8 @@ const editedForms=new Set();
 function showDraftStatus(){
  const node=$('strategy-draft-status');
  if(node)node.textContent=editedForms.has('strategy-settings-form')?'有尚未保存的修改':'';
+ const v2node=$('strategy-v2-draft-status');
+ if(v2node)v2node.textContent=editedForms.has('strategy-v2-form')?'有尚未保存的修改':'';
 }
 function trackDraft(form,restore){
  form.addEventListener('input',()=>{editedForms.add(form.id);showDraftStatus();});
@@ -141,10 +143,17 @@ function tr(cells){return '<tr>'+cells.map(c=>`<td>${c}</td>`).join('')+'</tr>';
 function pill(t,cls='muted'){return `<span class="pill ${cls}">${escapeHtml(t)}</span>`;}
 
 const STRATEGY_FIELDS=['max_exposure_pct','max_position_pct','max_sector_pct','max_positions','fee_reserve','per_trade_risk','account_risk_budget'];
+const V2_NUM_FIELDS=['per_trade_risk_pct','loss_budget_pct','pause_drawdown_pct','reduce_drawdown_pct','max_per_trade_risk_yuan','vol_target_pct','breakeven_r','min_close_position'];
+const V2_SEL_FIELDS=['sizing_mode','pullback_mode','trailing_mode','correlation_action'];
+const V2_BOOL_FIELDS=['cppi_drawdown','regime_sizing','correlation_guard','progressive_exposure','dynamic_fee_reserve','adaptive_stop_cap','require_positive_rs','rank_by_strength','t_adaptive_atr','t_strong_trend_guard'];
 const noteText=x=>typeof x==='string'?x:(x?.reason||x?.message||x?.label||JSON.stringify(x));
 function renderStrategy(data=STRATEGY,risk=STORE?.risk){
  if(!$('strategy-panel'))return;
- const d=data||{},v=risk?.strategy||d.risk||{},prefs=d.settings||risk?.settings||{};
+ const d=data||{},v=risk?.strategy||d.risk||{},prefs=risk?.settings||d.settings||{};
+ const v2=d.v2_settings||{};
+ const isPct=v2.sizing_mode==='percent'||v.sizing_mode==='percent'||prefs.sizing_mode==='percent';
+ const dynSrc=prefs.sizing_mode==='percent'?prefs:(d.effective_settings?.sizing_mode==='percent'?d.effective_settings:(d.dynamic_preview?.sizing_mode==='percent'?d.dynamic_preview:null));
+ const dynResolved=Boolean(dynSrc);
  const enabled=d.enabled??v.enabled??false,account=v.account||d.account||{};
  let blockers=[...new Set([...(d.blockers||[]),...(v.blockers||[])].map(noteText))];
  const legacyMissing=d.legacy_positions||[];
@@ -156,13 +165,19 @@ function renderStrategy(data=STRATEGY,risk=STORE?.risk){
   }
  }
  if(blockers.some(x=>x.includes('现有持仓超过')))blockers=blockers.filter(x=>!x.includes('已达同时持仓数量上限'));
- const labels=[['总权益仓位',pct(prefs.max_exposure_pct)],['单一证券',pct(prefs.max_position_pct)],['同一行业',pct(prefs.max_sector_pct)],['持仓数量',prefs.max_positions==null?'—':prefs.max_positions+'只'],['单笔总风险',money(prefs.per_trade_risk)],['费用滑点至少',money(prefs.fee_reserve)],['账户预算',money(prefs.account_risk_budget)],['回撤暂停新增',money(prefs.pause_drawdown)],['回撤减风险复核',money(prefs.reduce_drawdown)]];
+ const riskStr=isPct?(dynResolved?`${dynSrc.per_trade_risk_pct}%（${money(dynSrc.per_trade_risk)}）`:`${v2.per_trade_risk_pct??0.75}% 净值`):money(prefs.per_trade_risk);
+ const budgetStr=isPct?(dynResolved?`${dynSrc.loss_budget_pct}%（${money(dynSrc.account_risk_budget)}）`:`${v2.loss_budget_pct??5}% 净值`):money(prefs.account_risk_budget);
+ const pauseStr=isPct?(dynResolved?`${dynSrc.pause_drawdown_pct}%（${money(dynSrc.pause_drawdown)}）`:`${v2.pause_drawdown_pct??2.5}% 净值`):money(prefs.pause_drawdown);
+ const reduceStr=isPct?(dynResolved?`${dynSrc.reduce_drawdown_pct}%（${money(dynSrc.reduce_drawdown)}）`:`${v2.reduce_drawdown_pct??4}% 净值`):money(prefs.reduce_drawdown);
+ const feeStr=v2.dynamic_fee_reserve?'动态费率估算':money(prefs.fee_reserve);
+ const labels=[['定仓模式',isPct?'V2 净值百分比':'V1 固定金额'],['总权益仓位',pct(prefs.max_exposure_pct)],['单一证券',pct(prefs.max_position_pct)],['同一行业',pct(prefs.max_sector_pct)],['持仓数量',prefs.max_positions==null?'—':prefs.max_positions+'只'],['单笔总风险',riskStr],['费用滑点预留',feeStr],['账户预算',budgetStr],['回撤暂停新增',pauseStr],['回撤减风险复核',reduceStr]];
  $('strategy-rules').innerHTML=labels.map(([name,value])=>`<div><span>${name}</span><strong>${value}</strong></div>`).join('');
- $('strategy-status').textContent=!enabled?'V1未启用':blockers.length?'暂停新增 · 旧仓过渡':'V1已启用 · 待逐笔核验';
+ $('strategy-status').textContent=!enabled?'策略未启用':blockers.length?(isPct?'V2动态 · 暂停新增':'暂停新增 · 旧仓过渡'):(isPct?'V2 动态百分比已启用':'V1已启用 · 待逐笔核验');
  $('strategy-status').className='pill '+(blockers.length?'danger':'muted');
  const initialized=account.initialized===true,verified=account.verified===true;
  $('strategy-resume-controls').hidden=account.budget_exhausted!==true;
- $('strategy-account').textContent=account.example_unconfirmed?'当前为示例台账。填写实际持仓和现金后，在「外部资金流水与对账」确认 V1 起点。':!initialized?'V1账户待初始化：核对持仓、现金与资金流水，再用完整行情建立起点。':`V1账户 ${verified&&!account.needs_reconcile?'已核对':'待核对'} · 调流后净值 ${money(account.adjusted_equity)} · 历史高点 ${money(account.high_water??account.high_water_mark)} · 回撤 ${money(account.drawdown)} · 起点后外部净流入 ${money(account.net_external_flow)}${account.pause_until?' · 暂停至 '+account.pause_until:''}。对账、入金及版本升级均不重置高点。`;
+ const verTag=isPct?'V2 账户':'V1账户';
+ $('strategy-account').textContent=account.example_unconfirmed?`当前为示例台账。填写实际持仓和现金后，在「外部资金流水与对账」确认 ${verTag} 起点。`:!initialized?`${verTag}待初始化：核对持仓、现金与资金流水，再用完整行情建立起点。`:`${verTag} ${verified&&!account.needs_reconcile?'已核对':'待核对'} · 调流后净值 ${money(account.adjusted_equity)} · 历史高点 ${money(account.high_water??account.high_water_mark)} · 回撤 ${money(account.drawdown)} · 起点后外部净流入 ${money(account.net_external_flow)}${account.pause_until?' · 暂停至 '+account.pause_until:''}。对账、入金及版本升级均不重置高点。`;
  const b=$('strategy-blockers');b.className='signal-note'+(blockers.length?' blocked':'');b.innerHTML=blockers.length?'<strong>当前新增阻断原因</strong><ul>'+blockers.map(x=>`<li>${escapeHtml(x)}</li>`).join('')+'</ul>':'账户规则暂无阻断；仍须通过完整日线形态、有效次日计划、时段及券商报价核验。';
  const fees=(risk?.positions||[]).reduce((sum,p)=>sum+Number(p.future_fee_reserve||0),0);
  $('strategy-exposure').innerHTML=[['当前权益仓位',pct(v.exposure_pct)],['当前持仓',v.position_count==null?'—':v.position_count+'只'],['已有仓未来费用预留',fees?money(fees):'待固定计划'],['可新增风险',money(risk?.available_new_risk)]].map(([k,x])=>`<div><span>${k}</span><strong>${x}</strong></div>`).join('');
@@ -172,10 +187,62 @@ function renderStrategy(data=STRATEGY,risk=STORE?.risk){
  const sectors=Object.entries(v.sector_exposure||{});$('strategy-sectors').innerHTML=sectors.length?table(['行业','市值','占净值','上限'],sectors.map(([name,x])=>tr([escapeHtml(name),money(x.value??x.market_value),pct(x.pct),pct(prefs.max_sector_pct)]))):'<p class="tip">行业数据待补；不能按零敞口放行新增。</p>';
  $('strategy-flows').innerHTML=(d.flows||[]).length?table(['日期','外部净流入','备注'],d.flows.map(x=>tr([escapeHtml(x.date),signedMoneyText(x.amount),escapeHtml(x.note||'—')]))):'<p class="tip">尚无起点后外部资金流水。</p>';
  $('strategy-reviews').innerHTML=(d.reviews||[]).length?table(['代码','开仓 / 平仓','净盈亏','净R','规则','改进'],d.reviews.map(x=>tr([escapeHtml(x.code),escapeHtml((x.opened_on||'—')+' / '+(x.closed_on||'—')),signedMoneyText(x.net_pnl),Number(x.planned_risk)>0?format(Number(x.net_pnl)/Number(x.planned_risk),2):'—',x.violation?'存在违规':'遵守',escapeHtml(x.note||'—')]))):'<p class="tip">尚无完整平仓复盘。不会从持仓截图推测成交。</p>';
- const f=$('strategy-settings-form');for(const key of STRATEGY_FIELDS)if(!editedForms.has('strategy-settings-form'))f.elements[key].value=prefs[key]??'';
+ const basePrefs=d.settings||prefs;
+ const f=$('strategy-settings-form');for(const key of STRATEGY_FIELDS)if(!editedForms.has('strategy-settings-form')&&f?.elements?.[key])f.elements[key].value=basePrefs[key]??'';
+ const f2=$('strategy-v2-form');
+ if(f2?.elements&&!editedForms.has('strategy-v2-form')&&Object.keys(v2).length){
+  for(const k of V2_SEL_FIELDS)if(f2.elements[k])f2.elements[k].value=v2[k]??'';
+  for(const k of V2_NUM_FIELDS)if(f2.elements[k])f2.elements[k].value=v2[k]==null?'':v2[k];
+  for(const k of V2_BOOL_FIELDS)if(f2.elements[k])f2.elements[k].checked=v2[k]===true;
+ }
+ const preview=$('strategy-v2-preview');
+ if(preview){
+  const eq=Number.isFinite(risk?.equity)&&risk.equity>0?risk.equity:(Number.isFinite(d.dynamic_preview?.equity)?d.dynamic_preview.equity:null);
+  const srcTag=Number.isFinite(risk?.equity)&&risk.equity>0?'估算净值':(d.dynamic_preview?.source||'参考净值');
+  if(isPct&&dynResolved&&eq){
+   preview.textContent=`当前已全面启用 V2 净值百分比体系（${srcTag} ${money(eq)}）：单笔风险上限 ${money(dynSrc.per_trade_risk)}（${dynSrc.per_trade_risk_pct}%），账户总回撤预算 ${money(dynSrc.account_risk_budget)}（${dynSrc.loss_budget_pct}%），暂停线 ${money(dynSrc.pause_drawdown)}（${dynSrc.pause_drawdown_pct}%），减风险线 ${money(dynSrc.reduce_drawdown)}（${dynSrc.reduce_drawdown_pct}%）。`;
+  }else if(isPct){
+   preview.textContent=`当前已全面启用 V2 净值百分比体系（单笔 ${v2.per_trade_risk_pct??0.75}% / 总预算 ${v2.loss_budget_pct??5}%），等待完整行情后自动折算动态金额。`;
+  }else{
+   preview.textContent='当前为已淘汰的 V1 固定金额模式；建议点击下方「一键恢复并应用 V2 最推荐设置」切回 V2 净值百分比体系。';
+  }
+ }
 }
-async function refreshStrategy(){const request=++strategyRead;try{const result=await api('/api/strategy');if(request!==strategyRead)return;STRATEGY=result;renderStrategy(STRATEGY);}catch(e){if(request!==strategyRead)return;$('strategy-status').textContent='V1规则读取失败';$('strategy-blockers').textContent='读取失败：'+e.message;showToast('V1规则读取失败：'+e.message,true);}}
-async function saveStrategySettings(e){e.preventDefault();const data={};for(const key of STRATEGY_FIELDS)data[key]=Number(e.target.elements[key].value);try{const d=await api('/api/strategy/settings','PUT',data);savedForm(e.target);showToast(d.message||'V1风险上限已保存');await refresh();}catch(err){showToast('V1规则保存失败：'+err.message,true);}}
+async function refreshStrategy(){const request=++strategyRead;try{const result=await api('/api/strategy');if(request!==strategyRead)return;STRATEGY=result;renderStrategy(STRATEGY);}catch(e){if(request!==strategyRead)return;$('strategy-status').textContent='规则读取失败';$('strategy-blockers').textContent='读取失败：'+e.message;showToast('规则读取失败：'+e.message,true);}}
+async function saveStrategySettings(e){e.preventDefault();const data={};for(const key of STRATEGY_FIELDS)data[key]=Number(e.target.elements[key].value);try{const d=await api('/api/strategy/settings','PUT',data);savedForm(e.target);showToast(d.message||'仓位与兜底上限已保存');await refresh();}catch(err){showToast('保存失败：'+err.message,true);}}
+async function saveStrategyV2Settings(e){
+ e.preventDefault();
+ const els=e.target.elements,data={};
+ for(const k of V2_SEL_FIELDS)if(els[k])data[k]=els[k].value;
+ for(const k of V2_NUM_FIELDS)if(els[k])data[k]=els[k].value===''?null:Number(els[k].value);
+ for(const k of V2_BOOL_FIELDS)if(els[k])data[k]=Boolean(els[k].checked);
+ try{
+  const d=await api('/api/strategy/v2-settings','PUT',data);
+  savedForm(e.target);
+  const st=$('strategy-v2-draft-status');if(st)st.textContent='';
+  showToast(d.message||'V2 动态风控设置已保存');
+  await refresh();
+ }catch(err){showToast('V2 设置保存失败：'+err.message,true);}
+}
+const V2_RECOMMENDED_FALLBACK={
+ sizing_mode:'percent',per_trade_risk_pct:0.75,loss_budget_pct:5.0,pause_drawdown_pct:2.5,reduce_drawdown_pct:4.0,
+ max_per_trade_risk_yuan:null,vol_target_pct:15.0,breakeven_r:1.2,min_close_position:0.6,
+ pullback_mode:'vcp',trailing_mode:'ema10',correlation_action:'halve',
+ cppi_drawdown:true,regime_sizing:true,correlation_guard:true,progressive_exposure:true,
+ dynamic_fee_reserve:true,adaptive_stop_cap:true,require_positive_rs:true,rank_by_strength:true,
+ t_adaptive_atr:true,t_strong_trend_guard:true,
+};
+async function applyRecommendedV2(){
+ const rec=STRATEGY?.v2_recommended||V2_RECOMMENDED_FALLBACK;
+ const f2=$('strategy-v2-form');
+ try{
+  const d=await api('/api/strategy/v2-settings','PUT',rec);
+  if(f2)savedForm(f2);
+  const st=$('strategy-v2-draft-status');if(st)st.textContent='';
+  showToast(d.message||'已一键切换并保存为 V2 最推荐设置');
+  await refresh();
+ }catch(err){showToast('应用 V2 推荐设置失败：'+err.message,true);}
+}
 async function saveStrategyFlow(e){e.preventDefault();const f=e.target;try{const d=await api('/api/strategy/cashflows','POST',{date:f.elements.date.value,amount:Number(f.elements.amount.value),note:f.elements.note.value});showToast(d.message||'资金流水已登记，请核对当前台账');f.elements.amount.value='';f.elements.note.value='';await refresh();}catch(err){showToast('资金流水保存失败：'+err.message,true);}}
 async function reconcileStrategy(){
  const body={};
@@ -198,7 +265,7 @@ function render(s){
  showPnl(r.pnl,s.fresh?'盘后/快照估算':'非有效行情');
  $('cash').textContent=money(c.cash);
  $('remaining').textContent=money(r.remaining);
- $('remaining-sub').textContent='预算上限 '+money(c.max_additional_loss);
+ $('remaining-sub').textContent='预算上限 '+money(r.budget??c.max_additional_loss);
  $('equity-sub').textContent=r.valid?'完整行情快照估算（非券商资产）':'行情不完整，暂不计算';
  $('data-badge').textContent=s.fresh?'近期联网快照':meta.mode==='demo'?'演示数据':'行情不可用于风控';
  $('data-badge').className='pill '+(s.fresh?'':'muted');
@@ -1184,8 +1251,9 @@ async function checkAllHoldingsChan(){
 }
 function init(){
  trackDraft($('strategy-settings-form'),()=>renderStrategy());
+ if($('strategy-v2-form'))trackDraft($('strategy-v2-form'),()=>renderStrategy());
  for(const id of ['risk-form','account-form'])trackDraft($(id),()=>{if(STORE)renderLedgerForms(STORE);});
- initTObserve();for(const [id,handler] of [['strategy-settings-form',saveStrategySettings],['strategy-flow-form',saveStrategyFlow],['strategy-review-form',saveStrategyReview]])$(id)?.addEventListener('submit',handler);$('strategy-reconcile')?.addEventListener('click',reconcileStrategy);$('strategy-resume')?.addEventListener('click',resumeStrategy);$('plan-prepare')?.addEventListener('click',prepareTradePlan);$('plan-suggest')?.addEventListener('click',()=>loadExitSuggestion($('plan-form').elements.code.value));$('plan-manual')?.addEventListener('click',enableManualExitPlan);$('plan-form').elements.legacy_exit_only.addEventListener('change',updatePlanMode);$('strategy-flow-form').elements.date.value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());if($('quick-analysis-form'))$('quick-analysis-form').addEventListener('submit',event=>{event.preventDefault();if(!STORE){showToast('账户数据正在加载，请稍候');return;}runAnalysis(event.target.elements['code'].value.trim());});if($('reduction-form'))$('reduction-form').addEventListener('submit',simulateReduction);if($('manual-trade-form')){$('manual-trade-form').addEventListener('submit',saveManualTrade);$('manual-trade-form').elements['date'].value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());}if($('trades-refresh'))$('trades-refresh').addEventListener('click',()=>showTrades().catch(e=>showToast(e.message,true)));if($('curve-refresh'))$('curve-refresh').addEventListener('click',refreshCurve);refreshCurve();showTrades().catch(console.warn);if($('chan-check-holdings'))$('chan-check-holdings').addEventListener('click',checkAllHoldingsChan); setupNavigation(); $('daily-refresh').addEventListener('click',refreshDailyObserve);$('daily-restore-form').addEventListener('submit',restoreDaily);$('test-trade-popup').addEventListener('click',demoTradePopup);$('trade-popup-close').addEventListener('click',dismissTradePopup);$('trade-popup-dismiss').addEventListener('click',dismissTradePopup);$('trade-popup-detail').addEventListener('click',viewTradePopup);
+ initTObserve();for(const [id,handler] of [['strategy-settings-form',saveStrategySettings],['strategy-v2-form',saveStrategyV2Settings],['strategy-flow-form',saveStrategyFlow],['strategy-review-form',saveStrategyReview]])$(id)?.addEventListener('submit',handler);$('v2-apply-recommended')?.addEventListener('click',applyRecommendedV2);$('strategy-reconcile')?.addEventListener('click',reconcileStrategy);$('strategy-resume')?.addEventListener('click',resumeStrategy);$('plan-prepare')?.addEventListener('click',prepareTradePlan);$('plan-suggest')?.addEventListener('click',()=>loadExitSuggestion($('plan-form').elements.code.value));$('plan-manual')?.addEventListener('click',enableManualExitPlan);$('plan-form').elements.legacy_exit_only.addEventListener('change',updatePlanMode);$('strategy-flow-form').elements.date.value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());if($('quick-analysis-form'))$('quick-analysis-form').addEventListener('submit',event=>{event.preventDefault();if(!STORE){showToast('账户数据正在加载，请稍候');return;}runAnalysis(event.target.elements['code'].value.trim());});if($('reduction-form'))$('reduction-form').addEventListener('submit',simulateReduction);if($('manual-trade-form')){$('manual-trade-form').addEventListener('submit',saveManualTrade);$('manual-trade-form').elements['date'].value=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());}if($('trades-refresh'))$('trades-refresh').addEventListener('click',()=>showTrades().catch(e=>showToast(e.message,true)));if($('curve-refresh'))$('curve-refresh').addEventListener('click',refreshCurve);refreshCurve();showTrades().catch(console.warn);if($('chan-check-holdings'))$('chan-check-holdings').addEventListener('click',checkAllHoldingsChan); setupNavigation(); $('daily-refresh').addEventListener('click',refreshDailyObserve);$('daily-restore-form').addEventListener('submit',restoreDaily);$('test-trade-popup').addEventListener('click',demoTradePopup);$('trade-popup-close').addEventListener('click',dismissTradePopup);$('trade-popup-dismiss').addEventListener('click',dismissTradePopup);$('trade-popup-detail').addEventListener('click',viewTradePopup);
  $('refresh').addEventListener('click',refresh);$('premarket-refresh').addEventListener('click',refreshMarketContext);$('monitor-refresh').addEventListener('click',refreshMonitor);$('live-scan').addEventListener('click',()=>scan('live'));$('watch-form').addEventListener('submit',updateWatch);$('risk-form').addEventListener('submit',updateRisk);$('account-form').addEventListener('submit',updateAccount);$('position-form').addEventListener('submit',updatePosition);$('position-clear').addEventListener('click',clearPosition);$('plan-form').addEventListener('submit',saveTradePlan);$('plan-close').addEventListener('click',()=>$('plan-dialog').close());$('plan-reset').addEventListener('click',resetTradePlan);document.addEventListener('click',dynamicButton);
  setInterval(pollScan,3000);
  setInterval(()=>{$('clock').textContent=new Date().toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',month:'2-digit',day:'2-digit'})},15000);

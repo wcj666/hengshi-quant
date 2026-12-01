@@ -37,8 +37,10 @@ def _analyze_swing_v1(hist, cfg, code, *, position=None, quote=None, snapshot=No
     candidate = position or next((p for p in cfg.get('watchlist', []) if str(p.get('code')).zfill(6) == code), {})
     if benchmark_hist is None:
         benchmark_hist = snapshot.get('benchmark_history')
+    from strategy_defaults import v2_setup_kwargs
+    v2_kwargs = v2_setup_kwargs(cfg)
     setup = build_setup(hist, benchmark_hist, candidate.get('type', quote.get('asset_type', 'stock')),
-                        candidate.get('name', quote.get('name', '')), now=now)
+                        candidate.get('name', quote.get('name', '')), now=now, **v2_kwargs)
     plan = cfg.get('trade_plans', {}).get(code) or {}
     source = parse_provider_time(quote.get('source_timestamp'))
     fresh = bool(number(quote.get('price')) and source and
@@ -56,7 +58,9 @@ def _analyze_swing_v1(hist, cfg, code, *, position=None, quote=None, snapshot=No
                          'entry_cap': levels.get('entry_price'), 'source': 'V1固定结构计划' if plan else 'V1完整日K研究草案',
                          'quote_asof': source.isoformat() if fresh else None},
               'strategy_setup': setup, 'max_buy_shares': None, 'reward_risk': None,
-              'note': 'V1只做固定3日回调后转强；MACD、缠论仅辅助。人工核对券商，软件不下单。'}
+              'note': ('V2 采用 VCP 弹性波动收缩转强；MACD、缠论仅辅助。人工核对券商，软件不下单。'
+                       if v2_kwargs.get('pullback_mode') == 'vcp'
+                       else 'V1只做固定3日回调后转强；MACD、缠论仅辅助。人工核对券商，软件不下单。')}
     if mode != 'live':
         result['summary'] = '演示数据仅检查界面，不提供实盘操作结论。'
         return result

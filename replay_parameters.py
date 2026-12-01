@@ -27,11 +27,15 @@ def strategy_rules(cfg):
     raw_dict = raw if isinstance(raw, dict) else {}
     execution = cfg.get('execution_preferences')
     trailing_mode = raw_dict.get('trailing_mode')
-    if trailing_mode not in ('fixed', 'atr', 'ma10'):
+    if trailing_mode not in ('fixed', 'atr', 'ma10', 'ema10', 'ema20'):
         trailing_mode = 'fixed'
     corr_action = raw_dict.get('correlation_action')
     if corr_action not in ('halve', 'block', 'warn'):
         corr_action = 'halve'
+    sizing_mode = raw_dict.get('sizing_mode')
+    has_pct_keys = any(raw_dict.get(k) not in (None, '') for k in ('per_trade_risk_pct', 'loss_budget_pct'))
+    sizing_mode = 'percent' if (sizing_mode == 'percent' or (sizing_mode != 'fixed_yuan' and has_pct_keys)) else 'fixed_yuan'
+    pullback_mode = 'vcp' if raw_dict.get('pullback_mode') == 'vcp' else 'fixed_3d'
     return {
         **strategy_prefs(cfg),
         'enabled': enabled(cfg),
@@ -39,6 +43,18 @@ def strategy_rules(cfg):
                      else 'time_first',
         'execution_mode': 'exit_only' if isinstance(execution, dict) and execution.get('mode') == 'exit_only'
                           else 'normal',
+        'sizing_mode': sizing_mode,
+        'per_trade_risk_pct': _opt_float(raw_dict, 'per_trade_risk_pct', 0.05, 1.5, None),
+        'loss_budget_pct': _opt_float(raw_dict, 'loss_budget_pct', 0.5, 10.0, None),
+        'pause_drawdown_pct': _opt_float(raw_dict, 'pause_drawdown_pct', 0.25, 10.0, None),
+        'reduce_drawdown_pct': _opt_float(raw_dict, 'reduce_drawdown_pct', 0.25, 10.0, None),
+        'max_per_trade_risk_yuan': _opt_float(raw_dict, 'max_per_trade_risk_yuan', 50.0, 1e8, None),
+        'cppi_drawdown': raw_dict.get('cppi_drawdown') is True,
+        'vol_target_pct': _opt_float(raw_dict, 'vol_target_pct', 5.0, 40.0, None),
+        'progressive_exposure': raw_dict.get('progressive_exposure') is True,
+        'dynamic_fee_reserve': raw_dict.get('dynamic_fee_reserve') is True,
+        'pullback_mode': pullback_mode,
+        'adaptive_stop_cap': raw_dict.get('adaptive_stop_cap') is True,
         'drawdown_scaling': raw_dict.get('drawdown_scaling') is True,
         'regime_sizing': raw_dict.get('regime_sizing') is True,
         'correlation_guard': raw_dict.get('correlation_guard') is True,

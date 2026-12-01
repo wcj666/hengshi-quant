@@ -139,12 +139,12 @@ def import_previous_config():
     if supplied.is_file():
         shutil.copy2(supplied, cfg)
         return '已采用来源目录的配置，请核对持仓与现金'
-    from strategy_defaults import T_DEFAULTS, initial_v1_rules
+    from strategy_defaults import initial_t_v2_settings, initial_v2_rules
 
     example = json.loads((SOURCE / 'config.example.json').read_text(encoding='utf-8'))
     example['account_profile'] = 'example'
-    example['strategy_v1'] = initial_v1_rules()
-    example['t_settings'] = dict(T_DEFAULTS)
+    example['strategy_v1'] = initial_v2_rules()
+    example['t_settings'] = initial_t_v2_settings()
     serialized = json.dumps(example, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
     try:
         with cfg.open('x', encoding='utf-8') as handle:

@@ -1,12 +1,17 @@
 """Desktop notifications driven by the background dashboard service."""
 from contextlib import closing
 from datetime import datetime, time
+from functools import partial
+import json
 import logging
+import os
 from pathlib import Path
 import platform
 import sqlite3
 import subprocess
+from tempfile import NamedTemporaryFile
 from threading import Event, Thread
+from uuid import uuid4
 
 from app import load_config
 from market_maxims import SHANGHAI
@@ -41,12 +46,39 @@ def submit_desktop_notification(title, subtitle, body, *, sound=False):
         return False
 
 
-def send_desktop(match, *, sound=False):
+def queue_desktop_notification(output, category, title, subtitle, body):
+    queue = Path(output) / 'wechat_notification_queue'
+    if not queue.is_dir():
+        return
+    event = dict(category=category, title=title, subtitle=subtitle, body=body,
+                 submitted_at=datetime.now(SHANGHAI).isoformat())
+    temporary = None
+    try:
+        # Publish one complete file at a time. The receiver watches the queue.
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=queue.parent,
+                                prefix='.wechat-notice-', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(event, stream, ensure_ascii=False)
+        os.replace(temporary, queue / f'{uuid4().hex}.json')
+    except OSError:
+        _LOGGER.warning('Could not queue submitted desktop notification (%s)', category)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                _LOGGER.warning('Could not clean up desktop notification staging file')
+
+
+def send_desktop(match, *, sound=False, queue_output=None):
     title = f"衡势 · 大A祖训 · {match['label']}"
     subtitle = f"{match['scope']} · {match['moment']}"
     action = match.get('action')
     body = f"怎么办：{action}\n{match['evidence']}" if action else match['evidence']
-    return submit_desktop_notification(title, subtitle, body, sound=sound)
+    submitted = submit_desktop_notification(title, subtitle, body, sound=sound)
+    if submitted is True and queue_output is not None:
+        queue_desktop_notification(queue_output, 'market-maxims', title, subtitle, body)
+    return submitted
 
 
 def _send_opening_reduction(match, *, sound=False):
@@ -109,7 +141,7 @@ def notify_matches(path, report, *, sound=False, send=send_desktop):
     return submitted
 
 
-def notification_tick(folder, maxims, now, *, send=send_desktop, send_reduction=_send_opening_reduction):
+def notification_tick(folder, maxims, now, *, send=None, send_reduction=_send_opening_reduction):
     """Evaluate and submit without a browser session on verified trading days."""
     folder = Path(folder)
     output = folder / 'output'
@@ -134,7 +166,8 @@ def notification_tick(folder, maxims, now, *, send=send_desktop, send_reduction=
     report = maxims.read(now, dates, cfg)
     if report['date'] != now.date().isoformat() or (report['phase'] == '收盘') != (phase == 'closing'):
         return submitted
-    return submitted + notify_matches(output / 'maxim_notifications.sqlite3', report, sound=sound, send=send)
+    sender = partial(send_desktop, queue_output=output) if send is None else send
+    return submitted + notify_matches(output / 'maxim_notifications.sqlite3', report, sound=sound, send=sender)
 
 
 def start_notification_worker(folder, maxims):

@@ -55,3 +55,71 @@ def initial_v1_rules():
         'fee_reserve': V1_DEFAULTS['min_fees'],
         'account_risk_budget': V1_DEFAULTS['loss_budget'],
     }
+
+
+V2_RECOMMENDED = {
+    'sizing_mode': 'percent',
+    'per_trade_risk_pct': 0.75,
+    'loss_budget_pct': 5.0,
+    'pause_drawdown_pct': 2.5,
+    'reduce_drawdown_pct': 4.0,
+    'max_per_trade_risk_yuan': None,
+    'vol_target_pct': 15.0,
+    'cppi_drawdown': True,
+    'drawdown_scaling': False,
+    'regime_sizing': True,
+    'correlation_guard': True,
+    'max_pair_correlation': 0.75,
+    'correlation_action': 'halve',
+    'progressive_exposure': True,
+    'dynamic_fee_reserve': True,
+    'pullback_mode': 'vcp',
+    'adaptive_stop_cap': True,
+    'min_close_position': 0.6,
+    'require_positive_rs': True,
+    'rank_by_strength': True,
+    'breakeven_r': 1.2,
+    'trailing_mode': 'ema10',
+    'trailing_atr_mult': 2.0,
+}
+
+T_V2_RECOMMENDED = {
+    'adaptive_atr': True,
+    'strong_trend_guard': True,
+}
+
+
+def initial_v2_rules():
+    """Create the recommended V2 dynamic percent-risk ruleset."""
+    return {
+        **initial_v1_rules(),
+        **V2_RECOMMENDED,
+    }
+
+
+def initial_t_v2_settings():
+    """Create the recommended V2 intraday T-trading settings."""
+    return {
+        **T_DEFAULTS,
+        **T_V2_RECOMMENDED,
+    }
+
+
+def v2_setup_kwargs(cfg):
+    """Extract optional V2 build_setup keyword arguments from config (defaults preserve V1 behavior)."""
+    raw = (cfg or {}).get('strategy_v1')
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    if raw.get('pullback_mode') in ('fixed_3d', 'vcp'):
+        out['pullback_mode'] = raw['pullback_mode']
+    if raw.get('adaptive_stop_cap') is True:
+        out['adaptive_stop_cap'] = True
+    if raw.get('min_close_position') not in (None, ''):
+        try:
+            out['min_close_position'] = float(raw['min_close_position'])
+        except (TypeError, ValueError):
+            pass
+    if raw.get('require_positive_rs') is True:
+        out['require_positive_rs'] = True
+    return out

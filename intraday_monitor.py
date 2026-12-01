@@ -446,6 +446,7 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                    'budget':risk['budget'],'over_budget':risk['over_budget'],
                    'stop_breaches':risk['stop_breaches'],'status':risk['status'],
                    'positions':risk['positions'],'sizing':risk['sizing'],'alert_level':risk_level(risk),
+                   'settings':risk.get('settings'),
                    'strategy':risk.get('strategy')}
     # Live trade-review signals are not order instructions. Only regular-session,
     # calendar-verified polling data can create popup events; auction/demo/probe cannot.

@@ -351,6 +351,7 @@ def execute(state,code,side,quantity,quotes,now,reason):
     slip=money(abs(price-reference)*qty)
     plan=state['plans'].get(code,{})
     initial_risk=None
+    economics=None
     if side=='sell':
         if not old or qty>sellable(old,now):raise ValueError('可卖数量不足，未知冻结部分不解锁；新买入按T+1')
     else:
@@ -364,33 +365,57 @@ def execute(state,code,side,quantity,quotes,now,reason):
                  'opens_today':sum(t['side']=='buy' and t['at'][:10]==str(now.date()) for t in state['trades'])}
         from risk_engine import compute
         from strategy_setup import evaluate_entry
+        from strategy_v1 import strategy_prefs
+        from v1_execution import entry_economics, normalize_execution_costs
         prices={c:quotes[c]['price'] for c in state['positions']}
         prices[code]=q['price']
-        risk=compute(cfg,prices,fresh=True,watch_quotes=[{'code':code,'name':item['name'],'price':q['price']}],strategy_account=context)
+        model=state['fees']
+        terms={'commission_per_10k':model['commission_rate']*10000,'minimum_commission':model['minimum_commission']}
+        costs=normalize_execution_costs({'stock':terms,'etf':terms},model['slippage_rate'],
+            stock_sell_stamp_rate=model['stock_sell_stamp_rate'],stock_transfer_rate=model['stock_transfer_rate'],
+            fee_rounding='half_up')
+        candidate={**q,'code':code,'name':item['name'],'asset_type':item['type']}
+        risk=compute(cfg,prices,fresh=True,strategy_account=context,execution_costs=costs)
         snap={'mode':'live','market_session':True,'calendar_ok':True,'config_hash':hashlib.sha256(json.dumps(cfg,sort_keys=True,ensure_ascii=False).encode()).hexdigest(),
               'fetch_finished_at':now.astimezone(timezone.utc).isoformat(),'risk':risk,'strategy_account':context,
+              'quotes':[{'code':c,'held':True,'price':prices[c]} for c in state['positions']],
+              'entry_execution_costs':costs,
               'trading_dates':effective_calendar(state),'quote_health':{'provider_timestamps_verified':True,'block_trade_signals':False}}
-        check=evaluate_entry(cfg,code,q,snap,setup=plan.get('setup'),now=now)
+        check=evaluate_entry(cfg,code,candidate,snap,setup=plan.get('setup'),now=now,portfolio_risk_only=True)
         if not check.get('allowed'):raise ValueError('新增未通过：'+'；'.join(check.get('blockers',[])))
-        if qty>int(check.get('max_buy_shares') or 0):raise ValueError('超过V1最大股数')
+        max_buy_shares=min(int(check['max_buy_shares']),depth_cap//100*100)
+        if qty>max_buy_shares:raise ValueError(f'超过按固定计划与组合额度核算的最大股数（{max_buy_shares:,} 股/份）')
         if price>plan['entry_price'] or not plan['stop_loss']<price:raise ValueError('计滑点后超Ecap或固定止损')
-        policy = state['policy']
-        initial_risk = money((price - plan['stop_loss']) * qty + max(policy['fee_reserve'], charge['total'] * 3))
-        if initial_risk > policy['per_trade_risk']:
-            raise ValueError(f"含费用的初始风险超过 {policy['per_trade_risk']:g} 元")
+        policy = strategy_prefs(cfg)
+        economics=entry_economics(item['type'],qty,price,plan['stop_loss'],plan['take_profit_1'],
+                                  check['entry_economics']['fee_reserve'],costs)
+        initial_risk=economics['total_planned_risk']
+        if initial_risk > risk['available_new_risk']:
+            raise ValueError('按本笔股数计入费用和滑点后，超过组合剩余风险额度')
+        ratio=economics['reward_risk']
+        if ratio is None or ratio + 1e-10 < policy['min_reward_risk']:
+            raise ValueError(f"按本笔股数计费后，首目标的预计盈亏比不足 {policy['min_reward_risk']:g}")
         if state['cash']<price*qty+charge['total']:raise ValueError('现金不足')
     trade={'sequence':len(state['trades'])+1,'mode':'virtual_snapshot_fill','at':now.isoformat(),
            'source_timestamp':stamp.isoformat(),'code':code,'name':item['name'],'side':side,'quantity':qty,
            'price':price,'reference_book_price':reference,'fee':charge,'slippage_estimate':slip,
            'reason':reason,'note':'虚拟估计成交，非交易所回报；手续费/滑点模型已预先记录。'}
     if side=='buy':
+        trade['initial_risk']=initial_risk
+        trade['net_reward_risk']=round(economics['reward_risk'],4)
+        trade['stop_loss_at_entry']=plan['stop_loss']
+        trade['max_buy_shares_at_entry']=max_buy_shares
+        trade['available_risk_at_entry']=risk['available_new_risk']
         state['cash']=money(state['cash']-price*qty-charge['total'])
         state['positions'][code]={'code':code,'name':item['name'],'type':item['type'],'quantity':qty,
             'cost':price,'contest_basis':price,'remaining_entry_fee':charge['total'],
             'opening_inventory':False,'virtual_bought_on':str(now.date()),'initial_risk':initial_risk,
             'realized_contest_pnl':0.}
-        plan.update(buy_date=str(now.date()),actual_entry=price,initial_quantity=qty)
+        plan.update(buy_date=str(now.date()),actual_entry=price,initial_quantity=qty,tp1_sold_quantity=0)
     else:
+        if (plan.get('take_profit_1') is not None and price>=plan['take_profit_1']
+                and not old.get('opening_inventory')):
+            plan['tp1_sold_quantity']=plan.get('tp1_sold_quantity',0)+qty
         allocation=money(old['remaining_entry_fee']*qty/old['quantity'])
         net=money((price-old['contest_basis'])*qty-charge['total']-allocation)
         state['cash']=money(state['cash']+price*qty-charge['total'])
@@ -445,6 +470,11 @@ def preview_trade(state, code, side, quantity, quotes, now, reason):
         'position_after': holding_after['quantity'] if holding_after else 0,
         'sellable_after': sellable(holding_after, now) if holding_after else 0,
         'realized_contest_pnl': fill.get('net_realized_contest_pnl'),
+        'initial_risk': fill.get('initial_risk'),
+        'net_reward_risk': fill.get('net_reward_risk'),
+        'stop_loss': fill.get('stop_loss_at_entry'),
+        'max_quantity': fill.get('max_buy_shares_at_entry'),
+        'available_portfolio_risk': fill.get('available_risk_at_entry'),
         'reason': fill['reason'],
     }
 
@@ -494,6 +524,7 @@ def report(state):
            f"初始净值：{state['initial_equity']:,.2f}；最近估值：{state['last_equity']:,.2f}；比赛净盈亏：{net:+,.2f}。",
            f"估值源时间：{state['last_valuation_asof']}；开赛前历史总盈亏另存，不计入比赛。",
            f"现金：{state['cash']:,.2f}；虚拟成交：{len(state['trades'])}笔；最大观察回撤：{state['maximum_drawdown']:,.2f}。",
+           '新增模拟仓位按预设结构止损、交易成本和组合剩余风险核算。',
            '', '|证券|代码|数量|开赛/虚拟成本|当前可卖上限|','|---|---|---:|---:|---:|']
     for c,p in state['positions'].items():lines.append(f"|{p['name']}|{c}|{p['quantity']}|{p['cost']:.3f}|{sellable(p,clock_now())}|")
     lines+=['','## 成本模型',state['fees']['note'],'','## 固定约定',*['- '+s for s in state['notes']]]

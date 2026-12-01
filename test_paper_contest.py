@@ -128,13 +128,77 @@ class PaperContestTests(unittest.TestCase):
         state=account();plan(state);buy=datetime(2026,11,13,10,tzinfo=CN)
         t=execute(state,'600406','buy',800,{'600406':quote(buy)},buy,'synthetic valid setup')
         self.assertEqual(t['price'],10.01);self.assertEqual(t['fee']['total'],5.08)
+        self.assertEqual(t['initial_risk'],70.14)
         self.assertEqual(state['cash'],91986.92)
         self.assertEqual(observe(state,{'600406':quote(buy)},buy)['net_pnl'],-13.08)
         sell=datetime(2026,11,16,10,tzinfo=CN)
         t=execute(state,'600406','sell',800,{'600406':quote(sell,10.2,10.19,10.2)},sell,'virtual exit')
         self.assertEqual(t['price'],10.18);self.assertEqual(t['fee']['total'],9.15)
         self.assertEqual(state['cash'],100121.77);self.assertEqual(state['closed_trades'][0]['net_pnl'],121.77)
-        self.assertAlmostEqual(state['closed_trades'][0]['net_r'],121.77/68,places=4)
+        self.assertAlmostEqual(state['closed_trades'][0]['net_r'],121.77/70.14,places=4)
+
+    def test_minimum_commission_can_block_a_small_order_near_the_entry_cap(self):
+        state=account();plan(state);now=datetime(2026,11,13,10,tzinfo=CN)
+        quotes={'600406':quote(now,10.09,10.08,10.09)}
+        before=deepcopy(state)
+        with self.assertRaisesRegex(ValueError,'按本笔股数计费后'):
+            execute(state,'600406','buy',100,quotes,now,'候选手数')
+        self.assertEqual(state,before)
+        trade=execute(state,'600406','buy',800,quotes,now,'通过费用核验')
+        self.assertGreaterEqual(trade['net_reward_risk'],1.5)
+
+    def test_entry_rechecks_existing_holdings_in_the_portfolio(self):
+        holding={'code':'600641','name':'测试旧仓','type':'stock','quantity':100,'available_quantity':100,
+                 'cost':10.,'screenshot_price':10.,'market_value':1000.}
+        state=account([holding]);plan(state);now=datetime(2026,11,13,10,tzinfo=CN)
+        state['plans']['600641']={'entry_price':10.,'stop_loss':9.9,'take_profit_1':10.2,'take_profit_2':10.3,
+                                 'sector':'旧仓行业','legacy_exit_only':True}
+        quotes={code:quote(now) for code in ('600406','600641')}
+        trade=execute(state,'600406','buy',800,quotes,now,'已有仓位参与总风险核验')
+        self.assertEqual(trade['quantity'],800)
+
+    def test_paper_sizing_uses_the_fixed_stop_and_portfolio_risk(self):
+        state=account();plan(state);now=datetime(2026,11,13,10,tzinfo=CN)
+        setup=state['plans']['600406']
+        levels={'stop_loss':9.8,'take_profit_1':10.7,'take_profit_2':11.}
+        setup.update(levels)
+        setup['setup']['levels'].update(levels)
+        quotes={'600406':quote(now)}
+        preview=preview_trade(state,'600406','buy',1200,quotes,now,'按结构止损核算')
+        self.assertTrue(preview['allowed'],preview)
+        self.assertGreater(preview['initial_risk'],150.)
+        self.assertLess(preview['initial_risk'],preview['available_portfolio_risk'])
+        self.assertEqual(preview['stop_loss'],9.8)
+        self.assertEqual(preview['max_quantity'],1400)
+        trade=execute(state,'600406','buy',1200,quotes,now,'按结构止损核算')
+        self.assertEqual(trade['initial_risk'],preview['initial_risk'])
+        self.assertEqual(state['plans']['600406']['take_profit_1'],10.7)
+
+    def test_paper_portfolio_budget_still_limits_the_maximum_lot(self):
+        state=account();plan(state);now=datetime(2026,11,13,10,tzinfo=CN)
+        state['policy']['loss_budget']=180.
+        state['policy']['account_risk_budget']=180.
+        state['fixed_rules_hash']=fixed_rules_hash(state)
+        setup=state['plans']['600406']
+        levels={'stop_loss':9.8,'take_profit_1':10.7,'take_profit_2':11.}
+        setup.update(levels)
+        setup['setup']['levels'].update(levels)
+        before=deepcopy(state)
+        quotes={'600406':quote(now)}
+        with self.assertRaisesRegex(ValueError,'组合额度核算的最大股数'):
+            execute(state,'600406','buy',1200,quotes,now,'组合额度不足')
+        self.assertEqual(state,before)
+
+    def test_only_a_confirmed_target_fill_counts_for_the_remaining_stop(self):
+        state=account();plan(state);buy=datetime(2026,11,13,10,tzinfo=CN)
+        execute(state,'600406','buy',800,{'600406':quote(buy)},buy,'测试建仓')
+        sell=datetime(2026,11,16,10,tzinfo=CN)
+        quotes={'600406':quote(sell,10.52,10.51,10.52)}
+        preview=preview_trade(state,'600406','sell',400,quotes,sell,'首目标预览')
+        self.assertTrue(preview['allowed'])
+        self.assertEqual(state['plans']['600406']['tp1_sold_quantity'],0)
+        execute(state,'600406','sell',400,quotes,sell,'首目标已确认成交')
+        self.assertEqual(state['plans']['600406']['tp1_sold_quantity'],400)
 
     def test_new_virtual_inventory_cannot_sell_same_day(self):
         state=account();plan(state);now=datetime(2026,11,13,10,tzinfo=CN);qs={'600406':quote(now)}

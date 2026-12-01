@@ -8,7 +8,7 @@ from statistics import median
 from threading import Event, Thread
 
 from market_activity_feed import collect_index_windows
-from maxim_notifications import notification_phase, submit_desktop_notification
+from maxim_notifications import notification_phase, queue_desktop_notification, submit_desktop_notification
 from strategy_runtime import CST, calendar_dates, read
 
 
@@ -116,7 +116,9 @@ class MarketActivity:
         event = dict(id=f'{direction}-{int(stamp.timestamp())}', direction=direction,
                      market_at=stamp.isoformat(), title=title, body=body)
         self._snapshot = (observation, event)
-        self._send(f'衡势 · {title}', f'{stamp:%H:%M} · 沪深指数', body, sound=sound)
+        heading, subtitle = f'衡势 · {title}', f'{stamp:%H:%M} · 沪深指数'
+        if self._send(heading, subtitle, body, sound=sound) is True:
+            queue_desktop_notification(self.output, 'market-activity', heading, subtitle, body)
 
 
 def start_market_activity_worker(activity, config_path):

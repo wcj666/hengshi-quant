@@ -445,6 +445,17 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         try:return jsonify(snapshot=load_snapshot(paper_store),refresh=result)
         except (ValueError,KeyError,TypeError,OverflowError):return jsonify(error='模拟账本校验未通过，暂不展示。'),409
 
+    @app.route('/api/paper-contest/risk/<any("exit-plan",resume):kind>/<any(preview,confirm):step>', methods=['POST'])
+    def review_paper_risk(kind, step):
+        from paper_operations import PaperTradeConflict
+        operation = paper_operations.preview_control if step == 'preview' else paper_operations.confirm_control
+        try:
+            return jsonify(operation(kind, request.get_json(silent=True)))
+        except FileNotFoundError:
+            return jsonify(error='尚未建立独立模拟账本'), 404
+        except PaperTradeConflict as error:
+            return jsonify(error=str(error)), 409
+
     @app.route('/api/paper-contest/trade/preview', methods=['POST'])
     def preview_paper_trade():
         from paper_operations import PaperTradeConflict
@@ -689,12 +700,38 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
 
     @app.route('/api/strategy')
     def strategy_state():
+        from portfolio_risk_overlay import resolve_dynamic_limits
         cfg=config();result=strategy.status(output,cfg)
         live=strategy.read(output/'intraday_status.json')
+        ref_equity=None; ref_source=None
         if live.get('config_hash')==json_hash(cfg):
             risk=live.get('risk') or {}
             result['risk']=risk.get('strategy')
+            if isinstance(risk.get('settings'),dict):
+                result['effective_settings']=risk['settings']
             result['blockers']=list(dict.fromkeys(result['blockers']+(risk.get('strategy') or {}).get('blockers',[])))
+            if isinstance(risk.get('equity'),(int,float)) and float(risk['equity'])>0:
+                ref_equity=float(risk['equity']); ref_source='实时/最新盘中估值'
+        if ref_equity is None:
+            for snap,label in ((load_display_snapshot(output,cfg),'最近行情快照'),
+                               (latest_broker_snapshot(output,cfg),'券商截图快照')):
+                eq=((snap or {}).get('risk') or {}).get('equity')
+                if isinstance(eq,(int,float)) and float(eq)>0:
+                    ref_equity=float(eq); ref_source=label; break
+        if ref_equity is not None:
+            dyn=resolve_dynamic_limits(ref_equity, result['settings'], cfg.get('strategy_v1'))
+            result['dynamic_preview']={
+                'equity':round(ref_equity,2),'source':ref_source,
+                'sizing_mode':dyn.get('sizing_mode'),
+                'per_trade_risk':dyn.get('per_trade_risk'),
+                'per_trade_risk_pct':dyn.get('per_trade_risk_pct'),
+                'account_risk_budget':dyn.get('account_risk_budget'),
+                'loss_budget_pct':dyn.get('loss_budget_pct'),
+                'pause_drawdown':dyn.get('pause_drawdown'),
+                'pause_drawdown_pct':dyn.get('pause_drawdown_pct'),
+                'reduce_drawdown':dyn.get('reduce_drawdown'),
+                'reduce_drawdown_pct':dyn.get('reduce_drawdown_pct'),
+            }
         return jsonify(result)
 
     @app.route('/api/strategy/settings',methods=['PUT'])
@@ -712,6 +749,18 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             cfg['strategy_v1'].update(fee_reserve=values['min_fees'],account_risk_budget=values['loss_budget'])
             save_config(cfg)
         return jsonify(ok=True,message='V1约束已保存，等待下一轮真实行情复核。')
+
+    @app.route('/api/strategy/v2-settings',methods=['PUT'])
+    def strategy_v2_settings():
+        body=request.get_json(silent=True) or {}
+        v1_patch,t_patch=strategy.validate_v2_settings(body)
+        with WRITE_LOCK:
+            cfg=config()
+            cfg.setdefault('strategy_v1',{}).update(v1_patch)
+            cfg.setdefault('t_settings',{}).update(t_patch)
+            save_config(cfg)
+        return jsonify(ok=True,v2_settings=strategy.v2_settings_view(cfg),
+                       message='V2 动态风控与交易体系开关已保存，下一轮行情自动按新规则核算。')
 
     @app.route('/api/strategy/cashflows',methods=['POST'])
     def strategy_flow():
