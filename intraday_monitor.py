@@ -242,7 +242,10 @@ def dedup_events(events,day, *, demo):
 
 def _is_urgent_risk_notice(e):
     return bool(
-        e.get('trigger') in ('stop', 'breakdown')
+        e.get('trigger') in (
+            'stop', 'breakdown', 'trailing_ema10', 'trailing_ema20',
+            'trailing_atr', 'trailing_ma10', 'breakeven_raise', 'preopen_gap_stop',
+        )
         or e.get('code') == 'PORT'
         or (isinstance(e.get('tier'), (int, float)) and e['tier'] >= 80)
     )
@@ -253,7 +256,7 @@ def voice_notice(e):
     if platform.system() != 'Darwin' or e.get('test') or not e.get('sound') or not _is_urgent_risk_notice(e):
         return False
     name = str(e.get('name') or e.get('code') or '账户')
-    kind = str(e.get('kind') or '风控提醒')
+    kind = str(e.get('kind') or e.get('title') or '风控提醒')
     speech = f"注意，{name}，{kind}，请立即核对券商行情"
     try:
         subprocess.Popen(['say', speech], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -262,7 +265,7 @@ def voice_notice(e):
         return False
 
 
-def native_notice(e):
+def native_notice(e, *, queue_output=None):
     if platform.system()!='Darwin':return False
     blocker = e.get('sell_execution_blocker')
     observation = (not e.get('side') or blocker) and e.get('category') in ('t', 'reduce') and e.get('code') != 'PORT'
@@ -274,6 +277,12 @@ def native_notice(e):
     try:
         subprocess.run(['osascript','-e',applescript],check=True,timeout=8,capture_output=True)
         voice_notice(e)
+        if queue_output is not None and not e.get('test'):
+            try:
+                from wechat_queue import dispatch_trade_alert
+                dispatch_trade_alert(queue_output, e)
+            except Exception:
+                pass
         return True
     except subprocess.TimeoutExpired:return None
     except (OSError,subprocess.SubprocessError):return False
@@ -521,7 +530,10 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                 capture_rows(recording_events, recording_signals, quotes, cfg.get('trade_plans', {}),
                              now=journal_clock, source=state['data_source'], config_hash=cfg_hash),
                 now=journal_clock, notify=notify,
-                send=lambda row:native_notice({**row,'sound':(cfg.get('execution_preferences') or {}).get('native_sound') is True}),
+                send=lambda row:native_notice(
+                    {**row,'sound':(cfg.get('execution_preferences') or {}).get('native_sound') is True},
+                    queue_output=STATUS_FILE.parent,
+                ),
                 clock=now_cn, trades=cfg.get('reconciled_trades',[]),
                 inactive_reason=lambda row: inactive_alert_reason(
                     row, held_quotes, state, journal_clock),
@@ -531,6 +543,17 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                 state['notifications_submitted']=archived['submitted']
         except (OSError, ValueError) as exc:
             state['errors'].append(f'提醒记录保存失败：{exc}')
+    if mode=='live' and not probe and notify and cal_ok:
+        try:
+            from maxim_notifications import submit_desktop_notification
+            from wechat_queue import dispatch_timed_reminders
+            timed_book = t_runtime.ledger(OUT, cfg, journal_clock)
+            dispatch_timed_reminders(
+                STATUS_FILE.parent, cfg, state, timed_book,
+                now=journal_clock, send_desktop=submit_desktop_notification,
+            )
+        except Exception:
+            pass
     if demo or probe or not(market_open and cal_ok) or no_required_prices or health['block_trade_signals']:
         events=[]
     if mode=='live' and not probe and market_open and cal_ok and events:

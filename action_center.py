@@ -15,6 +15,10 @@ EXIT_LEVELS = {
     'take_profit_1': ('第一止盈', 'at_or_above'),
     'take_profit_2': ('第二止盈', 'at_or_above'),
     'breakdown': ('跌破观察位', 'at_or_below'),
+    'trailing_ema10': ('EMA10尾盘跟踪', 'at_or_below'),
+    'trailing_ema20': ('EMA20尾盘跟踪', 'at_or_below'),
+    'trailing_atr': ('ATR吊灯跟踪', 'at_or_below'),
+    'trailing_ma10': ('MA10跟踪', 'at_or_below'),
 }
 
 
@@ -108,6 +112,10 @@ def card_thresholds(plan, quote, signal, price):
     review = quote.get('strategy_exit') or {}
     levels = {'stop': review.get('stop_loss') or plan.get('stop_loss'),
               'take_profit_1': plan.get('take_profit_1'), 'take_profit_2': plan.get('take_profit_2')}
+    t_lv = positive(review.get('trailing_level'))
+    t_mode = review.get('trailing_mode')
+    if t_lv is not None and f'trailing_{t_mode}' in EXIT_LEVELS:
+        levels[f'trailing_{t_mode}'] = t_lv
     trigger = (signal or {}).get('trigger')
     if trigger in EXIT_LEVELS:
         levels[trigger] = signal.get('level')
@@ -176,8 +184,44 @@ def _safety_distance_row(card):
     }
 
 
+def preopen_gap_alerts(cfg, auction_rows, now=None):
+    """09:20-09:30 pre-open auction gap risk alerts for held positions approaching or below fixed stop."""
+    clock = (now or datetime.now(CN)).astimezone(CN)
+    if clock.weekday() >= 5 or not (time(9, 20) <= clock.time() < time(9, 30)):
+        return []
+    held = {str(p['code']).zfill(6): p for p in cfg.get('positions', []) if int(p.get('quantity', 0)) > 0}
+    plans = cfg.get('trade_plans') or {}
+    rows_by_code = {str(r.get('code', '')).zfill(6): r for r in (auction_rows or []) if isinstance(r, dict)}
+    alerts = []
+    for code, pos in held.items():
+        plan = plans.get(code) or {}
+        stop = positive(plan.get('stop_loss'))
+        row = rows_by_code.get(code)
+        if not stop or not row or row.get('usable') is False:
+            continue
+        px = positive(row.get('price'))
+        if px is None:
+            continue
+        gap_pct = round((px - stop) / stop * 100.0, 2)
+        if px <= stop:
+            alerts.append({
+                'code': code, 'name': pos.get('name', code), 'trigger': 'preopen_gap_stop',
+                'priority': 'high', 'price': px, 'level': stop, 'gap_pct': gap_pct,
+                'title': '竞价跳空跌破固定止损预案',
+                'reason': f'盘前竞价参考 {px:.3f} 已低于固定止损 {stop:.3f}（偏离 {gap_pct:+.2f}%）；请以 9:25 券商最终撮合为准，提前拟定开盘反抽或果断退出预案。',
+            })
+        elif gap_pct <= 1.0:
+            alerts.append({
+                'code': code, 'name': pos.get('name', code), 'trigger': 'preopen_gap_near_stop',
+                'priority': 'normal', 'price': px, 'level': stop, 'gap_pct': gap_pct,
+                'title': '竞价低开逼近固定止损',
+                'reason': f'盘前竞价参考 {px:.3f} 距固定止损 {stop:.3f} 仅余 {gap_pct:.2f}%；请盯紧 9:25 最终撮合与开盘前 5 分钟承接。',
+            })
+    return alerts
+
+
 def _closeout_checklist(now, cards, ledger_signals):
-    if not (time(14, 45) <= now.time() < time(15, 0)):
+    if not (time(14, 40) <= now.time() < time(15, 0)):
         return []
     items = []
     for sig in ledger_signals:
@@ -190,6 +234,22 @@ def _closeout_checklist(now, cards, ledger_signals):
         elif card.get('state') == 'reduce' and card.get('side') == 'sell' and card.get('quantity'):
             items.append({'code': card['code'], 'name': card['name'], 'kind': card.get('label', '退出复核'),
                           'detail': f"已触发退出条件，建议在 14:57 前于券商核对卖出（上限 {card['quantity']} 股/份）。"})
+        else:
+            t_lv = positive(card.get('trailing_level'))
+            px = positive(card.get('price'))
+            if t_lv and px:
+                dist = round((px - t_lv) / px * 100.0, 2)
+                t_lbl = card.get('trailing_label') or '残仓跟踪线'
+                items.append({
+                    'code': card['code'], 'name': card['name'], 'kind': f'{t_lbl}尾盘确认',
+                    'detail': f'现价 {px:.3f} vs {t_lbl} {t_lv:.3f}（安全垫 {dist:+.2f}%）；14:45后若跌破建议收割残仓。',
+                })
+            stop_row = next((r for r in (card.get('thresholds') or []) if r.get('label') == '固定止损'), None)
+            if stop_row and stop_row.get('distance_pct') is not None and 0 < stop_row['distance_pct'] <= 1.5:
+                items.append({
+                    'code': card['code'], 'name': card['name'], 'kind': '尾盘临近止损观察',
+                    'detail': f"现价距固定止损 {stop_row['price']:.3f} 仅剩 {stop_row['distance_pct']:.2f}%，收盘前评估是否控制隔夜跳空风险。",
+                })
     return items
 
 
@@ -341,6 +401,9 @@ def build_actions(cfg, state, book, *, now=None, output=None):
                 'plan': {k: plan.get(k) for k in ('trigger_price', 'entry_price', 'stop_loss',
                                                  'take_profit_1', 'take_profit_2', 'signal_date', 'valid_on')},
                 'thresholds': thresholds, 'near_triggers': near_triggers,
+                'raise_stop_to': positive((q.get('strategy_exit') or {}).get('raise_stop_to')) if usable else None,
+                'trailing_level': positive((q.get('strategy_exit') or {}).get('trailing_level')) if usable else None,
+                'trailing_label': (q.get('strategy_exit') or {}).get('trailing_label') if usable else None,
                 'sector_context': _market_context_brief(state, sector_name),
                 'blockers': list(dict.fromkeys(reasons)), 't': t,
                 'expires_at': deadline.isoformat() if deadline else None,
@@ -354,9 +417,15 @@ def build_actions(cfg, state, book, *, now=None, output=None):
             buy = category == 'add' or trigger == 'buyback_ready'
             shares = selected.get('shares')
             observation_only = category == 't' and trigger not in ('sell_ready', 'buyback_ready')
-            observation_only |= category == 'reduce' and trigger in ('structure_support', 'structure_weakness', 'resistance_test', 'exit_review')
+            observation_only |= category == 'reduce' and trigger in (
+                'structure_support', 'structure_weakness', 'resistance_test', 'exit_review',
+                'breakeven_raise', 'near_stop', 'near_tp1',
+            )
             observation_only |= selected.get('validation_status') in ('pending', 'excluded') or selected.get('followup_status') == 'waiting_inventory'
             label = ('买入复核' if category == 'add' else '做 T 接回复核' if buy else
+                     '建议上移保本止损' if trigger == 'breakeven_raise' else
+                     '临近止损预警' if trigger == 'near_stop' else
+                     '临近第一止盈' if trigger == 'near_tp1' else
                      '结构观察' if observation_only and category == 'reduce' else
                      '做 T 条件观察' if observation_only else '做 T 高抛复核' if category == 't' else '卖出复核')
             if selected.get('followup'):
@@ -426,11 +495,14 @@ def build_actions(cfg, state, book, *, now=None, output=None):
         key=lambda row: (row['stop_distance_pct'] is None, row['stop_distance_pct'] if row['stop_distance_pct'] is not None else 9999.0, row['code']),
     )
     closeout_checklist = _closeout_checklist(now, cards, ledger_signals)
+    auction_rows = ((state.get('market_context') or {}).get('auction') or {}).get('rows') or []
+    preopen_alerts = preopen_gap_alerts(cfg, auction_rows, now=now)
     return {'valid': valid, 'asof': now.isoformat(), 'mode': mode, 'pause_reason': pause,
             'expires_at': expires.isoformat() if expires else None,
             'cards': cards, 'signals': signals + ledger_signals, 'closeouts': ledger_signals,
             'signal_expires_at': signal_expiries,
             'safety_distances': safety_distances,
             'closeout_checklist': closeout_checklist,
+            'preopen_alerts': preopen_alerts,
             'cash_floor': round(reserve, 2) if reserve is not None else None,
             'note': '各卡现金为单笔估算，不能相加作为组合计划。'}

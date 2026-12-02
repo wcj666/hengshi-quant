@@ -4,6 +4,7 @@ Manual plans have absolute fixed prices. Defaults are *illustrative* levels
 anchored to holding cost or a chosen reference price, NOT stop orders.
 """
 from __future__ import annotations
+from decimal import Decimal, ROUND_HALF_UP
 import math
 
 
@@ -19,6 +20,22 @@ def config_plan(cfg, code):
     plans=cfg.get('trade_plans', {})
     p=plans.get(str(code).zfill(6)) if isinstance(plans,dict) else None
     return p if isinstance(p,dict) else {}
+
+
+def breakeven_stop_price(cfg, position, plan):
+    """Return only the configured, tick-rounded V2 cost-plus-fee reference."""
+    v1=cfg.get('strategy_v1',{})
+    if not (isinstance(v1,dict) and v1.get('enabled') is True
+            and num(v1.get('breakeven_r')) and position is not None
+            and num(position.get('quantity'))):
+        return None
+    actual=num(plan.get('actual_entry'))
+    initial_stop=num(plan.get('initial_stop_loss'))
+    if actual is None or initial_stop is None or initial_stop>=actual:
+        return None
+    tick=num(plan.get('tick_size')) or (0.001 if position.get('type')=='etf' else 0.01)
+    return float(((Decimal(str(actual))*Decimal('1.002'))/Decimal(str(tick)))
+                 .to_integral_value(rounding=ROUND_HALF_UP)*Decimal(str(tick)))
 
 
 def make_levels(cfg, code, *, price=None, position=None, asset_type='stock', price_label='最近历史收盘价'):
@@ -54,8 +71,11 @@ def make_levels(cfg, code, *, price=None, position=None, asset_type='stock', pri
     first=num(p.get('take_profit_1')) or (base*(1+tp1/100))
     second=num(p.get('take_profit_2')) or (base*(1+tp2/100))
     initial_stop=num(p.get('initial_stop_loss'))
+    breakeven_price=breakeven_stop_price(cfg,position,p)
+    adopted_breakeven=bool(p.get('breakeven_stop_raised') is True and breakeven_price is not None
+                          and math.isclose(stop,breakeven_price,rel_tol=0,abs_tol=1e-8))
     raised_stop=bool(isinstance(v1,dict) and v1.get('enabled') and position is not None
-                     and num(p.get('tp1_sold_quantity')) is not None
+                     and (num(p.get('tp1_sold_quantity')) is not None or adopted_breakeven)
                      and initial_stop is not None and initial_stop<base
                      and base<=stop<first<second)
     return {

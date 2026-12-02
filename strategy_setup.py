@@ -210,6 +210,50 @@ def _calendar(value, today):
     return days
 
 
+def _trailing_reference(history, current, plan, mode, atr_mult, clock):
+    """Compute completed-bar trailing exit level for post-TP1 runner shares."""
+    if mode not in ('ema10', 'ema20', 'ma10', 'atr'):
+        return None, None
+    frame, error = completed_history(history, clock)
+    if error or frame is None or frame.empty:
+        return None, None
+    close = pd.to_numeric(frame['close'], errors='coerce').dropna()
+    if mode in ('ema10', 'ema20'):
+        span = 10 if mode == 'ema10' else 20
+        if len(close) < span:
+            return None, None
+        level = float(close.ewm(span=span, adjust=False).mean().iloc[-1])
+        return round(level, 4), f'EMA{span}尾盘跟踪'
+    if mode == 'ma10':
+        if len(close) < 10:
+            return None, None
+        level = float(close.tail(10).mean())
+        return round(level, 4), 'MA10跟踪'
+    if len(frame) < 15:
+        return None, None
+    hi = pd.to_numeric(frame['high'], errors='coerce')
+    lo = pd.to_numeric(frame['low'], errors='coerce')
+    cl = pd.to_numeric(frame['close'], errors='coerce')
+    prev_cl = cl.shift(1)
+    tr = pd.concat([(hi - lo), (hi - prev_cl).abs(), (lo - prev_cl).abs()], axis=1).max(axis=1)
+    atr14 = _number(tr.tail(14).mean())
+    if not atr14:
+        return None, None
+    candidates = [v for v in (current, _number(plan.get('peak_price')), _number(plan.get('actual_entry'))) if v]
+    buy_day = _day(plan.get('buy_date'))
+    if buy_day is not None:
+        since = frame[frame['date'] >= buy_day]
+        if not since.empty:
+            hi_since = _number(pd.to_numeric(since['high'], errors='coerce').max())
+            if hi_since:
+                candidates.append(hi_since)
+    if not candidates:
+        return None, None
+    mult = _number(atr_mult) or 2.0
+    level = max(candidates) - mult * atr14
+    return (round(level, 4), f'{mult:g}×ATR吊灯跟踪') if level > 0 else (None, None)
+
+
 def exit_review(cfg, position, plan, price, history=None, trading_dates=None, now=None):
     """Review recorded fills. A touched target is never treated as a fill."""
     clock = _now(now)
@@ -237,9 +281,17 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
             be_price = float(((Decimal(str(actual)) * Decimal('1.002')) / Decimal(str(tick))).to_integral_value(rounding=ROUND_HALF_UP) * Decimal(str(tick)))
             if not stop or stop < be_price:
                 raise_to = max(raise_to or 0.0, be_price)
+    raw_v1 = cfg.get('strategy_v1', {}) if isinstance(cfg.get('strategy_v1'), dict) else {}
+    trailing_mode = raw_v1.get('trailing_mode', 'fixed')
+    trailing_atr_mult = _number(raw_v1.get('trailing_atr_mult')) or 2.0
+    trailing_level, trailing_label = (None, None)
+    if sold > 0 and trailing_mode in ('ema10', 'ema20', 'ma10', 'atr'):
+        trailing_level, trailing_label = _trailing_reference(history, current, plan, trailing_mode, trailing_atr_mult, clock)
     result = {'action': 'hold', 'trigger': None, 'reason': '继续按已记录的固定计划复核。',
               'quantity': 0, 'days_held': age, 'pending': [], 'blockers': [],
               'stop_loss': effective, 'raise_stop_to': raise_to, 'breakeven_armed': breakeven_armed,
+              'breakeven_r': breakeven_r, 'trailing_mode': trailing_mode,
+              'trailing_level': trailing_level, 'trailing_label': trailing_label,
               'broker_sellable_required': True, 'sellable': None,
               'note': '仅复核提醒；可卖数量、T+1、停牌、跌停及实际成交必须在券商核验。'}
     if breakeven_armed and raise_to and (not stop or stop < raise_to):
@@ -274,6 +326,22 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
         return result
     if current and effective and current <= effective:
         return action('stop', '触及固定止损（分批后剩余止损至少抬至原成交价），优先退出复核。')
+    if (sold > 0 and current and trailing_level is not None
+            and (effective is None or trailing_level > effective) and current <= trailing_level):
+        if trailing_mode in ('ema10', 'ema20'):
+            if clock.time() >= time(14, 45):
+                result['level'] = trailing_level
+                return action(
+                    f'trailing_{trailing_mode}',
+                    f'TP1后残仓尾盘（14:45后）跌破{trailing_label}（{trailing_level:.3f}），建议收割剩余仓位复核。',
+                )
+            result['pending'].append(f'现价低于{trailing_label}（{trailing_level:.3f}），14:45后若仍未收回将触发残仓退出提醒')
+        else:
+            result['level'] = trailing_level
+            return action(
+                f'trailing_{trailing_mode}',
+                f'TP1后残仓跌破{trailing_label}（{trailing_level:.3f}），建议退出剩余仓位复核。',
+            )
     if current and _number(plan.get('take_profit_2')) and current >= float(plan['take_profit_2']):
         return action('take_profit_2', '触及盘前固定第二目标，退出剩余仓位复核。')
     if current and _number(plan.get('take_profit_1')) and current >= float(plan['take_profit_1']):

@@ -81,13 +81,20 @@ def send_desktop(match, *, sound=False, queue_output=None):
     return submitted
 
 
-def _send_opening_reduction(match, *, sound=False):
+def _send_opening_reduction(match, *, sound=False, queue_output=None):
     from opening_reduction_desktop import send_reduction_notice
 
     submitted = send_reduction_notice(match, sound=sound)
     if submitted is False:
         return send_desktop({**match, 'label': '开盘减仓 · ' + match['label'],
-                             'evidence': match['evidence'] + '\n详情 ' + match['url']}, sound=sound)
+                             'evidence': match['evidence'] + '\n详情 ' + match['url']},
+                            sound=sound, queue_output=queue_output)
+    if submitted is True and queue_output is not None:
+        title = f"衡势 · 开盘减仓 · {match['label']}"
+        subtitle = f"{match['scope']} · {match['moment']}"
+        action = match.get('action')
+        body = f"怎么办：{action}\n{match['evidence']}" if action else match['evidence']
+        queue_desktop_notification(queue_output, 'opening-reduction', title, subtitle, body)
     return submitted
 
 
@@ -159,8 +166,10 @@ def notification_tick(folder, maxims, now, *, send=None, send_reduction=_send_op
             if notice:
                 reduction_report = {'date': now.date().isoformat(), 'phase': '盘中',
                                     'status': 'triggered', 'matches': [notice]}
+                reduction_sender = (partial(_send_opening_reduction, queue_output=output)
+                                    if send_reduction is _send_opening_reduction else send_reduction)
                 submitted = notify_matches(output / 'maxim_notifications.sqlite3', reduction_report,
-                                           sound=sound, send=send_reduction)
+                                           sound=sound, send=reduction_sender)
         except Exception:
             _LOGGER.exception('Opening reduction notification check failed')
     report = maxims.read(now, dates, cfg)

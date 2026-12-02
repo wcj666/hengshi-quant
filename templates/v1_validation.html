@@ -102,6 +102,56 @@
       </div>
       <ul id="warnings" class="limitations"></ul>
     </section>
+    <section class="panel" aria-labelledby="analytics-title">
+      <div class="section-head">
+        <div>
+          <h2 id="analytics-title">深度风险归因、水下回撤与滚动样本外（QuantStats / WFO）</h2>
+          <p>展示净值与水下回撤双图、索提诺/VaR/CVaR/尾部比、月度收益热力图及滚动窗口稳定性，防止过拟合。</p>
+        </div>
+        <div class="toolbar">
+          <select id="analytics-period" aria-label="选择归因区间"></select>
+        </div>
+      </div>
+      <dl id="analytics-kpis" class="metrics"></dl>
+      <div class="chart-grid">
+        <div>
+          <h3 class="subhead">净值收益曲线</h3>
+          <div id="analytics-equity-svg" class="svg-chart"></div>
+        </div>
+        <div>
+          <h3 class="subhead">水下回撤曲线（Underwater Drawdown）</h3>
+          <div id="analytics-underwater-svg" class="svg-chart"></div>
+        </div>
+      </div>
+      <h3 class="subhead">月度收益率热力图（%）</h3>
+      <div class="table-wrap" tabindex="0" aria-label="月度收益热力图">
+        <table>
+          <thead><tr><th>年份</th><th>1月</th><th>2月</th><th>3月</th><th>4月</th><th>5月</th><th>6月</th><th>7月</th><th>8月</th><th>9月</th><th>10月</th><th>11月</th><th>12月</th><th>全年</th></tr></thead>
+          <tbody id="analytics-monthly"></tbody>
+        </table>
+      </div>
+      <div class="split-tables">
+        <div>
+          <h3 class="subhead">Top 5 历史最大回撤区间</h3>
+          <div class="table-wrap" tabindex="0" aria-label="历史最大回撤区间">
+            <table>
+              <thead><tr><th>峰值日</th><th>谷底日</th><th>修复日</th><th>最大回撤</th><th>回撤/修复天数</th></tr></thead>
+              <tbody id="analytics-drawdowns"></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <h3 class="subhead">滚动样本外窗口稳定性（Walk-Forward）</h3>
+          <p id="analytics-wf-summary" class="subtle"></p>
+          <div class="table-wrap" tabindex="0" aria-label="滚动样本外窗口">
+            <table>
+              <thead><tr><th>滚动区间</th><th>窗口收益</th><th>最大回撤</th><th>局部夏普</th></tr></thead>
+              <tbody id="analytics-wf-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
     <section class="panel" aria-labelledby="coverage-title">
       <div class="section-head">
         <div><h2 id="coverage-title">历史数据覆盖</h2><p>按信号日证券名单核对下一交易日的数据。数值来自导入的数据包。</p></div>
@@ -118,6 +168,25 @@
       <div class="section-head"><h2 id="evidence-title">复核指纹</h2></div>
       <dl id="evidence" class="provenance"></dl>
     </section>
+  </section>
+  <section id="ablation-panel" class="panel" aria-labelledby="ablation-title">
+    <div class="section-head">
+      <div>
+        <h2 id="ablation-title">V1 基线 vs V2 动态增强 · 消融实证对照</h2>
+        <p>在相同数据、相同费率与无前视约束下，对比 V1 原版与 V2（百分比风控 + CPPI + 波动率目标 + VCP + EMA10）的收益与回撤变化。</p>
+      </div>
+      <div class="toolbar">
+        <span id="ablation-badge" class="sample-type" hidden></span>
+        <button id="run-demo-ablation" type="button">运行离线消融对照（演示样本）</button>
+      </div>
+    </div>
+    <p id="ablation-status" class="subtle">有正式消融报告时优先展示正式数据；也可点击右侧按钮用本地演示包检验 V1→V2 机制对照。</p>
+    <div id="ablation-wrap" class="table-wrap" tabindex="0" aria-label="V1与V2消融对比表" hidden>
+      <table>
+        <thead><tr><th>方案</th><th>净收益率</th><th>收益变化</th><th>最大回撤</th><th>回撤变化</th><th>Calmar</th><th>胜率</th><th>盈亏比</th><th>平均净 R</th><th>平仓笔数</th></tr></thead>
+        <tbody id="ablation-rows"></tbody>
+      </table>
+    </div>
   </section>
 </main>
 </body>

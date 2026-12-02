@@ -181,6 +181,9 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
     calmar = _calmar_ratio(annualized, max_drawdown_pct) if complete else None
     avg_holding = _avg_holding_days(closed_trades, equity_curve)
     avg_exposure = _avg_exposure_pct(equity_curve) if complete else None
+    from backtest_analytics import build_analytics
+    analytics = build_analytics(initial_cash, equity_curve, closed_trades) if complete else None
+    risk_attr = (analytics or {}).get("risk") or {}
     by_asset_type = {}
     for kind in ("stock", "etf"):
         asset_fills = [fill for fill in fills if fill["type"] == kind]
@@ -197,7 +200,13 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
         "return_pct": round(net_pnl / initial_cash * 100, 4) if net_pnl is not None else None,
         "annualized_return_pct": annualized,
         "sharpe_ratio": sharpe,
+        "sortino_ratio": risk_attr.get("sortino_ratio"),
         "calmar_ratio": calmar,
+        "var_95_pct": risk_attr.get("var_95_pct"),
+        "cvar_95_pct": risk_attr.get("cvar_95_pct"),
+        "tail_ratio": risk_attr.get("tail_ratio"),
+        "max_consecutive_wins": risk_attr.get("max_consecutive_wins"),
+        "half_kelly_pct": risk_attr.get("half_kelly_pct"),
         "max_drawdown": max_drawdown,
         "max_drawdown_pct": max_drawdown_pct,
         "avg_holding_days": avg_holding,
@@ -206,13 +215,18 @@ def summarize(initial_cash, equity_curve, fills, closed_trades, symbols, rejecti
         **fill_metrics,
         **_closed_metrics(closed_trades),
         "by_asset_type": by_asset_type,
+        "analytics": analytics,
         "rejection_count": len(rejections),
         "rejection_counts": dict(sorted(Counter(item["reason"] for item in rejections).items())),
         "risk_blocker_counts": dict(Counter(blocker for item in rejections for blocker in item.get("blockers", [])).most_common()),
         "metric_notes": {
             "annualized_return_pct": "按每年252个交易日折算，至少20个交易日且估值完整，避免极短样本失真外推。",
             "sharpe_ratio": "按日末净值日收益率年化（252日，无风险利率按0），至少20个交易日且波动率非零。",
+            "sortino_ratio": "仅统计下行波动率的年化索提诺比率（至少20个交易日且存在下行波动）。",
             "calmar_ratio": "年化收益率除以最大回撤比例，至少20个交易日且最大回撤大于0。",
+            "var_95_pct": "历史95%置信度单日最大亏损分位（5%分位日收益率），至少20个交易日。",
+            "cvar_95_pct": "历史最差5%交易日的平均日收益率（条件风险价值 ES），至少20个交易日。",
+            "tail_ratio": "95%分位正日收益与5%分位负日收益绝对值之比，衡量尾部收益不对称性。",
             "avg_holding_days": "已平仓交易的平均持有交易日数（买入日计第1日）。",
             "avg_exposure_pct": "回放区间内日末权益仓位占比的算术均值，用于观察资金利用率。",
             "max_drawdown": "按日末净值与期初现金计算，无法观察日内回撤。金额和比例各自取最大值。",

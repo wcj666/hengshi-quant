@@ -79,11 +79,8 @@ def snapshot_akshare(cfg=None):
 
 def stock_history(code, begin, end=None):
     end=end or date.today().strftime('%Y%m%d')
-    try:
-        from asset_history import tencent_history
-        return tencent_history(code,'stock',begin,end)
-    except Exception:
-        return eastmoney_stock_history(code,begin,end)
+    from asset_history import history_by_asset
+    return history_by_asset(code,'stock',begin,end)
 
 
 def eastmoney_stock_history(code,begin,end=None):

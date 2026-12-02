@@ -54,3 +54,5 @@ python web_dashboard.py --open
 ```
 
 示例配置是无持仓的虚构账户。`config.json` 和 `output/` 仅在本地维护，已通过 `.gitignore` 排除。
+
+微信提醒先写入 `output/wechat_notification_queue/`，实际发送由另行配置的微信接收器完成。接收器须支持 `trade-*`、`opening-reduction`、`market-maxims` 和 `market-activity` 类别；仓库不包含个人微信绑定或接收器配置。目录存在和消息入队只代表本地队列可用，实际送达须核对接收器回执或微信收信。

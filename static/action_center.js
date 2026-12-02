@@ -133,6 +133,11 @@ function renderCard(card, open) {
   }
   const copyBtn = card.order_checklist ? '<button type="button" class="btn small ghost action-copy-btn" data-copy-checklist="' +
     esc(card.order_checklist) + '">复制下单核对要素</button>' : '';
+  const curStop = Number(card.plan?.stop_loss || 0);
+  const raiseBtn = (Number.isFinite(card.raise_stop_to) && card.raise_stop_to > curStop + 1e-6 && curStop > 0)
+    ? '<button type="button" class="btn small primary action-raise-stop-btn" data-raise-code="' + esc(card.code) +
+      '" data-raise-stop="' + esc(card.raise_stop_to) + '" data-raise-name="' + esc(card.name) +
+      '">一键上移止损至保本价 ' + esc(price(card.raise_stop_to)) + '</button>' : '';
   return '<article class="action-card ' + esc(card.state) + '"><div class="action-heading"><strong>' +
     esc(card.name) + ' ' + esc(card.code) + '</strong><b>' + esc(card.label) + '</b></div>' +
     (ctxParts.length ? '<p class="action-context-bar">联动环境：' + esc(ctxParts.join(' · ')) + '</p>' : '') +
@@ -152,7 +157,7 @@ function renderCard(card, open) {
     (card.plan?.signal_date ? '<p>计划信号日 ' + esc(card.plan.signal_date) + '。</p>' : '') +
     (card.reserved_cost != null ? '<p>预计手续费 ' + amount(card.estimated_fee) + ' · 额外安全预留 ' + amount(card.safety_reserve) + '。' + esc(card.fee_note) + '</p>' : '') +
     list(card.cancel || []) + (card.inventory_at ? '<p>券商数量记录于 ' + esc(card.inventory_at) + '</p>' : '') +
-    '</details>' + copyBtn + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
+    '</details>' + raiseBtn + copyBtn + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
       '">登记实际成交</a>' : '') + '</article>';
 }
 
@@ -172,13 +177,23 @@ function drawSafetyDistances(rows) {
   wrap.innerHTML = '<table><thead><tr><th>持仓安全距离表</th><th>现价</th><th>固定止损</th><th>距止损</th><th>第一止盈</th><th>距一盈</th><th>状态</th></tr></thead><tbody>' + body + '</tbody></table>';
 }
 
-function drawCloseoutBanner(items) {
+function drawCloseoutBanner(items, preopen = []) {
   const banner = node('closeout-checklist-banner');
   if (!banner) return;
-  if (!items || !items.length) { banner.hidden = true; banner.innerHTML = ''; return; }
+  const hasClose = Array.isArray(items) && items.length > 0;
+  const hasPre = Array.isArray(preopen) && preopen.length > 0;
+  if (!hasClose && !hasPre) { banner.hidden = true; banner.innerHTML = ''; return; }
   banner.hidden = false;
-  banner.innerHTML = '<strong>14:45 尾盘收尾清单（14:57 集合竞价前请确认）：</strong>' +
-    list(items.map(item => (item.name || item.code || '') + ' · ' + item.kind + '：' + item.detail));
+  const parts = [];
+  if (hasPre) {
+    parts.push('<strong>09:25 竞价跳空风险预案（以券商 9:25 最终撮合为准）：</strong>' +
+      list(preopen.map(item => (item.name || item.code || '') + ' · ' + item.title + '：' + item.reason)));
+  }
+  if (hasClose) {
+    parts.push('<strong>14:40 尾盘决策清单（14:57 集合竞价前请确认）：</strong>' +
+      list(items.map(item => (item.name || item.code || '') + ' · ' + item.kind + '：' + item.detail)));
+  }
+  banner.innerHTML = parts.join('');
 }
 
 function drawCards(data) {
@@ -189,6 +204,13 @@ function drawCards(data) {
     '总仓规则对应现金至少 ' + amount(data.cash_floor) + '。') + data.note;
   node('action-validation').textContent = [data.validation_note, data.validation_policy?.reason].filter(Boolean).join('。');
   node('action-desktop-status').textContent = [data.desktop_status, desktopTest].filter(Boolean).join('。');
+  const wqNode = node('action-wechat-status');
+  if (wqNode && data.wechat_queue) {
+    const wq = data.wechat_queue;
+    wqNode.textContent = wq.ready
+      ? `本地微信队列目录已就绪（今日入队 ${wq.today_enqueued || 0} 条 · 待处理 ${wq.pending_count || 0} 条）。实际送达待核验；接收器须支持 trade-*、opening-reduction 等提醒类别。`
+      : '未检测到本地微信机器人队列目录（output/wechat_notification_queue）；请配置兼容的微信接收器后测试送达。';
+  }
   if (!loadedPrefs && !preferencesDirty) {
     node('execution-mode').value = data.preferences.mode;
     node('native-sound').checked = data.preferences.native_sound;
@@ -198,7 +220,7 @@ function drawCards(data) {
   const open = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.cardCode));
   container.innerHTML = data.cards.map(card => renderCard(card, open.has(card.code))).join('') || '<p>暂无行动卡。</p>';
   drawSafetyDistances(data.safety_distances);
-  drawCloseoutBanner(data.closeout_checklist);
+  drawCloseoutBanner(data.closeout_checklist, data.preopen_alerts);
 }
 
 function alertMarkup(alert) {
@@ -453,6 +475,23 @@ function init() {
   node('strong-alerts').addEventListener('click', feedback);
   node('action-refresh').addEventListener('click', refresh);
   node('action-cards').addEventListener('click', async event => {
+    const raiseBtn = event.target.closest?.('[data-raise-code]');
+    if (raiseBtn) {
+      const code = raiseBtn.getAttribute('data-raise-code');
+      const stop = Number(raiseBtn.getAttribute('data-raise-stop'));
+      const name = raiseBtn.getAttribute('data-raise-name') || code;
+      if (!code || !Number.isFinite(stop) || stop <= 0) return;
+      if (!confirm(`确认将 ${name}（${code}）的固定止损安全上移至保本价 ${price(stop)}？（仅上移本地风控止损，不自动下单）`)) return;
+      raiseBtn.disabled = true;
+      try {
+        const res = await actionApi('/api/trade-plan/' + encodeURIComponent(code) + '/raise-stop', 'POST',
+          {stop_loss: stop, reason: 'V2 1.2R 浮盈保本一键上移'});
+        showToast(res.message || '已上移固定止损至保本价');
+        await refresh();
+      } catch (error) { showToast(error.message, true); }
+      finally { raiseBtn.disabled = false; }
+      return;
+    }
     const copyBtn = event.target.closest?.('[data-copy-checklist]');
     if (!copyBtn) return;
     const text = copyBtn.getAttribute('data-copy-checklist') || '';
@@ -535,6 +574,22 @@ function init() {
     catch (error) { desktopTest = error.message; }
     finally {
       node('action-desktop-status').textContent = [current?.desktop_status, desktopTest].filter(Boolean).join('。');
+      button.disabled = false;
+    }
+  });
+  node('test-action-wechat')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const st = node('action-wechat-status');
+    if (st) st.textContent = '正在向微信机器人队列投递测试消息…';
+    try {
+      const res = await actionApi('/api/wechat-queue/test', 'POST');
+      showToast(res.message || '已投递到微信机器人队列');
+      if (st) st.textContent = res.message || '已投递测试消息，请在微信查收。';
+    } catch (error) {
+      showToast(error.message, true);
+      if (st) st.textContent = error.message;
+    } finally {
       button.disabled = false;
     }
   });

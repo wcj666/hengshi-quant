@@ -171,6 +171,19 @@ function renderStrategy(data=STRATEGY,risk=STORE?.risk){
  const reduceStr=isPct?(dynResolved?`${dynSrc.reduce_drawdown_pct}%（${money(dynSrc.reduce_drawdown)}）`:`${v2.reduce_drawdown_pct??4}% 净值`):money(prefs.reduce_drawdown);
  const feeStr=v2.dynamic_fee_reserve?'动态费率估算':money(prefs.fee_reserve);
  const labels=[['定仓模式',isPct?'V2 净值百分比':'V1 固定金额'],['总权益仓位',pct(prefs.max_exposure_pct)],['单一证券',pct(prefs.max_position_pct)],['同一行业',pct(prefs.max_sector_pct)],['持仓数量',prefs.max_positions==null?'—':prefs.max_positions+'只'],['单笔总风险',riskStr],['费用滑点预留',feeStr],['账户预算',budgetStr],['回撤暂停新增',pauseStr],['回撤减风险复核',reduceStr]];
+ const reg=account.market_regime;
+ if(reg?.regime&&reg.regime!=='unknown'){
+  const rMap={strong_bull:'强多头（标准上限）',weak_rebound:'弱反弹（仓位30%/风险60%）',bear_defensive:'空头防守（禁新开）'};
+  labels.push(['市场环境',rMap[reg.regime]||reg.label||'—']);
+ }
+ const vt=account.vol_target;
+ if(vt?.enabled&&vt.realized_annual_vol_pct!=null){
+  labels.push(['波动率目标',`${vt.realized_annual_vol_pct}% → ${Math.round((vt.vol_multiplier??1)*100)}%`]);
+ }
+ const mb=account.market_breadth;
+ if(mb?.valid){
+  labels.push(['市场宽度',`${format(mb.breadth_pct,1)}%${mb.stale_for_benchmark?'（待更新）':''}`]);
+ }
  $('strategy-rules').innerHTML=labels.map(([name,value])=>`<div><span>${name}</span><strong>${value}</strong></div>`).join('');
  $('strategy-status').textContent=!enabled?'策略未启用':blockers.length?(isPct?'V2动态 · 暂停新增':'暂停新增 · 旧仓过渡'):(isPct?'V2 动态百分比已启用':'V1已启用 · 待逐笔核验');
  $('strategy-status').className='pill '+(blockers.length?'danger':'muted');
@@ -552,7 +565,26 @@ function renderChan(c, opts={}){
  const infos=[['有效历史日K',c.raw_count],['合并K线',c.merged_count],['已确认分型',c.fractals_count],['完整旧笔',c.strokes_count],['笔级中枢数量',c.zone_count],['笔级中枢下沿',c.pivot?.lower??'未形成'],['笔级中枢上沿',c.pivot?.upper??'未形成'],['结构支撑',c.support??'未确认'],['结构压力',c.resistance??'未确认']];
  $('chan-metrics').innerHTML=infos.map(x=>`<div class="chan-mini"><small>${escapeHtml(x[0])}</small><strong>${escapeHtml(x[1])}</strong></div>`).join('');
 }
-function renderSector(){let x=STORE?.meta?.mode?STORE.sectors:[];$('sector-table').innerHTML=table(['#','行业名称','涨跌幅','上涨家数','下跌家数','上涨占比','强度评分'],x.map((r,i)=>tr([i+1,val(r.name),signedPctText(r.pct),val(r.up),val(r.down),pct(r['上涨占比%']),`<strong>${val(r['板块强度分'])}</strong>`])));}
+function renderSector(){
+ const mbNode=$('market-breadth-card'),mb=STORE?.market_breadth;
+ if(mbNode){
+  if(mb?.valid){
+   const parts=[
+    `日期 ${escapeHtml(mb.asof||'—')}`,
+    `综合宽度 <strong>${format(mb.breadth_pct,1)}%</strong>`,
+    `上涨占比 <strong>${format(mb.advancing_pct,1)}%</strong>（${mb.advancing_count}/${mb.total_count}）`,
+    `涨停 / 跌停 <strong>${mb.limit_up_count} / ${mb.limit_down_count}</strong>`,
+    `强股(≥3%) / 弱股(≤-3%) <strong>${mb.strong_up_count} / ${mb.strong_down_count}</strong>`+(mb.stockbee_ratio!=null?`（比值 ${mb.stockbee_ratio}）`:''),
+   ];
+   if(mb.above_ma20_pct!=null)parts.push(`样本站上MA20 <strong>${format(mb.above_ma20_pct,1)}%</strong>`);
+   mbNode.innerHTML=`<p>${escapeHtml(mb.label||'')}</p><p class="tip">${parts.join(' · ')}</p>`;
+  }else{
+   mbNode.textContent='尚未采集全市场宽度，运行一次联网盘后扫描后自动生成并联动 V2 三档市场环境。';
+  }
+ }
+ let x=STORE?.meta?.mode?STORE.sectors:[];
+ $('sector-table').innerHTML=table(['#','行业名称','涨跌幅','相对沪深300(RS)','近5日RS','上涨家数','下跌家数','上涨占比','强度/RS分'],x.map((r,i)=>tr([i+1,val(r.name),signedPctText(r.pct),signedPctText(r['相对沪深300(RS%)']),signedPctText(r['近5日RS%']),val(r.up),val(r.down),pct(r['上涨占比%']),`<strong>${val(r['板块RS排名分']??r['板块强度分'])}</strong>`])));
+}
 function priceText(v){return v===null||v===undefined?'—':format(v,3)}
 function planCell(levels,code=null){
  if(!levels){

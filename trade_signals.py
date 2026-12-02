@@ -62,20 +62,59 @@ def _build_v1_signals(cfg, quotes, risk, *, trading_day, market_session, calenda
         review = quote.get('strategy_exit')
         if not isinstance(review, dict):
             review = exit_review(cfg, position, plan, price, now=clock)
-        if review.get('action') not in ('exit', 'reduce','review'):
+        if review.get('action') in ('exit', 'reduce', 'review'):
+            trigger = review.get('trigger')
+            if trigger == 'stop' and not _num(plan.get('stop_loss')):
+                continue
+            trailing_triggers = ('trailing_ema10', 'trailing_ema20', 'trailing_atr', 'trailing_ma10')
+            level = (review.get('level') if (review.get('action') == 'review' or trigger in trailing_triggers)
+                     else review.get('stop_loss') if trigger == 'stop' else
+                     plan.get('take_profit_1') if trigger == 'take_profit_1' else
+                     plan.get('take_profit_2') if trigger == 'take_profit_2' else price)
+            reason = review.get('reason', '')
+            if review.get('blockers'):
+                reason += ' ' + '；'.join(review['blockers'])
+            title = ('量价结构观察' if review.get('action') == 'review'
+                     else f"V2残仓跟踪止盈（{review.get('trailing_label') or '移动止盈'}）" if trigger in trailing_triggers
+                     else 'V2退出复核')
+            emit('reduce', code, trigger or 'exit_review', level, price, title, reason,
+                 shares=review.get('quantity'),
+                 priority='high' if trigger in ('stop', 'time_10', 'time_5', *trailing_triggers) else 'normal',
+                 blockers=review.get('blockers'))
             continue
-        trigger = review.get('trigger')
-        if trigger == 'stop' and not _num(plan.get('stop_loss')):
+        # No immediate sell triggered: check actionable V2 proactive reminders
+        stop_lv = _num(review.get('stop_loss') or plan.get('stop_loss'))
+        raise_to = _num(review.get('raise_stop_to'))
+        if review.get('breakeven_armed') is True and raise_to and (not stop_lv or raise_to > stop_lv + 1e-6):
+            be_r = review.get('breakeven_r') or 1.2
+            old_str = f'{stop_lv:.3f}' if stop_lv else '未设置'
+            emit('reduce', code, 'breakeven_raise', raise_to, price,
+                 f'V2浮盈达 {be_r:g}R · 建议上移止损保本',
+                 f'当前浮盈已达 {be_r:g}R，建议立即将固定止损从 {old_str} 上移至保本价 {raise_to:.3f}，锁死本笔不再由盈转亏。',
+                 priority='high')
+            rows[-1]['raise_stop_to'] = raise_to
             continue
-        level = (review.get('level') if review.get('action')=='review' else review.get('stop_loss') if trigger == 'stop' else
-                 plan.get('take_profit_1') if trigger == 'take_profit_1' else
-                 plan.get('take_profit_2') if trigger == 'take_profit_2' else price)
-        reason = review.get('reason', '')
-        if review.get('blockers'):
-            reason += ' ' + '；'.join(review['blockers'])
-        emit('reduce', code, trigger or 'exit_review', level, price, '量价结构观察' if review.get('action')=='review' else 'V1退出复核', reason,
-             shares=review.get('quantity'), priority='high' if trigger in ('stop', 'time_10', 'time_5') else 'normal',
-             blockers=review.get('blockers'))
+        # Proactive proximity warnings (near stop / near TP1) so the trader has time to open the broker app
+        atr_val = _num((plan.get('setup_evidence') or {}).get('atr14'))
+        if stop_lv and price > stop_lv:
+            dist = price - stop_lv
+            dist_pct = dist / price * 100.0
+            if dist_pct <= 0.6 or (atr_val and dist <= 0.25 * atr_val):
+                emit('reduce', code, 'near_stop', stop_lv, price,
+                     '临近固定止损预警',
+                     f'现价 {price:.3f} 距固定止损 {stop_lv:.3f} 仅剩 {dist_pct:.2f}%，请提前打开券商核对盘口与可卖数量，做好止损准备。',
+                     priority='normal')
+                continue
+        tp1_lv = _num(plan.get('take_profit_1'))
+        sold_qty = max(0, int(plan.get('tp1_sold_quantity', 0) or 0))
+        if tp1_lv and sold_qty == 0 and price < tp1_lv:
+            dist_tp = tp1_lv - price
+            dist_tp_pct = dist_tp / price * 100.0
+            if dist_tp_pct <= 0.6 or (atr_val and dist_tp <= 0.25 * atr_val):
+                emit('reduce', code, 'near_tp1', tp1_lv, price,
+                     '临近第一止盈预警',
+                     f'现价 {price:.3f} 距第一止盈 {tp1_lv:.3f} 仅差 {dist_tp_pct:.2f}%，可提前准备分批止盈（半仓兑现并抬升残仓止损）。',
+                     priority='normal')
     for event in tier_alerts(risk):
         pressure = event['kind'] == '持仓压力损失超剩余预算'
         emit('reduce', 'PORT', 'portfolio_stress' if pressure else f'account_budget_{event["tier"]}',

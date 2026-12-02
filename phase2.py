@@ -52,6 +52,49 @@ def full_snapshot(mode, *, expected_quote_day=None):
         return frame,source+'；东方财富失败：'+type(primary_error).__name__
 
 
+def _ths_sector_snapshot():
+    import akshare as ak
+    raw = ak.stock_board_industry_summary_ths()
+    if raw is None or raw.empty or not {'板块', '涨跌幅'}.issubset(raw.columns):
+        raise ValueError('同花顺行业榜为空或字段缺失')
+    frame = raw.rename(columns={
+        '板块': 'name', '涨跌幅': 'pct', '上涨家数': 'up', '下跌家数': 'down',
+        '领涨股': 'leader', '领涨股-涨跌幅': 'leader_pct',
+    }).copy()
+    for key in ('pct', 'up', 'down', 'leader_pct'):
+        if key in frame:
+            frame[key] = pd.to_numeric(frame[key], errors='coerce')
+    return frame
+
+
+def _sina_sector_snapshot():
+    import akshare as ak
+    raw = ak.stock_sector_spot(indicator='新浪行业')
+    if raw is None or raw.empty or not {'板块', '涨跌幅'}.issubset(raw.columns):
+        raise ValueError('新浪行业榜为空或字段缺失')
+    frame = raw.rename(columns={
+        '板块': 'name', '涨跌幅': 'pct', '股票名称': 'leader', '个股-涨跌幅': 'leader_pct',
+    }).copy()
+    frame['up'] = np.nan
+    frame['down'] = np.nan
+    for key in ('pct', 'leader_pct'):
+        if key in frame:
+            frame[key] = pd.to_numeric(frame[key], errors='coerce')
+    return frame
+
+
+def _em_sector_snapshot():
+    import akshare as ak
+    raw = ak.stock_board_industry_name_em()
+    if raw is None or raw.empty or not {'板块名称', '涨跌幅'}.issubset(raw.columns):
+        raise ValueError('东方财富行业榜为空或字段缺失')
+    frame = raw.rename(columns=SECTOR_FIELDS).copy()
+    for key in ('pct', 'up', 'down', 'leader_pct'):
+        if key in frame:
+            frame[key] = pd.to_numeric(frame[key], errors='coerce')
+    return frame
+
+
 def sector_snapshot(mode, *, use_eastmoney=True):
     if mode=='demo':
         rng=np.random.default_rng(7)
@@ -60,17 +103,16 @@ def sector_snapshot(mode, *, use_eastmoney=True):
             up=int(rng.integers(5,55)); down=int(rng.integers(4,45))
             data.append({'name':name,'pct':round(float(rng.normal(1,2)),2),'up':up,'down':down,'leader':'演示龙头','leader_pct':round(float(rng.uniform(1,9)),2)})
         return pd.DataFrame(data),'演示合成数据'
-    # Skip another Eastmoney call after the primary snapshot already failed.
-    if not use_eastmoney:
-        return pd.DataFrame(columns=list(SECTOR_FIELDS.values())), '腾讯快照未提供行业分类，本次暂无行业榜'
-    import akshare as ak
-    raw=ak.stock_board_industry_name_em()
-    if raw.empty or not {'板块名称','涨跌幅'}.issubset(raw.columns):
-        raise ValueError('东方财富行业榜为空或字段缺失')
-    frame=raw.rename(columns=SECTOR_FIELDS)
-    for key in ('pct','up','down','leader_pct'):
-        if key in frame:frame[key]=pd.to_numeric(frame[key],errors='coerce')
-    return frame,'行业来源：东方财富'
+    from data_source_failover import HISTORY_FAILOVER
+    providers = []
+    if use_eastmoney:
+        providers.append(('eastmoney_sector', '行业来源：东方财富', _em_sector_snapshot))
+    providers.extend([
+        ('ths_sector', '行业来源：同花顺行业一览（容灾）', _ths_sector_snapshot),
+        ('sina_sector', '行业来源：新浪行业板块（容灾）', _sina_sector_snapshot),
+    ])
+    frame, meta = HISTORY_FAILOVER.execute(providers, context='sector_snapshot')
+    return frame, meta['label']
 
 
 def _v1_universe(df):
@@ -464,6 +506,23 @@ def run_scan(args, cfg):
     try:sector,desc=sector_snapshot(args.mode,use_eastmoney=not source.startswith('腾讯'));sources.append(desc);sectors=rank_sectors(sector)
     except Exception as e:
         errors.append('行业抓取失败: '+str(e));sectors=pd.DataFrame()
+    bench_pct=None
+    try:
+        from strategy_runtime import evidence, history_frame
+        bench_df=history_frame(evidence(OUT,'benchmark'))
+        if bench_df is not None and len(bench_df)>=2:
+            c1,c0=float(bench_df['close'].iloc[-1]),float(bench_df['close'].iloc[-2])
+            if c0>0:bench_pct=round((c1/c0-1.0)*100.0,2)
+    except Exception:
+        bench_pct=None
+    from market_breadth import compute_market_breadth, enrich_sector_rs, save_breadth
+    breadth_asof=expected_day or quote_day
+    breadth_payload=compute_market_breadth(universe,asof=breadth_asof,mode=args.mode,
+                                           benchmark_pct=bench_pct,verified_df=verified,source=source)
+    if args.mode=='live' and breadth_payload.get('valid'):
+        save_breadth(OUT,breadth_payload)
+    if not sectors.empty:
+        sectors=enrich_sector_rs(sectors,benchmark_pct=bench_pct,output=OUT,asof=breadth_asof,mode=args.mode)
     if args.mode=='live':
         prices,feed_errors=snapshot_akshare(cfg);errors.extend(feed_errors)
     else:prices={}
@@ -498,6 +557,12 @@ def run_scan(args, cfg):
               'daily_observe_asof':daily.get('research_asof',daily['asof'])}
     if v1_screen is not None:
         metadata['v1_screen']=v1_screen
+    if breadth_payload.get('valid'):
+        metadata['market_breadth']={
+            'asof':breadth_payload['asof'],'breadth_pct':breadth_payload['breadth_pct'],
+            'advancing_pct':breadth_payload['advancing_pct'],'breadth_tier':breadth_payload['breadth_tier'],
+            'label':breadth_payload['label'],
+        }
     tmp=OUT/'run_meta.json.tmp'
     tmp.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
     tmp.replace(OUT/'run_meta.json')

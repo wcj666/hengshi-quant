@@ -95,6 +95,7 @@ def _alert_side(signal):
         return 'buy'
     if category == 'reduce' and trigger in (
         'stop', 'take_profit_1', 'take_profit_2', 'breakdown', 'time_5', 'time_10',
+        'trailing_ema10', 'trailing_ema20', 'trailing_atr', 'trailing_ma10',
     ):
         return 'sell'
     if category == 't' and signal.get('tradable') is True:

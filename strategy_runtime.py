@@ -278,9 +278,14 @@ def _account_view(output,cfg,account,now):
         try:
             bench=history_frame(evidence(output,'benchmark'))
             if bench is not None and len(bench)>=21:
+                from market_breadth import breadth_for_regime
                 from portfolio_risk_overlay import market_regime, volatility_target_scale
+                bench_asof=str(bench['date'].iloc[-1].date()) if hasattr(bench['date'].iloc[-1],'date') else str(bench['date'].iloc[-1])[:10]
+                breadth_val,breadth_meta=breadth_for_regime(output,bench_asof)
+                if breadth_meta:
+                    account['market_breadth']=breadth_meta
                 if raw_v1.get('regime_sizing') is True and len(bench)>=60:
-                    account['market_regime']=market_regime(bench)
+                    account['market_regime']=market_regime(bench,breadth_pct=breadth_val)
                 if raw_v1.get('vol_target_pct'):
                     account['vol_target']=volatility_target_scale(
                         bench, target_annual_vol=float(raw_v1['vol_target_pct'])

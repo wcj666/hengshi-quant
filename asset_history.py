@@ -88,7 +88,7 @@ def _tx_frame(payload, symbol, *, adjust, begin, end, today):
     return frame
 
 
-def tencent_history(code, asset_type, begin, end=None):
+def tencent_history(code, asset_type, begin, end=None, *, url=_TX_URL):
     """One bounded HTTPS call; Tencent caps a response at ~640 daily bars.
 
     It replaces, rather than appends to, another provider's adjusted history.
@@ -106,7 +106,7 @@ def tencent_history(code, asset_type, begin, end=None):
     # Tencent's explicit end boundary is exclusive and can omit the current
     # closing candle. An empty endpoint gets its latest series; filter locally.
     boundary = '' if finish == today else (finish+timedelta(days=1)).isoformat()
-    response = requests.get(_TX_URL,params={'param':f'{symbol},day,,{boundary},640,{adjust}'},timeout=(3,5))
+    response = requests.get(url,params={'param':f'{symbol},day,,{boundary},640,{adjust}'},timeout=(3,5))
     response.raise_for_status()
     if len(response.content) > 2_000_000:raise ValueError('腾讯历史行情响应超过限额')
     return _tx_frame(response.json(),symbol,adjust=adjust,begin=start,end=finish,today=today)
@@ -123,38 +123,99 @@ def _norm(df):
     if 'amount' in df:df['amount']=pd.to_numeric(df['amount'],errors='coerce')
     df=df.dropna(subset=list(need)).sort_values('date')
     if df['date'].duplicated().any():raise ValueError('数据源包含重复交易日期，暂停分析')
+    if (df[['open','close','high','low']] <= 0).any().any() or (df['volume'] < 0).any():
+        raise ValueError('数据源包含非正价格或负成交量，暂停分析')
     return df.reset_index(drop=True)
 
 
+def _filter_date_range(df, begin, end):
+    start = pd.to_datetime(begin, format='%Y%m%d', errors='raise')
+    finish = pd.to_datetime(end, format='%Y%m%d', errors='raise')
+    out = df[(df['date'] >= start) & (df['date'] <= finish)].reset_index(drop=True)
+    if out.empty:
+        raise ValueError('备用历史行情在请求日期内为空')
+    return out
+
+
+def _sina_history(code, asset_type, begin, end):
+    import akshare as ak
+    symbol = _tx_symbol(code, asset_type)
+    if asset_type == 'stock':
+        raw = ak.stock_zh_a_daily(symbol=symbol, start_date=begin, end_date=end, adjust='qfq')
+        df = _filter_date_range(_norm(raw), begin, end)
+        df.attrs.update(source='新浪前复权日K', adjust='qfq')
+        return df
+    if asset_type == 'etf':
+        raw = ak.fund_etf_hist_sina(symbol=symbol)
+        df = _filter_date_range(_norm(raw), begin, end)
+        df.attrs.update(source='新浪ETF日K', adjust='')
+        return df
+    if asset_type == 'index':
+        raw = ak.stock_zh_index_daily(symbol=symbol)
+        df = _filter_date_range(_norm(raw), begin, end)
+        df.attrs.update(source='新浪指数日K', adjust='')
+        return df
+    raise ValueError('新浪备用源不支持该证券类型')
+
+
+def _attach_failover_attrs(df, meta):
+    df.attrs['provider'] = meta['provider']
+    df.attrs['degraded'] = meta['degraded']
+    df.attrs['failover_attempts'] = len(meta['attempts'])
+    if not df.attrs.get('source'):
+        df.attrs['source'] = meta['label']
+    return df
+
+
 def history_by_asset(code:str,asset_type:str,begin:str,end:str|None=None):
+    from data_source_failover import HISTORY_FAILOVER
     end=end or datetime.now(_CST).strftime('%Y%m%d')
     if asset_type in ('stock','etf'):
-        try:return tencent_history(code,asset_type,begin,end)
-        except Exception as primary_error:
-            try:
-                if asset_type=='stock':
-                    from app import eastmoney_stock_history
-                    return _norm(eastmoney_stock_history(code,begin,end))
-                import akshare as ak
-                return _norm(ak.fund_etf_hist_em(symbol=code,period='daily',start_date=begin,end_date=end,adjust=''))
-            except Exception as fallback_error:
-                raise RuntimeError(f'腾讯历史日线失败：{type(primary_error).__name__}；备用源失败：{type(fallback_error).__name__}') from fallback_error
+        def _eastmoney():
+            if asset_type=='stock':
+                from app import eastmoney_stock_history
+                df = _norm(eastmoney_stock_history(code,begin,end))
+                df.attrs.setdefault('source', '东方财富日K')
+                return df
+            import akshare as ak
+            df = _norm(ak.fund_etf_hist_em(symbol=code,period='daily',start_date=begin,end_date=end,adjust=''))
+            df.attrs.setdefault('source', '东方财富ETF日K')
+            return df
+        providers = [
+            ('tencent_primary', '腾讯主源日K', lambda: tencent_history(code, asset_type, begin, end)),
+            (f'eastmoney_{asset_type}', f'东方财富{asset_type}日K', _eastmoney),
+            ('tencent_backup', '腾讯备用网关日K', lambda: tencent_history(code, asset_type, begin, end, url=_TX_LEGACY_URL)),
+            (f'sina_{asset_type}', f'新浪{asset_type}日K', lambda: _sina_history(code, asset_type, begin, end)),
+        ]
+        df, meta = HISTORY_FAILOVER.execute(providers, context=f'{asset_type}:{code}')
+        return _attach_failover_attrs(df, meta)
     if asset_type=='convertible':
         import akshare as ak
         prefix='sh' if code.startswith('11') else 'sz'
-        df=ak.bond_zh_hs_cov_daily(symbol=prefix+code)
-        df=_norm(df)
-        return df[(df['date']>=pd.to_datetime(begin))&(df['date']<=pd.to_datetime(end))].copy()
+        def _conv():
+            df=_norm(ak.bond_zh_hs_cov_daily(symbol=prefix+code))
+            out = _filter_date_range(df, begin, end)
+            out.attrs.setdefault('source', '新浪可转债日K')
+            return out
+        df, meta = HISTORY_FAILOVER.execute([('sina_convertible', '新浪可转债日K', _conv)], context=f'convertible:{code}')
+        return _attach_failover_attrs(df, meta)
     raise ValueError('未知证券类型，不能请求股票历史行情作为替代')
 
 
 def benchmark_history(begin, end=None):
-    """Real unadjusted CSI300 daily candles, never a stock with the same code."""
-    try:return tencent_history('000300','index',begin,end)
-    except Exception as primary_error:
-        try:
-            import akshare as ak
-            return _norm(ak.index_zh_a_hist(symbol='000300',period='daily',start_date=begin,
-                                          end_date=end or datetime.now(_CST).strftime('%Y%m%d')))
-        except Exception as fallback_error:
-            raise RuntimeError(f'腾讯沪深300日线失败：{type(primary_error).__name__}；备用源失败：{type(fallback_error).__name__}') from fallback_error
+    """Real unadjusted CSI300 daily candles with 4-tier failover, never a stock with the same code."""
+    from data_source_failover import HISTORY_FAILOVER
+    end_str = end or datetime.now(_CST).strftime('%Y%m%d')
+    def _em_index():
+        import akshare as ak
+        df = _norm(ak.index_zh_a_hist(symbol='000300',period='daily',start_date=begin,end_date=end_str))
+        df.attrs.setdefault('source', '东方财富沪深300日K')
+        return df
+    providers = [
+        ('tencent_primary', '腾讯主源沪深300日K', lambda: tencent_history('000300', 'index', begin, end)),
+        ('eastmoney_index', '东方财富沪深300日K', _em_index),
+        ('tencent_backup', '腾讯备用沪深300日K', lambda: tencent_history('000300', 'index', begin, end, url=_TX_LEGACY_URL)),
+        ('sina_index', '新浪沪深300日K', lambda: _sina_history('000300', 'index', begin, end_str)),
+    ]
+    df, meta = HISTORY_FAILOVER.execute(providers, context='index:000300')
+    return _attach_failover_attrs(df, meta)

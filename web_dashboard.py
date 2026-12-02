@@ -22,7 +22,7 @@ from tempfile import NamedTemporaryFile
 from flask import Flask, jsonify, render_template, request, send_file
 from app import code_str, load_config, stock_history, score_stock
 from risk_engine import compute, risk_prefs
-from trade_levels import make_levels, validate_plan
+from trade_levels import breakeven_stop_price, make_levels, validate_plan
 from chan_history_engine import CHAN_WINDOW_LABEL, analyze_chan_history, chan_window, limit_daily_window
 from asset_history import history_by_asset
 from technical_engine import analyze_technical, combine_chan_technical
@@ -370,6 +370,56 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             return jsonify(error='区间对照报告损坏，请重新生成。'), 409
         return jsonify({**report, 'current_parameter_note': compare_live_parameters(output, report['meta'])})
 
+    @app.route('/api/backtest/analytics')
+    def backtest_analytics_api():
+        from backtest_analytics import build_analytics
+        comparison = strategy.read(output / 'v1_validation' / 'comparison.json')
+        meta = comparison.get('meta', {}) if isinstance(comparison, dict) else {}
+        run_id = meta.get('run_id') if isinstance(meta, dict) else None
+        periods_out = []
+        if isinstance(run_id, str) and re.fullmatch(r'[0-9a-f]{32}', run_id) and isinstance(comparison.get('periods'), list):
+            for period in comparison['periods']:
+                key = period.get('key')
+                if key not in ('development', 'validation', 'holdout'):
+                    continue
+                res_path = output / 'v1_validation' / 'runs' / run_id / key / 'result.json'
+                res = strategy.read(res_path) if res_path.is_file() else {}
+                eq_curve = res.get('equity_curve') if isinstance(res, dict) else None
+                closed = res.get('closed_trades') if isinstance(res, dict) else []
+                summary = (res.get('summary') if isinstance(res, dict) else None) or period.get('summary') or {}
+                init_cash = summary.get('initial_cash') or meta.get('initial_cash') or 100000.0
+                analytics = summary.get('analytics') or (build_analytics(init_cash, eq_curve, closed) if eq_curve else None)
+                periods_out.append({
+                    'key': key,
+                    'start': period.get('start'),
+                    'end': period.get('end'),
+                    'summary': summary,
+                    'analytics': analytics,
+                })
+        ablation = None
+        ablation_demo = False
+        ablation_path = output / 'v1_validation' / 'ablation.json'
+        if ablation_path.is_file():
+            saved = strategy.read(ablation_path)
+            if isinstance(saved, dict) and isinstance(saved.get('variants'), list):
+                ablation = saved
+                ablation_demo = bool(saved.get('demo'))
+        elif request.args.get('ablation') == 'demo':
+            from strategy_ablation import compare_enhancements
+            from v1_backtest_data import demo_bundle
+            bundle = demo_bundle()
+            cal = bundle['calendar']
+            ablation = compare_enhancements(bundle, cal[-3], cal[-1], initial_cash=100000.0)
+            ablation['demo'] = True
+            ablation_demo = True
+        return jsonify({
+            'has_validation': bool(periods_out),
+            'demo': bool(meta.get('demo')) if periods_out else ablation_demo,
+            'source': meta.get('source'),
+            'periods': periods_out,
+            'ablation': ablation,
+        })
+
     @app.route('/api/backtest/history-collection')
     def history_collection_status():
         from history_collection import SUBDIR, absent_status
@@ -561,10 +611,14 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                            'broker_snapshot_adoption', 'broker_snapshot_history', 'archived_trades',
                            'trade_archive_anchor'}
         visible_cfg={k:v for k,v in cfg.items() if k not in private_history}
+        from data_source_failover import HISTORY_FAILOVER
+        from market_breadth import load_breadth
         result={'config':visible_cfg,'account_revision':revision,'watchlist':watches,'risk':risk,'meta':metadata,
                 'exit_suggestions':exit_suggestions(cfg),
                 'display_snapshot':load_display_snapshot(output/'last_account_snapshot.json',cfg),
                 'broker_snapshot':latest_broker_snapshot(output,cfg),
+                'market_breadth':load_breadth(output),
+                'data_sources':HISTORY_FAILOVER.health_snapshot(),
                 'fresh':fresh,'fresh_reason':reason,'minutes_old':round(minutes_old,1) if minutes_old is not None else None,
                 'scan_ok':scan_ok,'scan_failure':metadata.get('failure'),
                 'latest_completed_day':strategy.latest_completed_day(output),
@@ -574,6 +628,19 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                 'alerts':holding_reminders(held, safe_csv(output/'alerts.csv',50)) if scan_ok else [],
                 'job':scan_job_state()}
         return jsonify(result)
+
+    @app.route('/api/data-sources')
+    def data_sources_health():
+        from data_source_failover import HISTORY_FAILOVER
+        return jsonify(HISTORY_FAILOVER.health_snapshot())
+
+    @app.route('/api/market-breadth')
+    def market_breadth_state():
+        from market_breadth import load_breadth
+        data = load_breadth(output)
+        if not data:
+            return jsonify(valid=False, label='尚未采集全市场宽度，运行一次联网盘后扫描后生成。')
+        return jsonify(data)
 
     @app.route('/api/v1-screen')
     def v1_screen_api():
@@ -713,7 +780,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             if isinstance(risk.get('equity'),(int,float)) and float(risk['equity'])>0:
                 ref_equity=float(risk['equity']); ref_source='实时/最新盘中估值'
         if ref_equity is None:
-            for snap,label in ((load_display_snapshot(output,cfg),'最近行情快照'),
+            for snap,label in ((load_display_snapshot(output/'last_account_snapshot.json',cfg),'最近行情快照'),
                                (latest_broker_snapshot(output,cfg),'券商截图快照')):
                 eq=((snap or {}).get('risk') or {}).get('equity')
                 if isinstance(eq,(int,float)) and float(eq)>0:
@@ -906,9 +973,13 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
     def action_center_api():
         from action_center import build_actions
         from alert_journal import load_journal, notification_policy, held_observation
+        from wechat_queue import queue_status
         with WRITE_LOCK:
             cfg=config()
             state=intraday_state().get_json()
+            mc = strategy.read(output/'market_context.json')
+            if isinstance(mc, dict):
+                state['market_context'] = mc
             book=t_runtime.ledger(output,cfg)
             book['fee_samples']=t_runtime.fee_samples(cfg,book)
             payload=build_actions(cfg,state,book,output=output)
@@ -956,9 +1027,84 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         payload['validation_note']='软件运行测试不等于策略盈利验证；实际成交、样本外回测与费用证据不足时，策略保持待验证。'
         from reminder_policy import summary
         payload['validation_policy'] = summary(output, cfg)
+        payload['wechat_queue'] = queue_status(output)
         return jsonify(payload)
 
     desktop_test_at = None
+    wechat_test_at = None
+
+    @app.route('/api/wechat-queue/status')
+    def wechat_queue_status_api():
+        from wechat_queue import queue_status
+        return jsonify(queue_status(output))
+
+    @app.route('/api/wechat-queue/test', methods=['POST'])
+    def wechat_queue_test_api():
+        from wechat_queue import enqueue_wechat_notice, queue_ready
+        nonlocal wechat_test_at
+        with WRITE_LOCK:
+            now_m = time.monotonic()
+            if wechat_test_at is not None and now_m - wechat_test_at < 10:
+                return jsonify(error='请间隔10秒再测试微信机器人推送'), 429
+            wechat_test_at = now_m
+        if not queue_ready(output):
+            return jsonify(error='未检测到本机微信机器人队列目录（output/wechat_notification_queue）'), 503
+        ok = enqueue_wechat_notice(
+            output, 'trade-test',
+            '衡势 · 【微信机器人联通测试】',
+            '本地队列投递测试',
+            '本次测试已写入本地队列。实际微信送达以接收器回执或微信收信为准；接收器须支持 trade-*、opening-reduction、market-maxims 和 market-activity 类别。\n注：此为联通测试消息，非实盘信号。',
+        )
+        if ok:
+            return jsonify(ok=True, message='测试消息已入队，实际送达请核对接收器回执或微信收信。')
+        return jsonify(error='测试消息投递失败，请检查队列目录权限'), 503
+
+    @app.route('/api/trade-plan/<code>/raise-stop', methods=['POST'])
+    def raise_trade_plan_stop(code):
+        if not re.fullmatch(r'\d{6}', code):
+            raise ValueError('请输入6位证券代码')
+        body = request.get_json(silent=True) or {}
+        new_stop = clean_number(body.get('stop_loss'), 0.0001, 1e6)
+        reason = str(body.get('reason') or '1.2R 浮盈保本上移止损')[:120]
+        with WRITE_LOCK:
+            cfg = config()
+            holding = next((p for p in cfg.get('positions', []) if code_str(p['code']) == code and int(p.get('quantity', 0)) > 0), None)
+            if not holding:
+                raise ValueError('仅可对当前持仓上移固定止损')
+            plans = cfg.setdefault('trade_plans', {})
+            prior = dict(plans.get(code) or {})
+            if not prior or not prior.get('stop_loss'):
+                raise ValueError('该持仓尚未锁定原始固定计划，请先设置完整退出计划')
+            original_levels = make_levels(cfg, code, position=holding, asset_type=holding.get('type', 'stock'))
+            if not original_levels or not original_levels['fixed'] or not original_levels['valid_order']:
+                raise ValueError('原固定计划的价格顺序或记录不完整，请先复核退出计划')
+            old_stop = float(prior['stop_loss'])
+            if new_stop <= old_stop + 1e-8:
+                raise ValueError(f'新止损 {new_stop:.3f} 必须高于原固定止损 {old_stop:.3f}')
+            tp1 = prior.get('take_profit_1')
+            if tp1 is not None and new_stop >= float(tp1):
+                raise ValueError(f'新止损 {new_stop:.3f} 不能高于或等于第一止盈 {float(tp1):.3f}')
+            updated = dict(prior)
+            updated.setdefault('initial_stop_loss', old_stop)
+            updated['stop_loss'] = round(new_stop, 4)
+            breakeven_price = breakeven_stop_price(cfg, holding, updated)
+            if breakeven_price is not None and abs(updated['stop_loss'] - breakeven_price) <= 1e-8:
+                updated['breakeven_stop_raised'] = True
+            proposed_cfg = {**cfg, 'trade_plans': {**plans, code: updated}}
+            proposed_levels = make_levels(proposed_cfg, code, position=holding,
+                                          asset_type=holding.get('type', 'stock'))
+            if not proposed_levels or not proposed_levels['fixed'] or not proposed_levels['valid_order']:
+                raise ValueError('上移后必须保留有效固定计划；TP1前仅支持已配置的精确保本价')
+            with strategy.locked(output):
+                revisions = strategy.read(output / 'strategy_plan_revisions.json', [])
+                revisions.append({
+                    'code': code, 'at': datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(),
+                    'before': prior, 'after': updated, 'source': reason,
+                })
+                strategy.write(output / 'strategy_plan_revisions.json', revisions)
+            plans[code] = updated
+            save_config(cfg)
+        return jsonify(ok=True, plan=updated, message=f'已将 {holding.get("name", code)} 固定止损从 {old_stop:.3f} 安全上移至 {new_stop:.3f}。')
 
     @app.route('/api/action-desktop-test', methods=['POST'])
     def action_desktop_test():

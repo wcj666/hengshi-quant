@@ -1,0 +1,409 @@
+"""Regression tests for Top 3 architecture upgrades:
+1. Multi-source failover & circuit breaker (data_source_failover + asset_history)
+2. Full-market breadth & sector RS ranking feeding V2 market_regime (market_breadth)
+3. QuantStats / Walk-Forward backtest analytics & /api/backtest/analytics
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+import asset_history
+from backtest_analytics import build_analytics
+from data_source_failover import HISTORY_FAILOVER, SourceFailoverRegistry
+from market_breadth import breadth_for_regime, compute_market_breadth, enrich_sector_rs, save_breadth
+import strategy_runtime
+from v1_backtest_report import summarize
+import web_dashboard
+
+CST = ZoneInfo('Asia/Shanghai')
+
+
+def _sample_bars(n=10, base=20.0):
+    dates = pd.bdate_range(end='2026-11-30', periods=n)
+    return pd.DataFrame({
+        'date': dates,
+        'open': [base + i * 0.1 for i in range(n)],
+        'high': [base + i * 0.1 + 0.3 for i in range(n)],
+        'low': [base + i * 0.1 - 0.3 for i in range(n)],
+        'close': [base + i * 0.1 + 0.05 for i in range(n)],
+        'volume': [100_000] * n,
+    })
+
+
+class Top3UpgradesTests(unittest.TestCase):
+    def setUp(self):
+        HISTORY_FAILOVER.reset()
+
+    def tearDown(self):
+        HISTORY_FAILOVER.reset()
+
+    def test_failover_circuit_breaker_and_four_tier_fallback(self):
+        reg = SourceFailoverRegistry(failure_threshold=2, cooldown_seconds=60.0)
+        calls = []
+
+        def primary_fail():
+            calls.append('p1')
+            raise ConnectionError('rate limited')
+
+        def backup_ok():
+            calls.append('p2')
+            return 'ok_data'
+
+        # Two failures open the circuit breaker on p1
+        res1, meta1 = reg.execute([('p1', '主源', primary_fail), ('p2', '备源', backup_ok)], now_mono=100.0)
+        self.assertEqual(res1, 'ok_data')
+        self.assertTrue(meta1['degraded'])
+        res2, _ = reg.execute([('p1', '主源', primary_fail), ('p2', '备源', backup_ok)], now_mono=105.0)
+        self.assertEqual(res2, 'ok_data')
+        self.assertTrue(reg.is_circuit_open('p1', now_mono=110.0))
+
+        # During cooldown, p1 is skipped completely without wasting a call
+        calls.clear()
+        res3, meta3 = reg.execute([('p1', '主源', primary_fail), ('p2', '备源', backup_ok)], now_mono=120.0)
+        self.assertEqual(res3, 'ok_data')
+        self.assertEqual(calls, ['p2'])
+        self.assertIn('p1', meta3['skipped'])
+
+        # Health snapshot reports circuit_open and failover trace
+        snap = reg.health_snapshot(now_mono=120.0)
+        p1_stat = next(p for p in snap['providers'] if p['name'] == 'p1')
+        self.assertEqual(p1_stat['status'], 'circuit_open')
+        self.assertGreater(p1_stat['cooldown_remaining_seconds'], 0)
+        self.assertTrue(snap['recent_failovers'])
+
+        # End-to-end 4th tier fallback to Sina when Tencent + Eastmoney fail
+        sina_df = _sample_bars(5, base=35.0)
+        with (patch.object(asset_history, 'tencent_history', side_effect=TimeoutError('tx down')),
+              patch('app.eastmoney_stock_history', side_effect=RuntimeError('em blocked')),
+              patch('akshare.stock_zh_a_daily', return_value=sina_df) as sina_call):
+            df = asset_history.history_by_asset('600406', 'stock', '20261101', '20261130')
+            self.assertEqual(sina_call.call_args.kwargs['symbol'], 'sh600406')
+            self.assertEqual(df.attrs.get('provider'), 'sina_stock')
+            self.assertTrue(df.attrs.get('degraded'))
+            self.assertEqual(df.attrs.get('source'), '新浪前复权日K')
+
+    def test_market_breadth_sector_rs_and_v2_regime_integration(self):
+        # 100 normal stocks: 30 advancing (weak breadth 30% < 45%) + 2 ST excluded + 1 suspended excluded
+        rows = []
+        for i in range(100):
+            code = f'60{i:04d}'
+            pct = 4.0 if i < 10 else (1.0 if i < 30 else (-4.0 if i < 55 else -1.0))
+            if i == 0:
+                pct = 10.0  # limit up
+            if i == 99:
+                pct = -10.0  # limit down
+            rows.append({'code': code, 'name': f'测试股{i}', 'price': 15.0, 'pct': pct, 'amount': 5e7})
+        rows.append({'code': '609001', 'name': '*ST退市', 'price': 2.0, 'pct': 5.0, 'amount': 1e7})
+        rows.append({'code': '609002', 'name': '停牌股', 'price': 10.0, 'pct': 0.0, 'amount': 0.0})
+        universe = pd.DataFrame(rows)
+
+        breadth = compute_market_breadth(universe, asof='2026-11-30', mode='live', benchmark_pct=0.8)
+        self.assertTrue(breadth['valid'])
+        self.assertEqual(breadth['total_count'], 100)
+        self.assertEqual(breadth['advancing_count'], 30)
+        self.assertEqual(breadth['advancing_pct'], 30.0)
+        self.assertEqual(breadth['limit_up_count'], 1)
+        self.assertEqual(breadth['limit_down_count'], 1)
+        self.assertEqual(breadth['breadth_tier'], 'weak')
+
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            save_breadth(out, breadth)
+            # Same day matches; different benchmark date is rejected as stale
+            val_ok, meta_ok = breadth_for_regime(out, '2026-11-30')
+            self.assertEqual(val_ok, 30.0)
+            self.assertFalse(meta_ok['stale_for_benchmark'])
+            val_stale, meta_stale = breadth_for_regime(out, '2026-12-01')
+            self.assertIsNone(val_stale)
+            self.assertTrue(meta_stale['stale_for_benchmark'])
+
+            # Sector RS ranking accumulates across days
+            sec1 = pd.DataFrame([
+                {'name': '半导体', 'pct': 3.2, 'up': 40, 'down': 10, '上涨占比%': 80.0, '板块强度分': 35.9},
+                {'name': '银行', 'pct': -0.2, 'up': 10, 'down': 30, '上涨占比%': 25.0, '板块强度分': -12.6},
+            ])
+            r1 = enrich_sector_rs(sec1, benchmark_pct=0.8, output=out, asof='2026-11-28', mode='live')
+            self.assertEqual(float(r1.iloc[0]['相对沪深300(RS%)']), 2.4)
+            r2 = enrich_sector_rs(sec1, benchmark_pct=0.5, output=out, asof='2026-11-30', mode='live')
+            self.assertEqual(r2.iloc[0]['name'], '半导体')
+            self.assertEqual(float(r2.iloc[0]['近5日RS%']), 5.1)  # 2.4 + 2.7
+
+            # V2 market_regime detects narrow rally: strong bull index + weak breadth (30%) -> weak_rebound!
+            dates = pd.bdate_range(end='2026-11-30', periods=80)
+            bench_rows = [
+                {'date': d.strftime('%Y-%m-%d'), 'open': 3500 + i * 5.0, 'high': 3510 + i * 5.0,
+                 'low': 3490 + i * 5.0, 'close': 3505 + i * 5.0, 'volume': 1e8}
+                for i, d in enumerate(dates)
+            ]
+            ev_dir = out / 'strategy_evidence'
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / 'benchmark.json').write_text(json.dumps({'history': bench_rows}), encoding='utf-8')
+            cfg = {'positions': [], 'cash': 100000.0, 'strategy_v1': {'enabled': True, 'regime_sizing': True, 'vol_target_pct': 15.0}}
+            acct = strategy_runtime.get_account(out, cfg, now=datetime(2026, 11, 30, 15, 30, tzinfo=CST))
+            self.assertEqual(acct['market_regime']['regime'], 'weak_rebound')
+            self.assertEqual(acct['market_regime']['breadth_pct'], 30.0)
+            self.assertEqual(acct['market_regime']['exposure_cap_pct'], 30.0)
+
+    def test_quantstats_analytics_walk_forward_and_api_endpoints(self):
+        # 45 trading days spanning 3 calendar months with a clear drawdown & recovery episode
+        start = date(2026, 9, 1)
+        curve = []
+        eq = 100_000.0
+        deltas = [0.008, 0.006, 0.005, -0.015, -0.020, -0.010, 0.012, 0.015, 0.018, 0.007] * 5
+        d = start
+        idx = 0
+        while len(curve) < 45:
+            if d.weekday() < 5:
+                eq = round(eq * (1.0 + deltas[idx]), 2)
+                curve.append({'date': d.isoformat(), 'equity': eq, 'cash': round(eq * 0.5, 2),
+                              'positions': 1, 'missing_marks': 0})
+                idx += 1
+            d += timedelta(days=1)
+
+        trades = [{'net_pnl': 500.0, 'gross_pnl': 520.0, 'net_r': 1.5, 'type': 'stock'}] * 7 + \
+                 [{'net_pnl': -250.0, 'gross_pnl': -230.0, 'net_r': -0.8, 'type': 'stock'}] * 5
+        analytics = build_analytics(100_000.0, curve, trades)
+        self.assertEqual(len(analytics['underwater']), 45)
+        self.assertTrue(all(pt['drawdown_pct'] <= 0 for pt in analytics['underwater']))
+        self.assertGreaterEqual(len(analytics['drawdown_episodes']), 1)
+        self.assertTrue(analytics['drawdown_episodes'][0]['recovered'])
+        self.assertGreaterEqual(len(analytics['monthly_returns']), 1)
+        self.assertIsNotNone(analytics['risk']['sortino_ratio'])
+        self.assertIsNotNone(analytics['risk']['var_95_pct'])
+        self.assertIsNotNone(analytics['risk']['cvar_95_pct'])
+        self.assertLessEqual(analytics['risk']['cvar_95_pct'], analytics['risk']['var_95_pct'])
+        self.assertIsNotNone(analytics['risk']['half_kelly_pct'])
+        self.assertGreaterEqual(analytics['walk_forward']['window_count'], 3)
+
+        # summarize() integrates new analytics metrics seamlessly
+        summary = summarize(100_000.0, curve, [], trades, ['600000'], [])
+        self.assertIsNotNone(summary['sortino_ratio'])
+        self.assertIsNotNone(summary['var_95_pct'])
+        self.assertIsNotNone(summary['analytics'])
+
+        # Web endpoints: /api/data-sources, /api/market-breadth, /api/backtest/analytics?ablation=demo
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = {
+                'baseline_equity': 100_000.0, 'baseline_date': '2026-11-01',
+                'max_additional_loss': 1000.0, 'cash': 100_000.0,
+                'positions': [], 'watchlist': [], 'strategy_v1': {'enabled': True},
+            }
+            (folder / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+            app = web_dashboard.create_app(folder)
+            client = app.test_client()
+            hdr = {'Host': '127.0.0.1:8765'}
+
+            r_ds = client.get('/api/data-sources', headers=hdr)
+            self.assertEqual(r_ds.status_code, 200)
+            self.assertIn('providers', r_ds.get_json())
+
+            r_mb = client.get('/api/market-breadth', headers=hdr)
+            self.assertEqual(r_mb.status_code, 200)
+            self.assertFalse(r_mb.get_json()['valid'])
+
+            r_val_page = client.get('/backtest/validation', headers=hdr)
+            self.assertEqual(r_val_page.status_code, 200)
+            html = r_val_page.get_data(as_text=True)
+            self.assertIn('id="analytics-underwater-svg"', html)
+            self.assertIn('id="ablation-panel"', html)
+
+            r_ab = client.get('/api/backtest/analytics?ablation=demo', headers=hdr)
+            self.assertEqual(r_ab.status_code, 200)
+            body = r_ab.get_json()
+            self.assertTrue(body['demo'])
+            self.assertEqual(len(body['ablation']['variants']), 6)
+            keys = [v['key'] for v in body['ablation']['variants']]
+            self.assertIn('baseline_v1', keys)
+            self.assertIn('modern_v2_dynamic', keys)
+
+    def test_live_v2_breakeven_trailing_ema10_proximity_and_raise_stop_api(self):
+        from strategy_setup import exit_review
+        from trade_signals import build_signals
+
+        # Build completed daily bars where EMA10 is ~22.5
+        dates = pd.bdate_range(end='2026-11-30', periods=30)
+        hist = pd.DataFrame({
+            'date': dates,
+            'open': [21.5 + i * 0.05 for i in range(30)],
+            'high': [21.8 + i * 0.05 for i in range(30)],
+            'low': [21.2 + i * 0.05 for i in range(30)],
+            'close': [21.6 + i * 0.05 for i in range(30)],
+            'volume': [100_000] * 30,
+        })
+        cfg = {
+            'baseline_equity': 100_000.0, 'baseline_date': '2026-11-01',
+            'max_additional_loss': 1000.0, 'cash': 80_000.0,
+            'positions': [{'code': '600406', 'name': '国电南瑞', 'type': 'stock', 'quantity': 200,
+                           'cost': 20.0, 'baseline_price': 20.0, 'sector': '电力设备'}],
+            'watchlist': [],
+            'strategy_v1': {'enabled': True, 'exit_mode': 'price_first', 'breakeven_r': 1.2, 'trailing_mode': 'ema10'},
+            'trade_plans': {'600406': {
+                'strategy_version': '1.0', 'sector': '电力设备', 'entry_price': 20.0, 'actual_entry': 20.0,
+                'initial_stop_loss': 19.0, 'stop_loss': 19.0, 'take_profit_1': 22.0, 'take_profit_2': 25.0,
+                'initial_quantity': 400, 'tp1_sold_quantity': 200,
+            }},
+        }
+        # 1) Before 14:45: dipping below EMA10 (~22.85) only adds pending hint, does NOT trigger exit
+        early = datetime(2026, 12, 1, 14, 30, tzinfo=CST)
+        rev_early = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2, history=hist, now=early)
+        self.assertEqual(rev_early['action'], 'hold')
+        self.assertIsNotNone(rev_early['trailing_level'])
+        self.assertTrue(any('14:45后' in p for p in rev_early['pending']))
+
+        # 2) At 14:46: below EMA10 triggers trailing_ema10 sell signal
+        late = datetime(2026, 12, 1, 14, 46, tzinfo=CST)
+        rev_late = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2, history=hist, now=late)
+        self.assertEqual(rev_late['trigger'], 'trailing_ema10')
+        self.assertEqual(rev_late['action'], 'exit')
+        quotes = {'600406': {'name': '国电南瑞', 'price': 22.2,
+                             'source_timestamp': late.isoformat(), 'strategy_exit': rev_late}}
+        sigs = build_signals(cfg, quotes, {}, trading_day='2026-12-01', market_session=True, calendar_ok=True, now=late)
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0]['trigger'], 'trailing_ema10')
+        self.assertEqual(sigs[0]['priority'], 'high')
+
+        # 3) Floating profit >= 1.2R (without TP1 sold yet) emits breakeven_raise signal
+        cfg_be = json.loads(json.dumps(cfg))
+        cfg_be['trade_plans']['600406']['tp1_sold_quantity'] = 0
+        now_be = datetime(2026, 12, 1, 10, 30, tzinfo=CST)
+        q_be = {'600406': {'name': '国电南瑞', 'price': 21.3, 'source_timestamp': now_be.isoformat()}}
+        sigs_be = build_signals(cfg_be, q_be, {}, trading_day='2026-12-01', market_session=True, calendar_ok=True, now=now_be)
+        self.assertEqual([s['trigger'] for s in sigs_be], ['breakeven_raise'])
+        self.assertGreater(sigs_be[0]['raise_stop_to'], 20.0)
+
+        # 4) Near stop (within 0.6%) emits near_stop proactive warning
+        q_near = {'600406': {'name': '国电南瑞', 'price': 19.08, 'source_timestamp': now_be.isoformat()}}
+        sigs_near = build_signals(cfg_be, q_near, {}, trading_day='2026-12-01', market_session=True, calendar_ok=True, now=now_be)
+        self.assertEqual([s['trigger'] for s in sigs_near], ['near_stop'])
+
+        # 5) POST /api/trade-plan/600406/raise-stop safely raises stop and rejects lowering
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'config.json').write_text(json.dumps(cfg_be, ensure_ascii=False), encoding='utf-8')
+            app = web_dashboard.create_app(folder)
+            client = app.test_client()
+            hdr = {'Host': '127.0.0.1:8765', 'X-CSRF-Token': web_dashboard.CSRF}
+            r_bad = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 18.5}, headers=hdr)
+            self.assertEqual(r_bad.status_code, 400)
+            # A pre-TP1 raise cannot turn an arbitrary inverted price ladder valid.
+            r_arbitrary = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 21.0}, headers=hdr)
+            self.assertEqual(r_arbitrary.status_code, 400)
+            r_target = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 22.0}, headers=hdr)
+            self.assertEqual(r_target.status_code, 400)
+            r_ok = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 20.04}, headers=hdr)
+            self.assertEqual(r_ok.status_code, 200)
+            saved = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
+            plan = saved['trade_plans']['600406']
+            self.assertEqual(plan['stop_loss'], 20.04)
+            self.assertEqual(plan['initial_stop_loss'], 19.0)
+            self.assertEqual(plan['tp1_sold_quantity'], 0)
+            self.assertTrue(plan['breakeven_stop_raised'])
+            from trade_levels import make_levels
+            levels = make_levels(saved, '600406', position=saved['positions'][0], price=21.3)
+            self.assertTrue(levels['fixed'])
+            self.assertTrue(levels['valid_order'])
+            self.assertTrue(levels['raised_stop'])
+            from close_review import build_close_review
+            snapshot = {'asof': '2026-12-01T15:30:00+08:00', 'available_cash': 80000.0,
+                        'positions': [{**saved['positions'][0], 'available_quantity': 200}]}
+            quote = {'600406': {'price': 21.3, 'previous_close': 21.0,
+                               'source_timestamp': snapshot['asof']}}
+            review = build_close_review(saved, snapshot, quote, data_verified=True)
+            fixed_exit = review['positions'][0]['fixed_exit']
+            self.assertEqual(fixed_exit['status'], '固定退出条件未触发')
+            self.assertEqual(fixed_exit['stop_loss'], 20.04)
+            quote['600406']['price'] = 20.0
+            stopped = build_close_review(saved, snapshot, quote, data_verified=True)
+            self.assertEqual(stopped['positions'][0]['fixed_exit']['trigger'], 'stop')
+            r_lower = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 20.02}, headers=hdr)
+            self.assertEqual(r_lower.status_code, 400)
+            self.assertEqual(json.loads((folder / 'config.json').read_text())['trade_plans']['600406']['stop_loss'], 20.04)
+            # The explicit adoption flag never accepts a different price, a lost
+            # original risk record, or reversed targets.
+            for changes in ({'breakeven_stop_raised': False}, {'stop_loss': 21.0},
+                            {'initial_stop_loss': 21.0}, {'take_profit_2': 21.0}):
+                invalid = json.loads(json.dumps(saved))
+                invalid['trade_plans']['600406'].update(changes)
+                rejected = make_levels(invalid, '600406', position=invalid['positions'][0], price=21.3)
+                self.assertFalse(rejected['valid_order'])
+
+    def test_sector_snapshot_failover_to_ths_and_sina(self):
+        import phase2
+        ths_df = pd.DataFrame([{'板块': '小金属', '涨跌幅': 2.8, '上涨家数': 21, '下跌家数': 9, '领涨股': '北方稀土', '领涨股-涨跌幅': 10.0}])
+        with patch('akshare.stock_board_industry_summary_ths', return_value=ths_df):
+            df, desc = phase2.sector_snapshot('live', use_eastmoney=False)
+            self.assertIn('同花顺', desc)
+            self.assertEqual(df.iloc[0]['name'], '小金属')
+            self.assertEqual(float(df.iloc[0]['up']), 21.0)
+
+        sina_df = pd.DataFrame([{'板块': '半导体', '涨跌幅': 3.5, '股票名称': '中芯国际', '个股-涨跌幅': 6.2}])
+        with (patch('akshare.stock_board_industry_summary_ths', side_effect=RuntimeError('ths down')),
+              patch('akshare.stock_sector_spot', return_value=sina_df)):
+            df2, desc2 = phase2.sector_snapshot('live', use_eastmoney=False)
+            self.assertIn('新浪', desc2)
+            self.assertEqual(df2.iloc[0]['name'], '半导体')
+
+    def test_preopen_gap_closeout_and_wechat_queue_integration(self):
+        from action_center import preopen_gap_alerts
+        from wechat_queue import dispatch_timed_reminders, dispatch_trade_alert, queue_status
+
+        cfg = {
+            'baseline_equity': 100_000.0, 'baseline_date': '2026-11-01',
+            'max_additional_loss': 1000.0, 'cash': 80_000.0,
+            'positions': [{'code': '600406', 'name': '国电南瑞', 'type': 'stock', 'quantity': 200,
+                           'cost': 20.0, 'baseline_price': 20.0, 'sector': '电力设备'}],
+            'watchlist': [], 'strategy_v1': {'enabled': True},
+            'trade_plans': {'600406': {'stop_loss': 19.5, 'take_profit_1': 22.0, 'take_profit_2': 24.0}},
+            'execution_preferences': {'mode': 'normal', 'native_sound': False},
+        }
+        pre_now = datetime(2026, 12, 1, 9, 26, tzinfo=CST)
+        gap_alerts = preopen_gap_alerts(cfg, [{'code': '600406', 'price': 19.2, 'usable': True}], now=pre_now)
+        self.assertEqual(len(gap_alerts), 1)
+        self.assertEqual(gap_alerts[0]['trigger'], 'preopen_gap_stop')
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            out = folder / 'output'
+            qdir = out / 'wechat_notification_queue'
+            qdir.mkdir(parents=True)
+            (out / 'market_context.json').write_text(
+                json.dumps({'auction': {'rows': [{'code': '600406', 'price': 19.2, 'usable': True}]}}),
+                encoding='utf-8',
+            )
+            # 09:26 preopen gap dispatches once and deduplicates on repeat
+            c1 = dispatch_timed_reminders(out, cfg, {}, {}, now=pre_now)
+            c2 = dispatch_timed_reminders(out, cfg, {}, {}, now=pre_now)
+            self.assertEqual(c1, 1)
+            self.assertEqual(c2, 0)
+            self.assertEqual(len(list(qdir.glob('*.json'))), 1)
+
+            # Live trade alert queues cleanly with readable WeChat payload
+            ok = dispatch_trade_alert(out, {'code': '600406', 'name': '国电南瑞', 'category': 'reduce',
+                                            'trigger': 'breakeven_raise', 'price': 21.3, 'level': 20.04,
+                                            'reason': '浮盈达 1.2R 建议保本上移'}, now=pre_now)
+            self.assertTrue(ok)
+            status = queue_status(out)
+            self.assertTrue(status['ready'])
+            self.assertEqual(status['pending_count'], 2)
+
+            # Web test endpoint delivers to wechat_notification_queue
+            (folder / 'config.json').write_text(json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+            app = web_dashboard.create_app(folder)
+            client = app.test_client()
+            hdr = {'Host': '127.0.0.1:8765', 'X-CSRF-Token': web_dashboard.CSRF}
+            r_test = client.post('/api/wechat-queue/test', headers=hdr)
+            self.assertEqual(r_test.status_code, 200)
+            self.assertEqual(len(list(qdir.glob('*.json'))), 3)
+
+
+if __name__ == '__main__':
+    unittest.main()
