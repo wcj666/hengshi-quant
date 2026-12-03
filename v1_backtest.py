@@ -311,7 +311,9 @@ class Replay:
         active_codes = universe[signal_day] if universe is not None else self.symbols
         clock = execution_time(signal_day, '15:05')
         benchmark = self.benchmark.loc[self.benchmark['date'] <= signal_day]
-        self._regime_cache[signal_day] = market_regime(benchmark)
+        self._regime_cache[signal_day] = market_regime(
+            benchmark, base_exposure_pct=self.rules['max_exposure_pct'],
+        )
         if self.rules.get('vol_target_pct'):
             self._vol_cache[signal_day] = volatility_target_scale(
                 benchmark, target_annual_vol=self.rules['vol_target_pct'],

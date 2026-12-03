@@ -62,8 +62,10 @@
       <p class="subtle">有尚未登记的银行转入或转出时，请先走新增流水对账，保留资金变动的来源。</p>
       <fieldset id="snapshot-input" disabled>
         <div class="snapshot-ocr">
-          <label>券商截图（JPG 或 PNG，选填）<input name="screenshots" type="file" accept="image/png,image/jpeg" multiple></label>
+          <label>券商截图（JPG 或 PNG，选填；也可直接 Command+V 粘贴剪贴板截图）<input name="screenshots" type="file" accept="image/png,image/jpeg" multiple></label>
           <button id="snapshot-ocr-button" type="button">识别并填入</button>
+          <button id="snapshot-inbox-button" type="button">读取桌面收件箱最新截图</button>
+          <p id="inbox-note" class="subtle" role="status"></p>
           <p id="ocr-note" class="subtle" role="status" hidden></p>
         </div>
         <div class="form-grid">

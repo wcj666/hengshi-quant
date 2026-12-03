@@ -12,7 +12,7 @@ import math
 import os
 import secrets
 import threading
-from strategy_defaults import T_V2_RECOMMENDED, V1_DEFAULTS, V2_RECOMMENDED, v2_setup_kwargs
+from strategy_defaults import MAX_CONFIGURED_EXPOSURE_PCT, T_V2_RECOMMENDED, V1_DEFAULTS, V2_RECOMMENDED, v2_setup_kwargs
 from strategy_v1 import enabled, strategy_prefs
 
 CST=ZoneInfo('Asia/Shanghai')
@@ -87,10 +87,11 @@ def settings(cfg):
 
 
 def validate_settings(body):
-    # Version 1 risk limits can be tightened, not silently relaxed beyond the design.
+    # Enforce the configured total exposure ceiling and the other design limits.
     keys = ('per_trade_risk', 'min_fees', 'max_position_pct', 'max_sector_pct',
             'max_exposure_pct', 'max_positions', 'loss_budget', 'pause_drawdown', 'reduce_drawdown')
     ranges = {key: (1, V1_DEFAULTS[key]) for key in keys}
+    ranges['max_exposure_pct'] = (1, MAX_CONFIGURED_EXPOSURE_PCT)
     ranges['min_fees'] = (V1_DEFAULTS['min_fees'], 10_000)
     out = {key: number(body.get(key, V1_DEFAULTS[key]), *ranges[key]) for key in keys}
     if out['max_positions']!=int(out['max_positions']):raise ValueError('最大持仓数必须为整数')
@@ -285,7 +286,9 @@ def _account_view(output,cfg,account,now):
                 if breadth_meta:
                     account['market_breadth']=breadth_meta
                 if raw_v1.get('regime_sizing') is True and len(bench)>=60:
-                    account['market_regime']=market_regime(bench,breadth_pct=breadth_val)
+                    account['market_regime']=market_regime(
+                        bench, breadth_pct=breadth_val, base_exposure_pct=settings(cfg)['max_exposure_pct'],
+                    )
                 if raw_v1.get('vol_target_pct'):
                     account['vol_target']=volatility_target_scale(
                         bench, target_annual_vol=float(raw_v1['vol_target_pct'])
@@ -587,6 +590,7 @@ def validate_metadata(output,cfg,code,body,fixed):
     holding=next((p for p in cfg.get('positions',[]) if str(p['code'])==code and int(p.get('quantity',0))>0),None)
     prior=cfg.get('trade_plans',{}).get(code,{})
     plan={**(prior if holding else {}),**fixed,'strategy_version':'1.0'}
+    plan.pop('stop_only',None)
     plan['legacy_exit_only']=bool(holding and body.get('legacy_exit_only',prior.get('legacy_exit_only',True)))
     sector=str(body.get('sector',prior.get('sector',(holding or {}).get('sector','')))).strip()
     # Exit protection for an existing holding must not wait for industry entry

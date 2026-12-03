@@ -376,12 +376,15 @@ class Top3UpgradesTests(unittest.TestCase):
             qdir = out / 'wechat_notification_queue'
             qdir.mkdir(parents=True)
             (out / 'market_context.json').write_text(
-                json.dumps({'auction': {'rows': [{'code': '600406', 'price': 19.2, 'usable': True}]}}),
+                json.dumps({'mode': 'live', 'generated_at': pre_now.isoformat(),
+                            'auction': {'rows': [{'code': '600406', 'price': 19.2, 'usable': True,
+                                                  'source_time': pre_now.isoformat()}]}}),
                 encoding='utf-8',
             )
             # 09:26 preopen gap dispatches once and deduplicates on repeat
-            c1 = dispatch_timed_reminders(out, cfg, {}, {}, now=pre_now)
-            c2 = dispatch_timed_reminders(out, cfg, {}, {}, now=pre_now)
+            live = {'mode': 'live', 'calendar_ok': True}
+            c1 = dispatch_timed_reminders(out, cfg, live, {}, now=pre_now)
+            c2 = dispatch_timed_reminders(out, cfg, live, {}, now=pre_now)
             self.assertEqual(c1, 1)
             self.assertEqual(c2, 0)
             self.assertEqual(len(list(qdir.glob('*.json'))), 1)
@@ -403,6 +406,61 @@ class Top3UpgradesTests(unittest.TestCase):
             r_test = client.post('/api/wechat-queue/test', headers=hdr)
             self.assertEqual(r_test.status_code, 200)
             self.assertEqual(len(list(qdir.glob('*.json'))), 3)
+
+    def test_t_minutes_failover_and_screenshot_inbox_workflow(self):
+        import requests
+        import screenshot_inbox
+        import t_quotes
+
+        # 1) t_quotes falls back to Tencent proxy when primary returns 501
+        ok_resp = unittest.mock.Mock()
+        ok_resp.raise_for_status.return_value = None
+        ok_resp.json.return_value = {'code': 0, 'data': {'sz002080': {'data': {'date': '20261203', 'data': []}, 'qt': {}}}}
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            if 'web.ifzq.gtimg.cn' in url:
+                bad = unittest.mock.Mock()
+                bad.raise_for_status.side_effect = requests.HTTPError('501')
+                return bad
+            return ok_resp
+
+        with patch.object(t_quotes.requests, 'get', side_effect=fake_get):
+            got = t_quotes._fetch_payload('002080')
+        self.assertEqual(got['code'], 0)
+        self.assertTrue(any('proxy.finance.qq.com' in u for u in calls))
+
+        # 2) screenshot_inbox scans PNG/JPG, pairs 2 screenshots, OCRs and archives
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'output'
+            inbox = root / 'inbox'
+            inbox.mkdir()
+            png_bytes = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
+            (inbox / 'ths_1.png').write_bytes(png_bytes)
+            (inbox / 'ths_2.png').write_bytes(png_bytes)
+            (inbox / 'ignore.txt').write_text('not an image', encoding='utf-8')
+
+            info = screenshot_inbox.scan_inbox(out, inbox_dir=inbox)
+            self.assertTrue(info['exists'])
+            self.assertTrue(info['has_new'])
+            self.assertEqual(len(info['files']), 2)
+            self.assertIsNotNone(info['latest_asof'])
+
+            fake_draft = {'total_assets': '50000', 'available_cash': '6000', 'positions': [], 'warnings': []}
+            with patch.object(screenshot_inbox, 'recognize_paths', return_value=dict(fake_draft)) as rec:
+                draft = screenshot_inbox.recognize_inbox(out, {}, inbox_dir=inbox)
+            self.assertEqual(len(rec.call_args.args[0]), 2)
+            self.assertEqual(draft['asof'], info['latest_asof'])
+            self.assertEqual(draft['inbox_fingerprint'], info['fingerprint'])
+
+            archived = screenshot_inbox.archive_inbox(out, info['fingerprint'], draft['inbox_files'], inbox_dir=inbox)
+            self.assertEqual(len(archived['archived']), 2)
+            self.assertTrue((inbox / '已同步' / 'ths_1.png').is_file())
+            after = screenshot_inbox.scan_inbox(out, inbox_dir=inbox)
+            self.assertFalse(after['has_new'])
+            self.assertEqual(after['files'], [])
 
 
 if __name__ == '__main__':

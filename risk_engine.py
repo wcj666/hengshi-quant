@@ -114,7 +114,9 @@ def _compute_legacy(cfg, quotes:dict[str,float]|None,fresh=False,watch_quotes=No
         pos=next((p for p in cfg.get('positions',[]) if str(p['code']).zfill(6)==code and int(p.get('quantity',0))>0),None)
         plan=make_levels(cfg,code,price=price,position=pos,asset_type=pos['type'] if pos else 'stock',price_label='当次行情快照价')
         qty=None;reward_risk=None;reason='等待有效账户和证券行情'
-        if valid and price is not None and plan and plan['valid_order']:
+        if plan and plan.get('stop_only'):
+            qty=0;reason='已有固定止损，新增仓位需先补齐计划'
+        elif valid and price is not None and plan and plan['valid_order']:
             stop=plan['stop_loss']
             reward_risk=(plan['take_profit_1']-price)/(price-stop) if price>stop else None
             if price<=stop:

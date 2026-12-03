@@ -375,10 +375,10 @@ def alert_rules(cfg,prices,universe, verified, mode):
         if px<=plan['stop_loss']:
             alerts.append({'code':code,'name':name,'type':'触及止损参考','price':px,'level':plan['stop_loss'],
                            'detail':f'快照价 {px:.3f} <= 止损参考 {plan["stop_loss"]:.3f}；请核查，非委托单'})
-        elif px>=plan['take_profit_2']:
+        elif plan['take_profit_2'] is not None and px>=plan['take_profit_2']:
             alerts.append({'code':code,'name':name,'type':'触及第二止盈参考','price':px,'level':plan['take_profit_2'],
                            'detail':f'快照价 {px:.3f} >= 第二止盈 {plan["take_profit_2"]:.3f}；应结合量价决定是否保护利润'})
-        elif px>=plan['take_profit_1']:
+        elif plan['take_profit_1'] is not None and px>=plan['take_profit_1']:
             alerts.append({'code':code,'name':name,'type':'触及第一止盈参考','price':px,'level':plan['take_profit_1'],
                            'detail':f'快照价 {px:.3f} >= 第一止盈 {plan["take_profit_1"]:.3f}；不代表必须立即卖出'})
     # 全账户预算：持仓价格必须全部得到；ETF和可转债另取快照。

@@ -90,8 +90,11 @@ function render(data) {
     const daily = cell(pct(item.daily_pct));
     daily.className = item.daily_pct > 0 ? 'gain' : item.daily_pct < 0 ? 'loss' : '';
     const exit = item.fixed_exit;
-    const levels = exit.stop_loss == null ? '' : '止损 ' + price(exit.stop_loss)
-      + ' · 目标 ' + [exit.take_profit_1, exit.take_profit_2].map(price).join(' / ');
+    const targets = [exit.take_profit_1, exit.take_profit_2].filter(value => value != null);
+    const levels = [
+      exit.stop_loss == null ? '' : '止损 ' + price(exit.stop_loss),
+      targets.length ? '目标 ' + targets.map(price).join(' / ') : '',
+    ].filter(Boolean).join(' · ');
     return tableRow(
       cell(item.name, [item.code, item.sector || '行业待补'].join(' · ')),
       cell(quantity(item.quantity), '次日预计可卖 ' + quantity(item.next_session_sellable)),

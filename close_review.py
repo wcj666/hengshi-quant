@@ -87,9 +87,10 @@ def _fixed_exit(config, row, can_plan, clock):
     code = row["code"]
     plan = config_plan(config, code)
     levels = make_levels(config, code, price=row["price"], position=row, asset_type=row["type"])
-    if not levels or not levels["fixed"] or not levels["valid_order"]:
+    if not levels or not (levels["fixed"] or levels.get("stop_only")) or not levels["valid_order"]:
         return {"status": "固定退出计划待补"}
-    result = {"status": "固定退出条件未触发" if can_plan else "收盘行情待核验",
+    waiting = "固定止损未触发" if levels.get("stop_only") else "固定退出条件未触发"
+    result = {"status": waiting if can_plan else "收盘行情待核验",
               "stop_loss": levels["stop_loss"], "take_profit_1": levels["take_profit_1"],
               "take_profit_2": levels["take_profit_2"]}
     if can_plan:

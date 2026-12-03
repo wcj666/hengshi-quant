@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, time
 from functools import partial
+from hashlib import sha256
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ from uuid import uuid4
 from app import load_config
 from market_maxims import SHANGHAI
 from opening_reduction_runtime import check_opening_reduction
+from quote_health import parse_provider_time
 from strategy_runtime import calendar_dates
 
 
@@ -46,12 +48,27 @@ def submit_desktop_notification(title, subtitle, body, *, sound=False):
         return False
 
 
-def queue_desktop_notification(output, category, title, subtitle, body):
+def notification_event_id(category, *identity):
+    """Give a logical notice the same identifier across producer retries."""
+    fields = json.dumps(identity, ensure_ascii=False, separators=(',', ':'))
+    return f'{category}:{sha256(fields.encode()).hexdigest()[:32]}'
+
+
+def queue_desktop_notification(output, category, title, subtitle, body, *, event_id=None, expires_at=None, now=None):
+    """Atomically publish one complete event and acknowledge successful publication."""
     queue = Path(output) / 'wechat_notification_queue'
     if not queue.is_dir():
-        return
+        return False
+    clock = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
     event = dict(category=category, title=title, subtitle=subtitle, body=body,
-                 submitted_at=datetime.now(SHANGHAI).isoformat())
+                 submitted_at=clock.isoformat())
+    if event_id is not None:
+        event['event_id'] = event_id
+    if expires_at is not None:
+        deadline = parse_provider_time(expires_at)
+        if deadline is None or deadline <= clock:
+            return False
+        event['expires_at'] = deadline.isoformat()
     temporary = None
     try:
         # Publish one complete file at a time. The receiver watches the queue.
@@ -60,8 +77,10 @@ def queue_desktop_notification(output, category, title, subtitle, body):
             temporary = Path(stream.name)
             json.dump(event, stream, ensure_ascii=False)
         os.replace(temporary, queue / f'{uuid4().hex}.json')
+        return True
     except OSError:
         _LOGGER.warning('Could not queue submitted desktop notification (%s)', category)
+        return False
     finally:
         if temporary is not None:
             try:
@@ -70,14 +89,23 @@ def queue_desktop_notification(output, category, title, subtitle, body):
                 _LOGGER.warning('Could not clean up desktop notification staging file')
 
 
-def send_desktop(match, *, sound=False, queue_output=None):
+def _queue_match(output, category, title, subtitle, body, match):
+    clock = datetime.now(SHANGHAI)
+    event_id = None
+    if match.get('subject') and match.get('id') is not None:
+        event_id = notification_event_id(category, clock.date().isoformat(), match['subject'], match['id'])
+    return queue_desktop_notification(output, category, title, subtitle, body, event_id=event_id,
+                                     expires_at=match.get('expires_at'), now=clock)
+
+
+def send_desktop(match, *, sound=False, queue_output=None, queue_category='market-maxims'):
     title = f"衡势 · 大A祖训 · {match['label']}"
     subtitle = f"{match['scope']} · {match['moment']}"
     action = match.get('action')
     body = f"怎么办：{action}\n{match['evidence']}" if action else match['evidence']
     submitted = submit_desktop_notification(title, subtitle, body, sound=sound)
     if submitted is True and queue_output is not None:
-        queue_desktop_notification(queue_output, 'market-maxims', title, subtitle, body)
+        _queue_match(queue_output, queue_category, title, subtitle, body, match)
     return submitted
 
 
@@ -88,13 +116,13 @@ def _send_opening_reduction(match, *, sound=False, queue_output=None):
     if submitted is False:
         return send_desktop({**match, 'label': '开盘减仓 · ' + match['label'],
                              'evidence': match['evidence'] + '\n详情 ' + match['url']},
-                            sound=sound, queue_output=queue_output)
+                            sound=sound, queue_output=queue_output, queue_category='opening-reduction')
     if submitted is True and queue_output is not None:
         title = f"衡势 · 开盘减仓 · {match['label']}"
         subtitle = f"{match['scope']} · {match['moment']}"
         action = match.get('action')
         body = f"怎么办：{action}\n{match['evidence']}" if action else match['evidence']
-        queue_desktop_notification(queue_output, 'opening-reduction', title, subtitle, body)
+        _queue_match(queue_output, 'opening-reduction', title, subtitle, body, match)
     return submitted
 
 

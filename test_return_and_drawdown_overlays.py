@@ -38,9 +38,11 @@ class ReturnAndDrawdownOverlayTests(unittest.TestCase):
         bull = _make_daily([100 + i * 0.5 for i in range(80)])
         self.assertEqual(market_regime(bull)['regime'], 'strong_bull')
         self.assertEqual(market_regime(bull, breadth_pct=60.0)['exposure_cap_pct'], 60.0)
+        self.assertEqual(market_regime(bull, breadth_pct=60.0, base_exposure_pct=80.0)['exposure_cap_pct'], 80.0)
         # Weak breadth downgrades strong_bull to weak_rebound
         self.assertEqual(market_regime(bull, breadth_pct=35.0)['regime'], 'weak_rebound')
         self.assertEqual(market_regime(bull, breadth_pct=35.0)['exposure_cap_pct'], 30.0)
+        self.assertEqual(market_regime(bull, breadth_pct=35.0, base_exposure_pct=80.0)['exposure_cap_pct'], 40.0)
         # Weak rebound: long decline then short rebound (close > MA20 rising, but MA20 <= MA60)
         rebound_prices = [140 - i * 0.6 for i in range(60)] + [104 + i * 0.8 for i in range(20)]
         rebound = _make_daily(rebound_prices)
@@ -50,6 +52,7 @@ class ReturnAndDrawdownOverlayTests(unittest.TestCase):
         bear = _make_daily([140 - i * 0.5 for i in range(80)])
         self.assertEqual(market_regime(bear)['regime'], 'bear_defensive')
         self.assertEqual(market_regime(bear)['risk_multiplier'], 0.0)
+        self.assertEqual(market_regime(bear, base_exposure_pct=80.0)['exposure_cap_pct'], 0.0)
 
     def test_drawdown_scale_and_correlation_guard_tighten_sizing(self):
         from v1_execution import normalize_execution_costs

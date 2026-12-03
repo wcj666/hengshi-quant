@@ -7,7 +7,7 @@ from portfolio_risk_overlay import (
     combine_risk_scaling, cppi_drawdown_scale, drawdown_scale,
     dynamic_fee_reserve, progressive_exposure_scale, resolve_dynamic_limits,
 )
-from strategy_defaults import V1_DEFAULTS
+from strategy_defaults import MAX_CONFIGURED_EXPOSURE_PCT, V1_DEFAULTS
 from v1_execution import entry_economics, execution_fee
 
 
@@ -25,14 +25,15 @@ def _finite(value, minimum=None):
 
 
 def strategy_prefs(cfg):
-    """V1 ceilings cannot be relaxed through legacy percentage settings."""
+    """Read explicit strategy settings within their supported limits."""
     raw=cfg.get('strategy_v1',{})
     raw=raw if isinstance(raw,dict) else {}
     effective = dict(V1_DEFAULTS)
     for key, default in V1_DEFAULTS.items():
         value = _finite(raw.get(key), 0)
         if value is not None:
-            effective[key] = max(value, default) if key in ('min_fees', 'min_reward_risk') else min(value, default)
+            ceiling = MAX_CONFIGURED_EXPOSURE_PCT if key == 'max_exposure_pct' else default
+            effective[key] = max(value, default) if key in ('min_fees', 'min_reward_risk') else min(value, ceiling)
     # Legacy and canonical names sometimes coexist in imported configurations.
     # A conflict must not enlarge the usable budget or reduce the fee reserve.
     fee = _finite(raw.get('fee_reserve'), 0)
@@ -146,7 +147,8 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         plan=config_plan(cfg,code);sector=_sector(plan,position)
         price=num(quotes.get(code)) if fresh else None
         levels=make_levels(cfg,code,price=price,position=position,asset_type=kind)
-        fixed_stop=levels['stop_loss'] if levels and levels.get('valid_order') and levels.get('fixed') else None
+        fixed_stop=(levels['stop_loss'] if levels and levels.get('valid_order')
+                    and (levels.get('fixed') or levels.get('stop_only')) else None)
         if fixed_stop is None:unknown_stops.append(code)
         if not sector:unknown_sectors.append(code)
         value=price*quantity if price is not None else None

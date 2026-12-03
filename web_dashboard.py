@@ -244,6 +244,31 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
     def api_version():
         return jsonify(release)
 
+    @app.route('/quote-source')
+    def quote_source_page():
+        from ths_reference import ReferenceError, load_key
+
+        try:
+            status = '已保存同花顺 API Key。' if load_key() else '等待配置同花顺 API Key。'
+        except (OSError, ReferenceError):
+            status = '无法读取本机同花顺 API Key，请重新配置。'
+        return render_template('quote_source.html', csrf=CSRF, status=status)
+
+    @app.route('/api/quote-source/tonghuashun', methods=['PUT', 'DELETE'])
+    def configure_tonghuashun():
+        from ths_reference import remove_key, save_key
+
+        try:
+            if request.method == 'DELETE':
+                remove_key()
+                return jsonify(ok=True, message='已移除本机同花顺 API Key。')
+            body = request.get_json(silent=True)
+            key = body.get('api_key') if isinstance(body, dict) else None
+            save_key(key)
+        except OSError:
+            return jsonify(error='无法更新本机同花顺 API Key。'), 503
+        return jsonify(ok=True, message='同花顺取数验证通过。盘中持仓页将在下一轮更新参考价。')
+
     @app.route('/trade-reconcile')
     def trade_reconcile_page():
         return render_template('trade_reconcile.html', csrf=CSRF)
@@ -288,6 +313,28 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         with WRITE_LOCK:
             cfg = config()
         return jsonify(recognize(request.files.getlist('screenshots'), cfg, output))
+
+    @app.route('/api/broker-snapshot/inbox')
+    def broker_screenshot_inbox_status():
+        from screenshot_inbox import scan_inbox
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(scan_inbox(output, cfg))
+
+    @app.route('/api/broker-snapshot/inbox/ocr', methods=['POST'])
+    def broker_screenshot_inbox_ocr():
+        from screenshot_inbox import recognize_inbox
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(recognize_inbox(output, cfg))
+
+    @app.route('/api/broker-snapshot/inbox/archive', methods=['POST'])
+    def broker_screenshot_inbox_archive():
+        from screenshot_inbox import archive_inbox
+        body = request.get_json(silent=True) or {}
+        with WRITE_LOCK:
+            cfg = config()
+        return jsonify(archive_inbox(output, body.get('fingerprint'), body.get('files'), cfg=cfg))
 
     @app.route('/api/trade-reconcile/preview', methods=['POST'])
     def preview_broker_trades():
@@ -613,11 +660,13 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         visible_cfg={k:v for k,v in cfg.items() if k not in private_history}
         from data_source_failover import HISTORY_FAILOVER
         from market_breadth import load_breadth
+        from sector_fund_flow import load_saved_snapshot, public_snapshot
         result={'config':visible_cfg,'account_revision':revision,'watchlist':watches,'risk':risk,'meta':metadata,
                 'exit_suggestions':exit_suggestions(cfg),
                 'display_snapshot':load_display_snapshot(output/'last_account_snapshot.json',cfg),
                 'broker_snapshot':latest_broker_snapshot(output,cfg),
                 'market_breadth':load_breadth(output),
+                'sector_fund_flow':public_snapshot(load_saved_snapshot(output), output, cfg),
                 'data_sources':HISTORY_FAILOVER.health_snapshot(),
                 'fresh':fresh,'fresh_reason':reason,'minutes_old':round(minutes_old,1) if minutes_old is not None else None,
                 'scan_ok':scan_ok,'scan_failure':metadata.get('failure'),
@@ -642,6 +691,33 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             return jsonify(valid=False, label='尚未采集全市场宽度，运行一次联网盘后扫描后生成。')
         return jsonify(data)
 
+    @app.route('/api/sector-fund-flow')
+    def sector_fund_flow_api():
+        from sector_fund_flow import load_saved_snapshot, public_snapshot, refresh_sector_fund_flow
+        with WRITE_LOCK:
+            cfg = config()
+        if request.args.get('cached') in ('1', 'true'):
+            saved = load_saved_snapshot(output)
+            if saved:
+                return jsonify(public_snapshot(saved, output, cfg))
+        force = request.args.get('refresh') in ('1', 'true')
+        snap = refresh_sector_fund_flow(output, cfg, force=force)
+        return jsonify(public_snapshot(snap, output, cfg))
+
+    @app.route('/api/sector-fund-flow/alerts', methods=['PUT'])
+    def sector_fund_flow_alerts_api():
+        from sector_fund_flow import normalize_alert_settings
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError('请提供有效的板块资金提醒参数')
+        with WRITE_LOCK:
+            cfg = config()
+            merged = {**(cfg.get('sector_flow_alerts') or {}), **body}
+            normalized = normalize_alert_settings(merged)
+            cfg['sector_flow_alerts'] = normalized
+            save_config(cfg)
+        return jsonify(ok=True, alert_settings=normalized, message='板块实时资金流微信提醒阈值已保存。')
+
     @app.route('/api/v1-screen')
     def v1_screen_api():
         from v1_screen import build_screen
@@ -665,6 +741,33 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             if any(cfg.get('trade_plans', {}).get(row.get('股票代码')) for row in records):
                 state = intraday_state().get_json()
         return jsonify(build_screen(cfg, meta, records, state, expected_day=expected, now=clock, running=running))
+
+    @app.route('/api/after-close-picks')
+    def after_close_picks_api():
+        from after_close_picks import build_after_close_picks
+
+        with WRITE_LOCK:
+            cfg = config()
+        clock = datetime.now(strategy.CST)
+        expected_day = strategy.latest_completed_day(output, clock)
+        calendar = strategy.calendar_dates(output, clock)
+        meta_path = output/'run_meta.json'
+        meta = strategy.read(meta_path)
+        meta = meta if isinstance(meta, dict) else {}
+        running = scan_job_state()['running']
+        records = []
+        if (not running and expected_day and meta.get('mode') == 'live'
+                and meta.get('scan_ok') is True and meta.get('verified_asof') == expected_day):
+            records = safe_csv(output/'verified_top.csv', 6500)
+            running = scan_job_state()['running'] or strategy.read(meta_path) != meta
+        result = build_after_close_picks(cfg, meta, records, expected_day=expected_day,
+                                         calendar=calendar, now=clock, running=running)
+        account = strategy.get_account(output, cfg, clock)
+        if account.get('needs_reconcile'):
+            result['account_message'] = '账户与成交、资金流水待对账。补齐后再核验新增额度。'
+        elif account.get('paused'):
+            result['account_message'] = '账户处于暂停新增状态。'
+        return jsonify(result)
 
     @app.route('/api/intraday')
     def intraday_state():
@@ -737,6 +840,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         if state['stale']:
             state['trade_signals']=[]
             state['new_trade_signals']=[]
+            state.pop('ths_reference', None)
             if not state.get('config_mismatch') and not state['status'].startswith('无法验证'):
                 state['status']='监控数据已过期；请检查后台进程、网络或电脑休眠'
         return jsonify(state)
@@ -1027,7 +1131,8 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         payload['validation_note']='软件运行测试不等于策略盈利验证；实际成交、样本外回测与费用证据不足时，策略保持待验证。'
         from reminder_policy import summary
         payload['validation_policy'] = summary(output, cfg)
-        payload['wechat_queue'] = queue_status(output)
+        from wechat_delivery_status import delivery_status
+        payload['wechat_queue'] = {**queue_status(output), 'delivery': delivery_status()}
         return jsonify(payload)
 
     desktop_test_at = None
@@ -1036,7 +1141,8 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
     @app.route('/api/wechat-queue/status')
     def wechat_queue_status_api():
         from wechat_queue import queue_status
-        return jsonify(queue_status(output))
+        from wechat_delivery_status import delivery_status
+        return jsonify(**queue_status(output), delivery=delivery_status())
 
     @app.route('/api/wechat-queue/test', methods=['POST'])
     def wechat_queue_test_api():
@@ -1437,6 +1543,58 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             cfg['risk_settings']=v
             save_config(cfg)
         return jsonify(ok=True,message='规则已保存；重新扫描后才会给出当前买入数量')
+
+    @app.route('/api/trade-plan/protective-stops', methods=['PUT'])
+    def save_protective_stops():
+        body = request.get_json(silent=True)
+        rows = body.get('stops') if isinstance(body, dict) else None
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+            raise ValueError('请提交一至一百条持仓止损')
+        with WRITE_LOCK:
+            cfg = config()
+            revision = body.get('account_revision')
+            if revision is not None and revision != json_hash(cfg):
+                return jsonify(error='持仓台账已变更，请刷新后重新核对止损'), 409
+            if not strategy.enabled(cfg):
+                raise ValueError('请先启用固定退出计划策略')
+            held = {code_str(p['code']): p for p in cfg.get('positions', []) if p['quantity'] > 0}
+            plans = cfg.setdefault('trade_plans', {})
+            updates = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError('请按证券代码和止损价格提交')
+                code = str(row.get('code', '')).strip()
+                if code not in held or code in updates:
+                    raise ValueError('仅可设置当前持仓，证券代码不能重复')
+                raw_stop = row.get('stop_loss')
+                if raw_stop is None or isinstance(raw_stop, bool):
+                    raise ValueError('请输入有效的止损价格')
+                stop = clean_number(raw_stop, .001, 1e6)
+                precision = 2 if held[code].get('type', 'stock') == 'stock' else 3
+                if stop != round(stop, precision):
+                    raise ValueError(f'{code} 止损价最多保留 {precision} 位小数')
+                prior = plans.get(code) or {}
+                if prior and prior.get('stop_only') is not True:
+                    raise ValueError(f'{code} 已有固定计划，请在原计划中管理止损')
+                if prior and stop < float(prior['stop_loss']):
+                    raise ValueError(f'{code} 的固定止损只允许上移')
+                updates[code] = {**prior, 'stop_loss': stop,
+                                 'initial_stop_loss': prior.get('initial_stop_loss', stop),
+                                 'stop_only': True, 'legacy_exit_only': True,
+                                 'setup_verified': False, 'strategy_version': '1.0'}
+            changes = [code for code in updates if plans.get(code) != updates[code]]
+            if changes:
+                with strategy.locked(output):
+                    journal = output / 'strategy_plan_revisions.json'
+                    revisions = strategy.read(journal, [])
+                    timestamp = datetime.now(strategy.CST).isoformat()
+                    revisions.extend({'code': code, 'at': timestamp, 'before': plans.get(code),
+                                      'after': updates[code], 'source': '设置固定止损'}
+                                     for code in changes)
+                    strategy.write(journal, revisions)
+                plans.update(updates)
+                save_config(cfg)
+        return jsonify(ok=True, plans=updates, message='固定止损提醒已保存。')
 
     @app.route('/api/trade-plan',methods=['PUT'])
     def update_trade_plan():

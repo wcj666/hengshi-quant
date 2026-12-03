@@ -196,6 +196,56 @@ function drawCloseoutBanner(items, preopen = []) {
   banner.innerHTML = parts.join('');
 }
 
+function drawWechatDelivery(queue) {
+  const summary = node('action-wechat-status');
+  if (!summary || !queue) return;
+  const delivery = queue.delivery || {};
+  const counts = delivery.counts || {};
+  if (queue.ready) {
+    summary.textContent = '本地队列待处理 ' + (queue.pending_count || 0) + ' 条。今日记录 ' + (delivery.total || 0) +
+      ' 条，微信已受理 ' + (counts.accepted || 0) + '，拒收 ' + (counts.rejected || 0) +
+      '，过期 ' + (counts.expired || 0) + '，结果未确认 ' + (counts.unconfirmed || 0) + '。手机收信需在微信核对。';
+  } else {
+    summary.textContent = '本机微信通知队列未就绪。';
+  }
+  const details = node('action-wechat-details');
+  const container = node('action-wechat-history');
+  if (!details || !container) return;
+  const rows = delivery.recent || [];
+  details.hidden = rows.length === 0;
+  const states = {
+    queued: '已入队', preparing: '准备复盘', sending: '正在发送', accepted: '微信已受理',
+    rejected: '微信拒收', expired: '已过期', unconfirmed: '结果未确认', disabled: '通道未启用',
+    invalid: '条目无效', pending_calendar: '待核验交易日', pending_data: '待核验收盘数据',
+    pending_binding: '等待微信绑定', skipped: '已跳过', transport_unavailable: '网关暂不可用', recipient_changed: '微信绑定已变更',
+  };
+  const categories = {
+    'market-maxims': '大A祖训', 'market-activity': '大盘异动', 'opening-reduction': '开盘减仓',
+    'trade-stop': '止损或风控', 'trade-trailing': '跟踪止盈', 'trade-breakeven': '浮盈保护',
+    'trade-tp': '止盈', 'trade-near': '关键价提醒', 'trade-t': '做 T', 'trade-entry': '买入条件复核',
+    'trade-alert': '交易提醒', 'trade-preopen': '竞价预案', 'trade-closeout': '尾盘清单',
+    'trade-test': '联通测试', 'close-summary': '收盘复盘',
+  };
+  const reasons = {
+    wechat_prepare_failed: '微信返回 ret=-2', gateway_timeout: '网关等待超时',
+    gateway_unreachable: '网关连接失败', interrupted_after_claim: '发送过程曾中断',
+    expired_before_send: '发送前失效', expired_before_retry: '补发前失效',
+    invalid_event: '通知格式无效', binding_disabled: '微信通道不可用', binding_changed: '收件人设置发生变化',
+    calendar_missing: '缺少交易日历', calendar_unverified: '交易日历未核验',
+    calendar_out_of_range: '交易日历未覆盖当天', preparation_timeout: '生成复盘超时',
+    binding_unavailable: '微信绑定待恢复',
+  };
+  const html = rows.map(row => {
+    const grouping = row.batch_size > 1 ? ' · 合并 ' + row.batch_size + ' 条' : '';
+    const reason = reasons[row.error] || '';
+    return '<tr><td>' + esc(row.updated_at?.slice(11, 19)) + '</td><td>' +
+      esc((categories[row.category] || row.category) + grouping) + '</td><td>' +
+      esc(states[row.status] || row.status) + '</td><td>' + esc(row.attempts ?? '—') +
+      '</td><td>' + esc(reason || '—') + '</td></tr>';
+  }).join('');
+  container.innerHTML = rows.length ? '<table><thead><tr><th>更新时间</th><th>通知类别</th><th>发送状态</th><th>尝试次数</th><th>说明</th></tr></thead><tbody>' + html + '</tbody></table>' : '';
+}
+
 function drawCards(data) {
   if (!node('action-cards')) return;
   node('action-status').textContent = (data.valid ? '盘中行情已核验' : data.pause_reason || '暂停实时提醒') +
@@ -204,13 +254,7 @@ function drawCards(data) {
     '总仓规则对应现金至少 ' + amount(data.cash_floor) + '。') + data.note;
   node('action-validation').textContent = [data.validation_note, data.validation_policy?.reason].filter(Boolean).join('。');
   node('action-desktop-status').textContent = [data.desktop_status, desktopTest].filter(Boolean).join('。');
-  const wqNode = node('action-wechat-status');
-  if (wqNode && data.wechat_queue) {
-    const wq = data.wechat_queue;
-    wqNode.textContent = wq.ready
-      ? `本地微信队列目录已就绪（今日入队 ${wq.today_enqueued || 0} 条 · 待处理 ${wq.pending_count || 0} 条）。实际送达待核验；接收器须支持 trade-*、opening-reduction 等提醒类别。`
-      : '未检测到本地微信机器人队列目录（output/wechat_notification_queue）；请配置兼容的微信接收器后测试送达。';
-  }
+  drawWechatDelivery(data.wechat_queue);
   if (!loadedPrefs && !preferencesDirty) {
     node('execution-mode').value = data.preferences.mode;
     node('native-sound').checked = data.preferences.native_sound;

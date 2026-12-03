@@ -2,6 +2,7 @@
 
 V1_VERSION = '1.0'
 V1_EXIT_MODE = 'price_first'
+MAX_CONFIGURED_EXPOSURE_PCT = 80.0
 V1_DEFAULTS = {
     'per_trade_risk': 150.0,
     'min_fees': 20.0,

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import pandas as pd
+from strategy_defaults import V1_DEFAULTS
 
 
 def _finite(value):
@@ -17,13 +18,13 @@ def _finite(value):
         return None
 
 
-def market_regime(benchmark_frame, *, breadth_pct=None):
+def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEFAULTS['max_exposure_pct']):
     """Classify market environment into strong_bull / weak_rebound / bear_defensive.
 
     Uses completed benchmark daily bars only:
       - bear_defensive: close <= MA20 or MA20 not rising vs 5 sessions ago -> 0x risk / 0% exposure
       - weak_rebound:   close > MA20 & MA20 rising, but MA20 <= MA60 or breadth < 45% -> 0.5x risk / 30% exposure
-      - strong_bull:    close > MA20 > MA60 & MA20 rising & healthy breadth -> 1.0x risk / 60% exposure
+      - strong_bull:    close > MA20 > MA60 & MA20 rising & healthy breadth -> 1.0x risk / configured exposure
     """
     result = {
         'regime': 'unknown',
@@ -53,13 +54,16 @@ def market_regime(benchmark_frame, *, breadth_pct=None):
                       risk_multiplier=0.0, exposure_cap_pct=0.0)
         return result
     weak_breadth = breadth is not None and breadth < 45.0
+    base_exp = _finite(base_exposure_pct)
+    base_exp = V1_DEFAULTS['max_exposure_pct'] if base_exp is None or base_exp <= 0 else round(base_exp, 2)
     if ma20 <= ma60 or weak_breadth:
+        weak_cap = round(base_exp * 0.5, 2)
         reason = '市场宽度偏弱' if weak_breadth else 'MA20仍在MA60下方'
-        result.update(regime='weak_rebound', label=f'弱反弹/震荡（{reason}，仓位上限30%、单笔风险缩至60%）',
-                      risk_multiplier=0.6, exposure_cap_pct=30.0)
+        result.update(regime='weak_rebound', label=f'弱反弹/震荡（{reason}，仓位上限{weak_cap:g}%、单笔风险缩至60%）',
+                      risk_multiplier=0.6, exposure_cap_pct=weak_cap)
         return result
     result.update(regime='strong_bull', label='强多头（指数站稳MA20>MA60且上升，按标准上限）',
-                  risk_multiplier=1.0, exposure_cap_pct=60.0)
+                  risk_multiplier=1.0, exposure_cap_pct=base_exp)
     return result
 
 
@@ -85,13 +89,14 @@ def drawdown_scale(drawdown, consecutive_losses, settings, *, enabled=False,
         return {'tier': 'normal', 'risk_multiplier': 1.0, 'exposure_cap_pct': base_exp, 'reason': None}
     threshold = min(pause_dd, budget * scale_start_ratio)
     if dd >= threshold or losses >= loss_streak_trigger:
+        scaled_cap = round(base_exp * (2.0 / 3.0), 2)
         reason = (f'回撤达到 {dd:.0f} 元（≥{threshold:.0f} 元降速线）'
                   if dd >= threshold else f'已连续亏损 {losses} 笔，触发降速保护')
         return {
             'tier': 'scaled_down',
             'risk_multiplier': 0.6,
-            'exposure_cap_pct': min(base_exp, 40.0),
-            'reason': f'{reason}：单笔风险缩至60%，总仓上限收紧至 {min(base_exp, 40.0):g}%',
+            'exposure_cap_pct': scaled_cap,
+            'reason': f'{reason}：单笔风险缩至60%，总仓上限收紧至 {scaled_cap:g}%',
         }
     return {'tier': 'normal', 'risk_multiplier': 1.0, 'exposure_cap_pct': base_exp, 'reason': None}
 

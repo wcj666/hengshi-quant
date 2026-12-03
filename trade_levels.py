@@ -46,6 +46,20 @@ def make_levels(cfg, code, *, price=None, position=None, asset_type='stock', pri
     """
     code=str(code).zfill(6)
     p=config_plan(cfg, code)
+    if p.get('stop_only') is True:
+        stop=num(p.get('stop_loss'))
+        if not position or not num(position.get('quantity')) or stop is None:
+            return None
+        initial_stop=num(p.get('initial_stop_loss')) or stop
+        return {
+            'code':code,'reference':None,'reference_source':'无建仓参考',
+            'stop_loss':stop,'take_profit_1':None,'take_profit_2':None,
+            'stop_source':'手动设置','tp1_source':'未设置','tp2_source':'未设置',
+            'manual':True,'fixed':False,'valid_order':True,'stop_only':True,
+            'initial_stop_loss':initial_stop,'raised_stop':stop>initial_stop,
+            'current_price':num(price),
+            'disclaimer':'仅为提醒价位；跳空、停牌和涨跌停可能无法按价成交。',
+        }
     # V1 only budgets against a complete, explicitly fixed plan. In particular,
     # a legacy holding's cost less a percentage is not its structural stop.
     v1=cfg.get('strategy_v1',{})

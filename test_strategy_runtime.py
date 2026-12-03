@@ -89,6 +89,8 @@ class RuntimeTests(unittest.TestCase):
     def test_settings_cannot_increase_design_caps(self):
         with self.assertRaises(ValueError):runtime.validate_settings({'per_trade_risk':300})
         self.assertEqual(runtime.validate_settings({})['min_fees'],20)
+        self.assertEqual(runtime.validate_settings({})['max_exposure_pct'],60)
+        with self.assertRaises(ValueError):runtime.validate_settings({'max_exposure_pct':80.1})
     def test_complete_daily_cache_does_not_refetch_slow_upstream(self):
         today=str(self.now.date());yesterday=str((self.now-timedelta(days=1)).date())
         future=str((self.now+timedelta(days=7)).date())
@@ -123,6 +125,9 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(client.get('/api/strategy',headers=headers).status_code,200)
         r=client.put('/api/strategy/settings',headers=headers,json={'fee_reserve':25,'account_risk_budget':900})
         self.assertEqual(r.status_code,200,r.json)
+        r=client.put('/api/strategy/settings',headers=headers,json={'max_exposure_pct':80})
+        self.assertEqual(r.status_code,200,r.json)
+        self.assertEqual(client.get('/api/strategy',headers=headers).json['settings']['max_exposure_pct'],80)
         self.assertEqual(client.delete('/api/trade-plan/'+self.cfg['positions'][0]['code'],headers=headers).status_code,400)
         cfg=json.loads((Path(self.tmp.name)/'config.json').read_text());self.assertEqual(cfg['strategy_v1']['min_fees'],25)
         self.assertEqual(cfg['strategy_v1']['loss_budget'],900);self.assertEqual(cfg['baseline_equity'],self.cfg['baseline_equity'])
@@ -135,6 +140,41 @@ class RuntimeTests(unittest.TestCase):
         risk=compute(cfg,prices,fresh=True,strategy_account=runtime.get_account(self.out,cfg))
         self.assertTrue(risk['valid']);self.assertIsNotNone(risk['equity']);self.assertIsNone(risk['existing_planned_stress'])
         self.assertEqual(risk['available_new_risk'],0)
+
+    def test_batch_protective_stop_is_atomic_and_used_by_alerts(self):
+        from close_review import _fixed_exit
+        from intraday_monitor import evaluate
+        from trade_levels import make_levels
+
+        pos = self.cfg['positions'][0]
+        code = pos['code']
+        self.cfg.update(positions=[pos], watchlist=[], alert_levels=[])
+        path = Path(self.tmp.name) / 'config.json'
+        path.write_text(json.dumps(self.cfg))
+        client = create_app(path.parent).test_client()
+        headers = {'Host': 'localhost', 'X-CSRF-Token': CSRF}
+        url = '/api/trade-plan/protective-stops'
+        stops = [{'code': code, 'stop_loss': 80}]
+        bad = stops + [{'code': '600000', 'stop_loss': 10}]
+        self.assertEqual(client.put(url, headers=headers, json={'stops': bad}).status_code, 400)
+        self.assertEqual(json.loads(path.read_text())['trade_plans'], {})
+        response = client.put(url, headers=headers, json={'stops': stops})
+        self.assertEqual(response.status_code, 200, response.json)
+        cfg = json.loads(path.read_text())
+        self.assertEqual(cfg['trade_plans'][code]['stop_loss'], 80)
+        self.assertNotIn('take_profit_1', cfg['trade_plans'][code])
+        self.assertIsNone(make_levels(cfg, code, price=81))
+        above, above_events, risk = evaluate(cfg, {('stock', code): (81,)})
+        self.assertIsNone(above[code]['take_profit_2'])
+        self.assertFalse(any(event['code'] == code for event in above_events))
+        self.assertEqual(risk['strategy']['unknown_stops'], [])
+        self.assertEqual(risk['existing_planned_stress'], pos['quantity'] + risk['settings']['fee_reserve'])
+        _, events, risk = evaluate(cfg, {('stock', code): (80,)})
+        self.assertTrue(any(event['code'] == code and event['kind'] == '触及止损参考' for event in events))
+        self.assertEqual(risk['stop_breaches'], [code])
+        review = _fixed_exit(cfg, {**pos, 'price': 80}, True, self.now)
+        self.assertEqual(review['trigger'], 'stop')
+        self.assertIsNone(review['take_profit_1'])
 
     def test_frozen_cash_change_triggers_reconcile_without_polluting_hwm(self):
         runtime.observe(self.out, self.cfg, 60000, verified=True)

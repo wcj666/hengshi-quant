@@ -240,10 +240,36 @@ byId('snapshot-template').addEventListener('click', () => {
   editVersion += 1;
 });
 
-byId('snapshot-ocr-button').addEventListener('click', async () => {
+let pendingInbox = null;
+
+function applyOcrResult(result, version, note) {
+  if (version !== editVersion) {
+    note.textContent = '表单已修改，识别结果未填入。';
+    return;
+  }
+  for (const key of snapshotFields) {
+    if (result[key] == null || result[key] === '') continue;
+    fields['snapshot_' + key].value = key === 'asof' ? String(result[key]).trim().replace(' ', 'T').slice(0, 19) : result[key];
+  }
+  if (!fields.snapshot_asof.value) {
+    fields.snapshot_asof.value = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).format(new Date()).replace(' ', 'T');
+  }
+  if (result.positions?.length) {
+    fields.holdings_table.value = snapshotTable(result.positions);
+    fields.empty_positions.checked = false;
+  }
+  fields.snapshot_complete.checked = false;
+  pendingInbox = result.inbox_fingerprint ? { fingerprint: result.inbox_fingerprint, files: result.inbox_files || [] } : null;
+  note.textContent = ['已填入能够识别的字段，请对照原截图核对并补充。', ...(result.warnings ?? [])].join(' ');
+  editVersion += 1;
+}
+
+async function runOcrFiles(files) {
   const button = byId('snapshot-ocr-button');
   const note = byId('ocr-note');
-  const files = [...fields.screenshots.files];
   if (files.length < 1 || files.length > 2) {
     note.textContent = '请选择一张或两张券商截图。';
     note.hidden = false;
@@ -258,26 +284,67 @@ byId('snapshot-ocr-button').addEventListener('click', async () => {
   invalidate();
   try {
     const result = await api('/api/broker-snapshot/ocr', body);
-    if (version !== editVersion) {
-      note.textContent = '表单已修改，识别结果未填入。';
-      return;
-    }
-    for (const key of snapshotFields) {
-      if (result[key] == null || result[key] === '') continue;
-      fields['snapshot_' + key].value = key === 'asof' ? String(result[key]).trim().replace(' ', 'T').slice(0, 19) : result[key];
-    }
-    if (result.positions?.length) {
-      fields.holdings_table.value = snapshotTable(result.positions);
-      fields.empty_positions.checked = false;
-    }
-    fields.snapshot_complete.checked = false;
-    note.textContent = ['已填入能够识别的字段，请对照原截图核对并补充。', ...(result.warnings ?? [])].join(' ');
-    editVersion += 1;
+    applyOcrResult(result, version, note);
   } catch (error) {
     note.textContent = error.message + ' 可以在下方直接填写或粘贴。';
   } finally {
     button.disabled = fields.screenshots.files.length === 0;
   }
+}
+
+async function refreshInbox() {
+  const inboxNote = byId('inbox-note');
+  const inboxBtn = byId('snapshot-inbox-button');
+  if (!inboxNote || !inboxBtn) return;
+  try {
+    const info = await api('/api/broker-snapshot/inbox');
+    const names = (info.files || []).map(f => f.name).join('、');
+    if (info.has_new && info.files?.length) {
+      inboxNote.textContent = `检测到桌面收件箱有 ${info.files.length} 张新截图（${names}），点击「读取桌面收件箱最新截图」即可一键识别填入！`;
+      inboxBtn.disabled = false;
+    } else if (info.files?.length) {
+      inboxNote.textContent = `桌面收件箱（${info.folder}）最新截图 ${names} 已识别过，可再次点击重新读取。`;
+      inboxBtn.disabled = false;
+    } else {
+      inboxNote.textContent = `把同花顺持仓截图拖入桌面「衡势持仓截图」文件夹（或在此页直接按 Command+V 粘贴截图），即可一键识别同步。`;
+      inboxBtn.disabled = true;
+    }
+  } catch {
+    inboxNote.textContent = '收件箱暂不可读；可直接上传或按 Command+V 粘贴截图。';
+  }
+}
+
+byId('snapshot-ocr-button').addEventListener('click', () => runOcrFiles([...fields.screenshots.files]));
+
+byId('snapshot-inbox-button')?.addEventListener('click', async () => {
+  const btn = byId('snapshot-inbox-button');
+  const note = byId('ocr-note');
+  const version = editVersion;
+  btn.disabled = true;
+  note.hidden = false;
+  note.textContent = '正在读取桌面「衡势持仓截图」收件箱并识别…';
+  invalidate();
+  try {
+    const result = await api('/api/broker-snapshot/inbox/ocr', {});
+    applyOcrResult(result, version, note);
+  } catch (error) {
+    note.textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.addEventListener('paste', event => {
+  if (fields.mode.value !== 'snapshot') return;
+  const items = [...(event.clipboardData?.items || [])];
+  const images = items
+    .filter(item => item.kind === 'file' && /^image\/(png|jpeg)$/.test(item.type))
+    .map(item => item.getAsFile())
+    .filter(Boolean)
+    .slice(0, 2);
+  if (!images.length) return;
+  event.preventDefault();
+  runOcrFiles(images);
 });
 
 form.addEventListener('input', () => { invalidate(); editVersion += 1; });
@@ -359,6 +426,11 @@ byId('confirm').addEventListener('click', async () => {
     if (workflow === 'broker-snapshot') {
       fields.screenshots.value = '';
       byId('ocr-note').hidden = true;
+      if (pendingInbox) {
+        const toArchive = pendingInbox;
+        pendingInbox = null;
+        api('/api/broker-snapshot/inbox/archive', toArchive).then(() => refreshInbox()).catch(() => {});
+      }
     }
     await refresh(result.message);
   } catch (error) {
@@ -378,6 +450,9 @@ const requestedMode = query.get('mode') || (window.location.hash === '#broker-sy
 if (!alertId && ['snapshot', 'archive'].includes(requestedMode)) fields.mode.value = requestedMode;
 updateMode();
 refresh().catch(error => status(error.message, true));
+refreshInbox();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshInbox(); });
+setInterval(() => { if (!document.hidden && fields.mode.value === 'snapshot') refreshInbox(); }, 10000);
 if (alertId) {
   api('/api/alert-journal').then(data => {
     const alert = data.rows.find(row => row.id === alertId);

@@ -55,7 +55,8 @@ def _analyze_swing_v1(hist, cfg, code, *, position=None, quote=None, snapshot=No
                          'current': quote.get('price') if fresh else None,
                          'stop': levels.get('stop_loss'), 'target1': levels.get('take_profit_1'),
                          'target2': levels.get('take_profit_2'), 'trigger': levels.get('trigger_price'),
-                         'entry_cap': levels.get('entry_price'), 'source': 'V1固定结构计划' if plan else 'V1完整日K研究草案',
+                         'entry_cap': levels.get('entry_price'),
+                         'source': '固定止损' if plan.get('stop_only') else 'V1固定结构计划' if plan else 'V1完整日K研究草案',
                          'quote_asof': source.isoformat() if fresh else None},
               'strategy_setup': setup, 'max_buy_shares': None, 'reward_risk': None,
               'note': ('V2 采用 VCP 弹性波动收缩转强；MACD、缠论仅辅助。人工核对券商，软件不下单。'
@@ -182,7 +183,7 @@ def _analyze_swing_legacy(hist, technical, chan, cfg, code, *, position=None, qu
     if held and plan and basis<=plan['stop_loss']:
         result.update(action='exit',label='卖出 / 止损复核',tone='bear')
         return finish(f'{"最新参考价" if quote_ok else "最近日线收盘"}已在止损参考线下方。先核对券商价格和可卖数量，优先处理风险，不补仓摊低成本。')
-    if held and plan and basis>=plan['take_profit_1']:
+    if held and plan and plan['take_profit_1'] is not None and basis>=plan['take_profit_1']:
         result.update(action='reduce',label='减仓 / 止盈观察',tone='bear')
         return finish('已到止盈参考区，可以复核分批止盈；若继续持有，先确定利润回撤的保护价。')
     broken=bool(close.iloc[-1]<ma20.iloc[-1] and close.iloc[-2]<ma20.iloc[-2])
@@ -198,7 +199,8 @@ def _analyze_swing_legacy(hist, technical, chan, cfg, code, *, position=None, qu
         return finish('已有持仓先观望，不急着加仓；等待趋势、量能和结构同步转强。' if held else '先不买。趋势、量能或结构还没同时确认，等下一次收盘再看。')
     blockers=result['blockers'];settings=risk_prefs(cfg)
     if not quote_ok:blockers.append('缺少本只证券90秒内的源报价时间，先核价')
-    if not plan or not plan['manual'] or not plan['valid_order']:blockers.append('先设置并锁定止损、两级止盈方案')
+    if not plan or not plan['manual'] or not plan['valid_order'] or plan.get('stop_only'):
+        blockers.append('先设置并锁定止损、两级止盈方案')
     if quote_ok and current>price*(1+settings['max_breakout_extension_pct']/100):blockers.append('盘中价已明显高于日线信号价，暂不追高')
     if quote_ok and current<ma20.iloc[-1]:blockers.append('盘中已跌回20日均线下，原偏强条件失效')
     config_hash=hashlib.sha256(json.dumps(cfg,sort_keys=True,ensure_ascii=False).encode()).hexdigest()

@@ -227,7 +227,8 @@ def _build_legacy_signals(cfg, quotes, risk, *, trading_day, market_session, cal
             continue
         if price>hi*(1+settings['max_breakout_extension_pct']/100):
             continue
-        if price>=size['levels']['take_profit_1'] or (size.get('reward_risk') or 0)<settings['min_reward_risk']:
+        target=_num(size['levels']['take_profit_1'])
+        if target is None or price>=target or (size.get('reward_risk') or 0)<settings['min_reward_risk']:
             continue
         if code not in held:
             switch_candidates.append((code,hi,price))

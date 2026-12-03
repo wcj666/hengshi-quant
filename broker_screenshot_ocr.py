@@ -182,13 +182,37 @@ def parse_screenshots(documents, references):
     return dict(draft, positions=list(holdings.values()), warnings=warnings)
 
 
-def recognize(uploaded, cfg, output):
-    if not 1 <= len(uploaded) <= 2:
+def recognize_paths(paths, cfg, output):
+    """Run local macOS Vision OCR directly on 1-2 validated local image paths."""
+    paths = [Path(p) for p in paths]
+    if not 1 <= len(paths) <= 2:
         raise ValueError('请选择一到两张持仓截图')
     swift = shutil.which('swift')
     script = Path(__file__).with_name('broker_screenshot_vision.swift')
     if not swift or not script.is_file():
         raise ValueError('本机图片文字识别不可用，请粘贴持仓表或手工填写')
+    str_paths = []
+    for path in paths:
+        if not path.is_file():
+            raise ValueError('截图文件不存在')
+        data = path.read_bytes()
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError('单张截图不得超过 8 MB')
+        if not (data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n')):
+            raise ValueError('请选择 JPG 或 PNG 格式的截图')
+        str_paths.append(str(path))
+    try:
+        process = subprocess.run([swift, str(script), *str_paths], capture_output=True,
+                                 check=True, timeout=30)
+        documents = json.loads(process.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError('本机未能识别截图，请改用清晰截图或粘贴持仓表') from exc
+    return parse_screenshots(documents, known_securities(cfg, output))
+
+
+def recognize(uploaded, cfg, output):
+    if not 1 <= len(uploaded) <= 2:
+        raise ValueError('请选择一到两张持仓截图')
     with tempfile.TemporaryDirectory(prefix='hengshi-screenshot-') as directory:
         paths = []
         for index, image in enumerate(uploaded):
@@ -203,11 +227,5 @@ def recognize(uploaded, cfg, output):
                 raise ValueError('请选择 JPG 或 PNG 格式的截图')
             path = Path(directory) / f'image-{index}{suffix}'
             path.write_bytes(data)
-            paths.append(str(path))
-        try:
-            process = subprocess.run([swift, str(script), *paths], capture_output=True,
-                                     check=True, timeout=30)
-            documents = json.loads(process.stdout)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise ValueError('本机未能识别截图，请改用清晰截图或粘贴持仓表') from exc
-    return parse_screenshots(documents, known_securities(cfg, output))
+            paths.append(path)
+        return recognize_paths(paths, cfg, output)

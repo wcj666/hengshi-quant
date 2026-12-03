@@ -109,13 +109,83 @@ def parse_t_minutes(payload, code, now=None):
         return _invalid(str(exc),source_timestamp=source_timestamp,asof=asof)
 
 
-def _fetch_payload(code):
-    symbol=_tencent_symbol(code)
-    response=requests.get('https://web.ifzq.gtimg.cn/appstock/app/minute/query',
-                          params={'code':symbol},headers={'Referer':'https://gu.qq.com/','User-Agent':'Mozilla/5.0'},
-                          timeout=(2,3))
+def _fetch_tencent_url(url, symbol):
+    response = requests.get(
+        url,
+        params={'code': symbol},
+        headers={'Referer': 'https://gu.qq.com/', 'User-Agent': 'Mozilla/5.0'},
+        timeout=(2, 3),
+    )
     response.raise_for_status()
-    return response.json()
+    data = response.json()
+    if not isinstance(data, dict) or data.get('code') not in (0, '0'):
+        raise ValueError('腾讯分时接口未返回成功状态')
+    return data
+
+
+def _fetch_em_trends_as_tx(code, symbol):
+    """Fallback Eastmoney intraday trends converted into Tencent minute payload schema."""
+    secid = ('1.' if symbol.startswith('sh') else '0.') + str(code).zfill(6)
+    response = requests.get(
+        'https://push2.eastmoney.com/api/qt/stock/trends2/get',
+        params={
+            'secid': secid,
+            'fields1': 'f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13',
+            'fields2': 'f51,f52,f53,f54,f55,f56,f57,f58',
+            'ndays': '1',
+        },
+        headers={'Referer': 'https://quote.eastmoney.com/', 'User-Agent': 'Mozilla/5.0'},
+        timeout=(2, 3),
+    )
+    response.raise_for_status()
+    raw = response.json()
+    body = raw.get('data') if isinstance(raw, dict) else None
+    trends = body.get('trends') if isinstance(body, dict) else None
+    if not isinstance(trends, list) or not trends:
+        raise ValueError('东方财富分时为空')
+    rows = []
+    cum_vol = 0
+    cum_amt = 0.0
+    day_str = None
+    last_hm = None
+    last_px = None
+    for item in trends:
+        parts = str(item).split(',')
+        if len(parts) < 7:
+            continue
+        ts_str = parts[0].strip()
+        if len(ts_str) < 16:
+            continue
+        day_str = ts_str[:10].replace('-', '')
+        hm = ts_str[11:16].replace(':', '')
+        px = float(parts[2])
+        vol = int(round(float(parts[5])))
+        amt = float(parts[6])
+        cum_vol += max(0, vol)
+        cum_amt += max(0.0, amt)
+        rows.append(f'{hm} {px:.4f} {cum_vol} {cum_amt:.2f}')
+        last_hm = hm
+        last_px = px
+    if not rows or not day_str or not last_hm:
+        raise ValueError('东方财富分时记录无效')
+    qt = [''] * 40
+    qt[1] = str(body.get('name') or code)
+    qt[2] = str(code).zfill(6)
+    qt[3] = f'{last_px:.4f}'
+    qt[30] = f'{day_str}{last_hm}00'
+    return {'code': 0, 'msg': '', 'data': {symbol: {'data': {'date': day_str, 'data': rows}, 'qt': {symbol: qt}}}}
+
+
+def _fetch_payload(code):
+    from data_source_failover import HISTORY_FAILOVER
+    symbol = _tencent_symbol(code)
+    providers = [
+        ('tx_minute_primary', '腾讯主分时', lambda: _fetch_tencent_url('https://web.ifzq.gtimg.cn/appstock/app/minute/query', symbol)),
+        ('tx_minute_proxy', '腾讯备用分时网关', lambda: _fetch_tencent_url('https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query', symbol)),
+        ('em_minute_trends', '东方财富备用分时', lambda: _fetch_em_trends_as_tx(code, symbol)),
+    ]
+    data, _ = HISTORY_FAILOVER.execute(providers, context=f't_minute:{code}')
+    return data
 
 
 def _start(code):

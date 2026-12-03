@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>行情源设置 · 衡势</title>
+  <link rel="icon" href="/static/hengshi-logo.svg">
+  <link rel="stylesheet" href="/static/close_review.css?v=2">
+  <script src="/static/quote_source.js" defer></script>
+</head>
+<body><main>
+  <header>
+    <div class="brand">
+      <img src="/static/hengshi-logo.svg" alt="衡势">
+      <h1>行情源设置</h1>
+    </div>
+    <div class="actions"><a href="/">返回持仓</a></div>
+  </header>
+  <section class="panel">
+    <h2>同花顺行情</h2>
+    <p>持仓页显示同花顺参考价。止损及操作提醒使用已核验报价时间的行情。</p>
+    <p><a href="https://fuyao.aicubes.cn/admin" target="_blank" rel="noopener noreferrer">前往同花顺官网创建 API Key</a></p>
+    <form id="quote-source-form" method="post" autocomplete="off">
+      <p><label for="quote-api-key">行情 API Key</label>
+      <input id="quote-api-key" type="password" required maxlength="1024" autocomplete="off" spellcheck="false"></p>
+      <div class="actions">
+        <button type="submit" id="quote-save">验证并保存</button>
+        <button type="button" id="quote-remove">移除本机 Key</button>
+      </div>
+    </form>
+    <p id="quote-status" class="status" role="status">{{ status }}</p>
+  </section>
+</main></body>
+</html>

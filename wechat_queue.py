@@ -10,17 +10,20 @@ from __future__ import annotations
 
 from datetime import datetime, time
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
 from zoneinfo import ZoneInfo
 
-from maxim_notifications import queue_desktop_notification
+from maxim_notifications import notification_event_id, queue_desktop_notification
+from quote_health import parse_provider_time
 
 CN = ZoneInfo('Asia/Shanghai')
 QUEUE_DIRNAME = 'wechat_notification_queue'
 SENT_LOG_FILE = 'wechat_queue_sent.json'
 HISTORY_LOG_FILE = 'wechat_queue_log.json'
+_LOGGER = logging.getLogger(__name__)
 
 
 def _read_json(path: Path, default):
@@ -57,7 +60,7 @@ def _mark_sent(output, day_str, dedup_key):
     _write_json(path, {'date': day_str, 'keys': keys[-200:]})
 
 
-def _record_log(output, category, title, subtitle, now):
+def _record_log(output, category, title, subtitle, now, event_id):
     path = Path(output) / HISTORY_LOG_FILE
     rows = _read_json(path, [])
     if not isinstance(rows, list):
@@ -67,11 +70,13 @@ def _record_log(output, category, title, subtitle, now):
         'category': category,
         'title': title,
         'subtitle': subtitle,
+        'event_id': event_id,
     })
     _write_json(path, rows[-30:])
 
 
-def enqueue_wechat_notice(output, category, title, subtitle, body, *, dedup_key=None, now=None):
+def enqueue_wechat_notice(output, category, title, subtitle, body, *, dedup_key=None, event_id=None,
+                          expires_at=None, now=None):
     """Push one structured alert into `wechat_notification_queue` with optional daily dedup."""
     out = Path(output)
     if not queue_ready(out):
@@ -80,10 +85,19 @@ def enqueue_wechat_notice(output, category, title, subtitle, body, *, dedup_key=
     day_str = clock.date().isoformat()
     if dedup_key and _already_sent(out, day_str, dedup_key):
         return False
-    queue_desktop_notification(out, category, title, subtitle, body)
-    if dedup_key:
-        _mark_sent(out, day_str, dedup_key)
-    _record_log(out, category, title, subtitle, clock)
+    if event_id is None:
+        event_id = (notification_event_id(category, day_str, dedup_key) if dedup_key
+                    else f'{category}:{secrets.token_hex(16)}')
+    published = queue_desktop_notification(out, category, title, subtitle, body,
+                                           event_id=event_id, expires_at=expires_at, now=clock)
+    if not published:
+        return False
+    try:
+        if dedup_key:
+            _mark_sent(out, day_str, dedup_key)
+        _record_log(out, category, title, subtitle, clock, event_id)
+    except OSError:
+        _LOGGER.exception('WeChat event published but producer receipt could not be saved (%s)', category)
     return True
 
 
@@ -144,7 +158,51 @@ def dispatch_trade_alert(output, row, *, now=None):
     if not output or row.get('test'):
         return False
     category, title, subtitle, body = format_trade_alert(row)
-    return enqueue_wechat_notice(output, category, title, subtitle, body, now=now)
+    clock = (now or datetime.now(CN)).astimezone(CN)
+    ident = row.get('id')
+    event_round = parse_provider_time(row.get('at')) or clock
+    event_id = notification_event_id(category, ident, event_round.astimezone(CN).isoformat(timespec='seconds')) if ident else None
+    return enqueue_wechat_notice(output, category, title, subtitle, body, event_id=event_id,
+                                 expires_at=row.get('expires_at'), now=clock)
+
+
+def _verified_auction_rows(output, clock):
+    context = _read_json(Path(output) / 'market_context.json', {})
+    if not isinstance(context, dict) or context.get('mode') != 'live':
+        return []
+    generated = parse_provider_time(context.get('generated_at'))
+    if not generated or generated.astimezone(CN).date() != clock.date() or generated > clock:
+        return []
+    auction = context.get('auction')
+    rows = auction.get('rows') if isinstance(auction, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    verified = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('usable') is not True:
+            continue
+        source = parse_provider_time(row.get('source_time'))
+        if source is None:
+            continue
+        source = source.astimezone(CN)
+        if (source.date() == clock.date() and time(9, 15) <= source.time() < time(9, 30)
+                and 0 <= (clock - source).total_seconds() <= 300):
+            verified.append(row)
+    return verified
+
+
+def _submit_timed_notice(out, category, title, subtitle, body, dedup, expires_at, clock, send_desktop, sound):
+    day_str = clock.date().isoformat()
+    desktop_key = f'desktop:{dedup}'
+    published = enqueue_wechat_notice(out, category, title, subtitle, body, dedup_key=dedup,
+                                     expires_at=expires_at.isoformat(), now=clock)
+    submitted = False
+    if send_desktop and not _already_sent(out, day_str, desktop_key):
+        submitted = send_desktop(title, subtitle, body, sound=sound)
+        if submitted is not False:
+            # The OS may show a notification when its reply times out.
+            # Keep this claim separate from successful WeChat queueing.
+            _mark_sent(out, day_str, desktop_key)
+    return published or submitted is True
 
 
 def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop=None):
@@ -152,7 +210,7 @@ def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop
     from action_center import build_actions, preopen_gap_alerts
     out = Path(output)
     clock = (now or datetime.now(CN)).astimezone(CN)
-    if clock.weekday() >= 5:
+    if clock.weekday() >= 5 or state.get('mode') != 'live' or state.get('calendar_ok') is not True:
         return 0
     sent = 0
     day_str = clock.date().isoformat()
@@ -160,25 +218,18 @@ def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop
 
     # 1) 09:25-09:30 pre-open auction gap risk alerts
     if time(9, 25) <= clock.time() < time(9, 30):
-        mc = _read_json(out / 'market_context.json', {})
-        auction_rows = ((mc.get('auction') or {}).get('rows') or []) if isinstance(mc, dict) else []
+        auction_rows = _verified_auction_rows(out, clock)
+        expires_at = clock.replace(hour=9, minute=30, second=0, microsecond=0)
         for item in preopen_gap_alerts(cfg, auction_rows, now=clock):
             dedup = f"preopen_gap|{day_str}|{item['code']}|{item['trigger']}"
-            if _already_sent(out, day_str, dedup):
-                continue
             title = f"衡势 · 【09:25 竞价预案】{item['name']}"
             subtitle = f"{item['code']} · {item['title']}"
             body = f"竞价参考 {item['price']:.3f} ｜ 固定止损 {item['level']:.3f}\n{item['reason']}"
-            if send_desktop:
-                send_desktop(title, subtitle, body, sound=sound)
-            enqueue_wechat_notice(out, 'trade-preopen', title, subtitle, body, dedup_key=dedup, now=clock)
-            if not queue_ready(out):
-                _mark_sent(out, day_str, dedup)
-            sent += 1
+            sent += _submit_timed_notice(out, 'trade-preopen', title, subtitle, body, dedup,
+                                         expires_at, clock, send_desktop, sound)
 
     # 2) 14:40-14:55 closeout decision checklist summary (once per day)
-    if (time(14, 40) <= clock.time() < time(14, 55)
-            and state.get('mode') == 'live' and state.get('calendar_ok') is True):
+    if time(14, 40) <= clock.time() < time(14, 55):
         dedup = f'closeout_summary|{day_str}'
         if not _already_sent(out, day_str, dedup):
             actions = build_actions(cfg, state, book or {}, now=clock, output=out)
@@ -188,12 +239,9 @@ def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop
                 subtitle = f'{clock:%H:%M} · 收盘前 14:57 集合竞价核对'
                 body = '\n'.join(f"• {it.get('name') or it.get('code')}｜{it.get('kind')}：{it.get('detail')}" for it in items[:8])
                 body += '\n注：请在 14:57 前于券商确认，尾盘未接回做 T 可留现金不强迫追价。'
-                if send_desktop:
-                    send_desktop(title, subtitle, body, sound=sound)
-                enqueue_wechat_notice(out, 'trade-closeout', title, subtitle, body, dedup_key=dedup, now=clock)
-                if not queue_ready(out):
-                    _mark_sent(out, day_str, dedup)
-                sent += 1
+                expires_at = clock.replace(hour=14, minute=57, second=0, microsecond=0)
+                sent += _submit_timed_notice(out, 'trade-closeout', title, subtitle, body, dedup,
+                                             expires_at, clock, send_desktop, sound)
     return sent
 
 
@@ -220,6 +268,7 @@ def queue_status(output):
             '第一/第二止盈 & 临近止损/止盈预警',
             '做 T 高抛 / 接回 / 尾盘留现金收尾',
             '09:25 竞价跳空止损预案 & 14:40 尾盘清单',
+            '热门板块大资金流入 & 持仓板块净流出预警',
             '开盘减仓 / 大A祖训 / 两市放量异动',
         ],
     }

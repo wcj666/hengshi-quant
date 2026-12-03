@@ -92,20 +92,32 @@ def build_exit_suggestion(history, position, *, trading_dates, now=None, existin
     is explicitly labelled a fallback. TP1/TP2 use the latest complete close's
     fixed risk distance, not an inferred execution price. No cost % is used.
     """
+    existing_plan = existing_plan if isinstance(existing_plan, dict) else {}
     saved = _existing(existing_plan)
+    stop_only = (_number(existing_plan.get('stop_loss'), positive=True)
+                 if existing_plan.get('stop_only') is True else None)
     result = {'valid': False, 'reason': '', 'asof': None,
               'technical': {'valid': False, 'reason': '完整日线待核验'},
               'plan': {}, 'warnings': [], 'planned_stress': None,
-              'stop_distance_pct': None, 'preserved': bool(saved),
+              'stop_distance_pct': None, 'preserved': bool(saved or stop_only),
               'adoptable': False, 'status': 'pending',
               'note': _NOTE, 'evidence': {}}
     if saved:
         result['plan'] = saved[0]
         result['asof'] = saved[0].get('source_asof')
+    elif stop_only is not None:
+        result.update(valid=True, status='stop_only', plan={'stop_loss': stop_only},
+                      reason='已有固定止损，止盈目标待补。')
     try:
         clock = _now(now)
         frame, technical = _technical(history, trading_dates, clock)
         result['technical'] = technical
+        if stop_only is not None:
+            result['asof'] = technical.get('asof')
+            close = technical.get('close')
+            if close is not None and close <= stop_only:
+                result['warnings'].append('最近完整收盘已触及或低于固定止损，优先复核。')
+            return result
         if saved:
             values = saved[1]
             original_stop = _number(saved[0].get('initial_stop_loss'), positive=True)
@@ -206,6 +218,9 @@ def build_exit_suggestion(history, position, *, trading_dates, now=None, existin
                 result['adoptable'] = True
         return result
     except (ValueError, TypeError, KeyError, OverflowError, AttributeError, IndexError) as exc:
+        if stop_only is not None:
+            result['warnings'].append('技术日线待核验，已保存的固定止损保持原价。')
+            return result
         result['reason'] = '结构日线或参数未通过核验：'+type(exc).__name__
         if saved:
             result['valid'] = False

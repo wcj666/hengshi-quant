@@ -29,6 +29,8 @@ from action_center import holding_reminders
 from sell_execution import review_sell_signals
 from alert_journal import capture_rows, persist_cycle, followup_signals, ledger_notice
 from reminder_policy import apply_policy
+from ths_reference import ReferenceQuotes
+from sector_fund_flow import SectorFundFlowMonitor
 import strategy_runtime as strategy
 import t_runtime as t_runtime
 
@@ -44,6 +46,8 @@ SIGNAL_HISTORY=OUT/'trade_signal_events.jsonl'
 EQUITY_JOURNAL=OUT/'equity_observations.jsonl'
 _CONTEXT_LOCK=threading.Lock()
 _CONTEXT_LAST=0.0
+_THS_REFERENCE = ReferenceQuotes()
+_SECTOR_FLOW = SectorFundFlowMonitor()
 
 
 def now_cn():
@@ -111,10 +115,15 @@ def refresh_context_async(cfg, now, demo=False):
                 prev=old.get('auction',{})
                 auction={'rows':[{**x,'usable':False,'quality':'此前竞价历史参考'} for x in prev.get('rows',[])],
                          'errors':[],'limited':prev.get('limited',False)}
-            global_row=get_global_throttled(now)
             data={'mode':'live','phase':phase,'status':'独立行情背景采集（非持仓报价）',
-                  'auction':auction,'global':global_row,'generated_at':now.isoformat(),
+                  'auction':auction,'global':old.get('global',{}) if old.get('mode')=='live' else {},
+                  'generated_at':now.isoformat(),
                   'warning':'海外行情与持仓不同步，不能生成交易信号'}
+            if phase!='closed':
+                # The 09:25 reminder needs the fresh auction rows even if the
+                # unrelated overseas-index refresh is slow or unavailable.
+                store_json(CONTEXT_FILE,data)
+            data['global']=get_global_throttled(now)
             store_json(CONTEXT_FILE,data)
         except Exception as exc:
             # Background context errors must not overwrite valid portfolio risk.
@@ -209,9 +218,9 @@ def evaluate(cfg, feed, *, demo=False,strategy_account=None,execution_costs=None
         price=r['price']
         if price<=lv['stop_loss']:
             events.append({'code':code,'name':r['name'],'kind':'触及止损参考','level':lv['stop_loss'],'price':price})
-        elif price>=lv['take_profit_2']:
+        elif lv['take_profit_2'] is not None and price>=lv['take_profit_2']:
             events.append({'code':code,'name':r['name'],'kind':'触及第二止盈','level':lv['take_profit_2'],'price':price})
-        elif price>=lv['take_profit_1']:
+        elif lv['take_profit_1'] is not None and price>=lv['take_profit_1']:
             events.append({'code':code,'name':r['name'],'kind':'触及第一止盈','level':lv['take_profit_1'],'price':price})
     held_prices={code:r['price'] for code,r in quotes.items() if code in positions and r['price'] is not None}
     risk=compute(cfg,held_prices,fresh=all(code in held_prices for code in positions),strategy_account=strategy_account,
@@ -320,6 +329,17 @@ def inactive_alert_reason(row, quotes, state, now):
     return '后续轮询未再满足原提醒条件，未记录更具体的失效原因。'
 
 
+def _dispatch_timed_notifications(cfg, state, book, now):
+    from maxim_notifications import submit_desktop_notification
+    from wechat_queue import dispatch_timed_reminders
+
+    try:
+        dispatch_timed_reminders(STATUS_FILE.parent, cfg, state, book,
+                                 now=now, send_desktop=submit_desktop_notification)
+    except (OSError, TypeError, ValueError) as exc:
+        state['errors'].append(f'定时提醒派发失败：{type(exc).__name__}')
+
+
 def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     cycle_started_monotonic=time.monotonic()
     now=now_cn();cfg=load_config(ROOT/'config.json')
@@ -344,6 +364,20 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
            'status':'休市或非交易时段，已暂停抓取','quotes':[],'alerts':[],'risk':None,'errors':[],
            'trade_signals':[],'new_trade_signals':[],'recent_trade_signals':[],
            'warning':'仅参考提醒、不自动交易；数据可能延迟、冻结或缺失；本地轮询并非交易所级实时行情。'}
+    if not demo and not probe:
+        state['ths_reference'] = _THS_REFERENCE.read(cfg, active=market_open and cal_ok)
+        from maxim_notifications import submit_desktop_notification
+        sector_summary = _SECTOR_FLOW.tick(
+            STATUS_FILE.parent,
+            cfg,
+            active=market_open and cal_ok,
+            notify=bool(notify and mode == 'live'),
+            cal_ok=cal_ok,
+            now=now,
+            send_desktop=submit_desktop_notification if (notify and mode == 'live') else None,
+        )
+        if sector_summary:
+            state['holding_sector_flows'] = sector_summary
     if SIGNAL_HISTORY.exists():
         try:state['recent_trade_signals']=holding_reminders(held_codes, [json.loads(x) for x in
             SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if x.strip()])
@@ -365,6 +399,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
         state['data_source']='AKShare盘前分钟数据（非官方成交行情）'
         state['market_session']=False
         state['market_phase']=auction_phase
+        if auction_phase=='confirmation' and mode=='live' and notify and not probe and cal_ok:
+            _dispatch_timed_notifications(cfg, state, {}, now_cn())
         store_json(STATUS_FILE,state)
         return state
     prior_state=read_json(STATUS_FILE,{})
@@ -543,17 +579,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                 state['notifications_submitted']=archived['submitted']
         except (OSError, ValueError) as exc:
             state['errors'].append(f'提醒记录保存失败：{exc}')
-    if mode=='live' and not probe and notify and cal_ok:
-        try:
-            from maxim_notifications import submit_desktop_notification
-            from wechat_queue import dispatch_timed_reminders
-            timed_book = t_runtime.ledger(OUT, cfg, journal_clock)
-            dispatch_timed_reminders(
-                STATUS_FILE.parent, cfg, state, timed_book,
-                now=journal_clock, send_desktop=submit_desktop_notification,
-            )
-        except Exception:
-            pass
+    if mode=='live' and not probe and notify and cal_ok and dt.time(14,40)<=journal_clock.time()<dt.time(14,55):
+        _dispatch_timed_notifications(cfg, state, book, journal_clock)
     if demo or probe or not(market_open and cal_ok) or no_required_prices or health['block_trade_signals']:
         events=[]
     if mode=='live' and not probe and market_open and cal_ok and events:
