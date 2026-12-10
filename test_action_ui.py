@@ -5,7 +5,7 @@ class ActionUITests(unittest.TestCase):
  def test_sound_ack_and_stale_controls(self):
   source=Path('static/action_center.js').read_text().replace("document.addEventListener('DOMContentLoaded',init);","globalThis.testAPI={drawAlerts,drawCards,resetAlerts,renderCard,expire,beep,enable:()=>{sound=true;audio={currentTime:0,destination:{},createOscillator:()=>({connect(){},frequency:{},start(){globalThis.rings++},stop(){}}),createGain:()=>({connect(){},gain:{value:0,exponentialRampToValueAtTime(){}}})}}};")
   harness=r'''
-const vm=require('vm');const nodes=new Map();const el=id=>{if(!nodes.has(id))nodes.set(id,{innerHTML:'',textContent:'',replaceChildren(){this.innerHTML=''}});return nodes.get(id)};
+const vm=require('vm');const nodes=new Map();const el=id=>{if(!nodes.has(id))nodes.set(id,{innerHTML:'',textContent:'',hidden:false,replaceChildren(){this.innerHTML=''},querySelectorAll(){return []}});return nodes.get(id)};
 const context={window:{},document:{getElementById:el},Date,Map,Set,JSON,Number,String,Array,localStorage:{getItem(){return null},setItem(){}},rings:0};vm.createContext(context);vm.runInContext(SOURCE,context);
 vm.runInContext(`const alert={id:'a',day:'2026-11-16',name:'ETF',kind:'T高抛',native:true,side:'sell',quantity:100,level:1,feedback:{},status:'pending',deadline:Date.now()+30000};
 testAPI.enable();testAPI.drawAlerts({valid:true,alerts:[alert]});if(rings!==1)throw Error('no sound');testAPI.drawAlerts({valid:true,alerts:[alert]});if(rings!==1)throw Error('too frequent');
@@ -24,7 +24,13 @@ testAPI.expire(data,91);
 if(card.t.buyback_cap!=null||card.t.remaining_quantity!==100||card.quantity!==100)throw Error('T expiry should preserve actual inventory and other actions');
 testAPI.expire(data,101);
 if(card.quantity!=null||card.thresholds[0].distance!=null||data.alerts.length)throw Error('expired action left executable');
-testAPI.resetAlerts('过期');if(!document.getElementById('action-cards').innerHTML.includes('撤销'))throw Error('stale card kept');`,context);
+testAPI.resetAlerts('过期');if(!document.getElementById('action-cards').innerHTML.includes('撤销'))throw Error('stale card kept');
+const costCard={code:'600410',name:'华胜天成',state:'wait',label:'条件未触发',price:27.5,cost:27.388,cost_pnl_pct:0.41,plan_source:'cost_preview',cost_levels:{cost:27.388,stop_loss:26.02,take_profit_1:30.13,take_profit_2:31.5,basis:'买入成本 27.388'},thresholds:[{label:'成本参考止损',price:26.02,direction:'at_or_below',distance:1.48,distance_pct:5.38,basis:'买入成本 -5%（待锁定）',auto_cost:true,unconfirmed:true}]};
+const costHtml=testAPI.renderCard(costCard,false);
+if(!costHtml.includes('买入成本')||!costHtml.includes('27.388')||!costHtml.includes('按成本锁定止损止盈')||!costHtml.includes('买入成本 -5%（待锁定）'))throw Error('cost-based card details missing');
+testAPI.drawCards({valid:false,pause_reason:'非交易时段',mode:'normal',note:'',preferences:{mode:'normal',native_sound:false},cards:[costCard],safety_distances:[{code:'600410',name:'华胜天成',cost:27.388,price:null,stop_loss:26.02,stop_distance_pct:null,stop_is_auto:true,stop_unconfirmed:true,take_profit_1:30.13,tp1_distance_pct:null,tp1_is_auto:true,take_profit_2:31.5,tp2_distance_pct:null,tp2_is_auto:true,label:'暂停实时判断'}]});
+const sdHtml=document.getElementById('safety-distance-wrap').innerHTML;
+if(!sdHtml.includes('26.020')||!sdHtml.includes('31.500')||!sdHtml.includes('等待报价')||sdHtml.includes('未设止损'))throw Error('safety distance table missing cost levels or off-session label');`,context);
 '''.replace('SOURCE',json.dumps(source))
   r=subprocess.run(['node','-e',harness],capture_output=True,text=True)
   self.assertEqual(r.returncode,0,r.stderr)

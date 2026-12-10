@@ -1,0 +1,70 @@
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <view wx:if="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+  <block wx:if="{{loading && !d}}">
+    <view class="skeleton" style="height: 200rpx"></view>
+    <view class="skeleton"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{d}}">
+    <!-- 月份总览 -->
+    <view class="card">
+      <view class="between">
+        <view class="month-btn" hover-class="btn-hover" bindtap="prevMonth">‹ 上月</view>
+        <view class="bold month-title">📅 {{d.month}} 核心事件</view>
+        <view class="month-btn" hover-class="btn-hover" bindtap="nextMonth">下月 ›</view>
+      </view>
+      <view class="sub small mt12">自动追踪事件后首个 A 股交易日上证指数涨跌（红涨绿跌）</view>
+      <view class="grid3 mt16">
+        <view class="cell">
+          <view class="k">本月共</view>
+          <view class="v num">{{d.total_count || 0}} 项</view>
+        </view>
+        <view class="cell">
+          <view class="k">高风险</view>
+          <view class="v num up">{{d.high_risk_count || 0}} 项</view>
+        </view>
+        <view class="cell">
+          <view class="k">待发生 / 已过</view>
+          <view class="v num">{{d.upcoming_count || 0}} / {{d.passed_count || 0}}</view>
+        </view>
+      </view>
+    </view>
+
+    <!-- 事件卡片列表 -->
+    <view wx:for="{{d.events}}" wx:key="id" class="card ev-card {{item.risk === 'high' ? 'risk-high' : 'risk-mid'}} {{item.passed ? 'is-passed' : ''}}">
+      <view class="between">
+        <view class="row">
+          <text class="tag {{item.passed ? 'gray' : (item.risk === 'high' ? 'gold' : '')}}">{{item.countdown}}</text>
+          <text class="small sub num">{{item.date}} {{item.weekday}} {{item.time}}</text>
+        </view>
+        <view class="row">
+          <text class="tag {{item.risk === 'high' ? 'red' : 'gold'}}">{{item.risk_label || item.risk}}</text>
+          <text wx:if="{{item.category}}" class="tag">{{item.category}}</text>
+        </view>
+      </view>
+
+      <view class="ev-title bold mt12">{{item.title}}</view>
+
+      <view wx:if="{{item.prev_value || item.forecast}}" class="small blue mt8">
+        <text wx:if="{{item.prev_value}}">前值 {{item.prev_value}}</text>
+        <text wx:if="{{item.prev_value && item.forecast}}"> · </text>
+        <text wx:if="{{item.forecast}}">预期 {{item.forecast}}</text>
+      </view>
+
+      <view wx:if="{{item.impact}}" class="small sub mt8">{{item.impact}}</view>
+
+      <view class="between ev-foot mt16">
+        <text class="small muted">事件后一日大盘</text>
+        <view wx:if="{{item.post_market && f.has(item.post_market.sh_pct)}}" class="num small {{f.c(item.post_market.sh_pct)}}">
+          上证 {{f.p(item.post_market.sh_pct)}} ({{item.post_market.trade_date}})
+        </view>
+        <text wx:else class="small sub">{{item.post_market_status || '未发生'}}</text>
+      </view>
+    </view>
+
+    <view wx:if="{{!d.events.length}}" class="state">该月暂无已收录的核心事件</view>
+    <view class="footer-note">{{d.note}}</view>
+  </block>
+</view>

@@ -117,6 +117,19 @@ class WeChatProducerTests(unittest.TestCase):
         self.assertTrue(first['event_id'].startswith('trade-stop:'))
         self.assertEqual(datetime.fromisoformat(first['expires_at']), expiry)
 
+    def test_persisted_trade_round_is_idempotent_and_uses_quote_deadline(self):
+        start = self.now.replace(minute=43)
+        signal = {'id': 'fixture-stop', 'code': '600406', 'trigger': 'stop',
+                  'quote_at': start.isoformat(), 'delivery_round': 1}
+        self.assertTrue(wechat_queue.dispatch_trade_alert(self.output, signal, now=start))
+        later = start + timedelta(seconds=30)
+        self.assertTrue(wechat_queue.dispatch_trade_alert(self.output, {**signal, 'at': later.isoformat()}, now=later))
+        first, = self.queued_events()
+        self.assertEqual(datetime.fromisoformat(first['expires_at']), start + timedelta(seconds=90))
+        self.assertTrue(wechat_queue.dispatch_trade_alert(
+            self.output, {**signal, 'delivery_round': 2}, now=later))
+        self.assertEqual(len({event['event_id'] for event in self.queued_events()}), 2)
+
     def test_opening_reduction_desktop_fallback_keeps_urgent_channel_category(self):
         match = {'subject': 'opening-reduction:fixture', 'scope': '测试', 'moment': '盘中',
                  'label': '待核对', 'id': 1, 'url': 'http://127.0.0.1:8765/opening-reduction',

@@ -791,7 +791,7 @@ def evaluate_sector_flow_alerts(snapshot, cfg=None, *, now=None):
 
 def dispatch_sector_flow_alerts(output, cfg, snapshot, *, now=None, send_desktop=None):
     """Push deduplicated intraday sector-flow alerts into the WeChat bot queue."""
-    from wechat_queue import enqueue_wechat_notice
+    from wechat_queue import enqueue_wechat_notice, wechat_preferences
 
     out = Path(output)
     clock = (now or datetime.now(CN)).astimezone(CN)
@@ -805,6 +805,7 @@ def dispatch_sector_flow_alerts(output, cfg, snapshot, *, now=None, send_desktop
     settings = normalize_alert_settings((cfg or {}).get('sector_flow_alerts'))
     if not settings.get('enabled', True):
         return 0
+    allow_hot_wechat = wechat_preferences(cfg)['include_hot_sectors']
 
     candidates = evaluate_sector_flow_alerts(snapshot, cfg, now=clock)
     if not candidates:
@@ -820,7 +821,7 @@ def dispatch_sector_flow_alerts(output, cfg, snapshot, *, now=None, send_desktop
     dispatched = 0
     for alert in candidates:
         is_hot = alert['kind'] != 'holding_outflow'
-        if is_hot and hot_sent_today >= max_hot:
+        if is_hot and (not allow_hot_wechat or hot_sent_today >= max_hot):
             continue
         published = enqueue_wechat_notice(
             out,

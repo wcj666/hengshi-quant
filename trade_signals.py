@@ -61,7 +61,8 @@ def _build_v1_signals(cfg, quotes, risk, *, trading_day, market_session, calenda
         # elapsed sessions inside an alert function.
         review = quote.get('strategy_exit')
         if not isinstance(review, dict):
-            review = exit_review(cfg, position, plan, price, now=clock)
+            review = exit_review(cfg, position, plan, price, now=clock,
+                                 execution_costs=(snapshot or {}).get('entry_execution_costs'))
         if review.get('action') in ('exit', 'reduce', 'review'):
             trigger = review.get('trigger')
             if trigger == 'stop' and not _num(plan.get('stop_loss')):
@@ -85,12 +86,15 @@ def _build_v1_signals(cfg, quotes, risk, *, trading_day, market_session, calenda
         # No immediate sell triggered: check actionable V2 proactive reminders
         stop_lv = _num(review.get('stop_loss') or plan.get('stop_loss'))
         raise_to = _num(review.get('raise_stop_to'))
-        if review.get('breakeven_armed') is True and raise_to and (not stop_lv or raise_to > stop_lv + 1e-6):
+        estimate = review.get('breakeven_estimate') or {}
+        if (review.get('breakeven_armed') is True and raise_to and raise_to == estimate.get('price')
+                and (not stop_lv or raise_to > stop_lv + 1e-6)):
             be_r = review.get('breakeven_r') or 1.2
             old_str = f'{stop_lv:.3f}' if stop_lv else '未设置'
             emit('reduce', code, 'breakeven_raise', raise_to, price,
-                 f'V2浮盈达 {be_r:g}R · 建议上移止损保本',
-                 f'当前浮盈已达 {be_r:g}R，建议立即将固定止损从 {old_str} 上移至保本价 {raise_to:.3f}，锁死本笔不再由盈转亏。',
+                 f'V2浮盈达 {be_r:g}R · 上移止损复核',
+                 f'浮盈曾达 {be_r:g}R，可复核把固定止损从 {old_str} 上移至估算保本价 {raise_to:.3f}'
+                 f'（{estimate["fee_basis"]}，含模型滑点）。跳空或未成交会改变实际结果。',
                  priority='high')
             rows[-1]['raise_stop_to'] = raise_to
             continue

@@ -1,0 +1,173 @@
+<page-meta root-background-color="#0b0f17" />
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <!-- 顶部状态条 -->
+  <view class="between top-bar">
+    <view class="row">
+      <text class="pill-badge" bindtap="goSettings">⚙ 网关设置</text>
+      <text wx:if="{{d && d.quote_source}}" class="tag green ml10" style="margin-top:0">{{d.quote_source}}</text>
+      <text wx:if="{{d && d.asof}}" class="small sub ml10">{{f.time(d.asof)}}</text>
+    </view>
+    <view class="pill-btn" hover-class="btn-hover" bindtap="refreshNow">刷新</view>
+  </view>
+
+  <!-- 黄金铁律 & 大A祖训 快捷入口 -->
+  <view class="grid2 quick-entries">
+    <view class="q-card q-gold" bindtap="goRules" hover-class="btn-hover">
+      <view class="q-title">📜 A股黄金铁律</view>
+      <view class="q-sub">7不买 · 3不卖 · 图解</view>
+    </view>
+    <view class="q-card q-blue" bindtap="goMaxims" hover-class="btn-hover">
+      <view class="between">
+        <view class="q-title">🏛️ 大A祖训</view>
+        <text wx:if="{{maximHits > 0}}" class="q-badge num">{{maximHits}}</text>
+      </view>
+      <view class="q-sub">第一性原理 · 红线标注</view>
+    </view>
+  </view>
+
+  <view wx:if="{{needSetup}}" class="card setup">
+    <view class="bold">还没有连接衡势网关</view>
+    <view class="sub small mt8">{{error}}</view>
+    <view class="btn mt24" hover-class="btn-hover" bindtap="goSettings">去设置</view>
+  </view>
+  <view wx:elif="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+
+  <block wx:if="{{loading && !d}}">
+    <view class="skeleton" style="height: 360rpx"></view>
+    <view class="skeleton"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{d}}">
+    <view wx:if="{{error}}" class="notice warn">{{error}}，当前显示上次数据</view>
+    <view wx:if="{{!d.fresh}}" class="notice warn">{{d.fresh_reason || '行情快照未刷新，数据仅供参考'}}</view>
+
+    <!-- 账户总览卡片 -->
+    <view class="card">
+      <view class="between">
+        <view>
+          <view class="small sub">账号总资产（元）</view>
+          <view class="num big mt4">{{f.money(d.account.equity, 2)}}</view>
+        </view>
+        <view class="right-col">
+          <view class="small sub">持仓总市值（元）</view>
+          <view class="num bold mv mt4">{{f.money(d.account.market_value, 2)}}</view>
+          <view class="small muted mt4">现金 {{f.money(d.account.cash, 2)}}</view>
+        </view>
+      </view>
+
+      <view wx:if="{{brokerStamp}}" class="small sub mt8">券商持仓 {{brokerStamp}}</view>
+
+      <view wx:if="{{expanded}}" class="grid2 mt16">
+        <view class="cell">
+          <view class="k">相对基准变动</view>
+          <view class="v num {{f.c(d.account.change_vs_baseline)}}">{{f.money(d.account.change_vs_baseline, 0, true)}}</view>
+          <view class="d num">{{f.p(d.account.change_vs_baseline_pct)}} · 基准 {{f.money(d.account.baseline, 0)}}</view>
+        </view>
+        <view class="cell">
+          <view class="k">{{d.account.daily_pnl_source === 'broker_snapshot' ? '券商当日参考盈亏' : '当日估算盈亏'}}</view>
+          <view class="v num {{f.c(d.account.daily_pnl)}}">{{f.money(d.account.daily_pnl, 2, true)}}</view>
+          <view class="d num">当日 {{f.p(d.account.daily_pct)}}</view>
+        </view>
+        <view class="cell">
+          <view class="k">持仓浮动盈亏</view>
+          <view class="v num {{f.c(d.account.floating_pnl)}}">{{f.money(d.account.floating_pnl, 2, true)}}</view>
+          <view class="d num">浮动 {{f.p(d.account.floating_pct)}}</view>
+        </view>
+        <view class="cell">
+          <view class="k">持仓数量 / 仓位</view>
+          <view class="v num">{{d.positions.length}} 只</view>
+          <view class="d num">总仓位 {{f.n(d.account.position_pct, 1)}}%</view>
+        </view>
+      </view>
+
+      <view class="between mt16">
+        <view class="small {{d.account.over_budget ? 'up' : 'sub'}} flex1">
+          {{d.account.risk_status || (d.account.over_budget ? '已超风险预算，注意控仓' : '风控预算正常')}}
+        </view>
+        <text class="link ml12" bindtap="toggleSummary">{{expanded ? '收起' : '展开详情'}}</text>
+      </view>
+    </view>
+
+    <!-- 风险告警条 -->
+    <view wx:for="{{d.alerts}}" wx:key="detail" class="notice danger" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail">
+      <view class="bold">⚠ {{item.name}}（{{item.code}}）· {{item.type}}</view>
+      <view class="small mt4">{{item.detail}}</view>
+    </view>
+
+    <!-- 持仓股票池 -->
+    <view class="section-title">
+      <text>持仓股票池</text>
+      <text class="s">点击标的进入全面诊断</text>
+    </view>
+
+    <view wx:for="{{d.positions}}" wx:key="code" class="card pos-card {{item.stop_breached ? 'breach' : ''}}">
+      <view class="between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="row">
+          <text class="bold pos-name">{{item.name}}</text>
+          <text class="sub small num ml10">{{item.code}}</text>
+          <text class="tag {{item.stop_breached || item.exit_action === 'exit' ? 'red' : 'green'}} ml10">
+            {{item.stop_breached ? '破止损' : (item.exit_action === 'exit' ? '退出复核' : '持有')}}
+          </text>
+        </view>
+        <view class="right-col">
+          <text class="num bold pos-price {{f.c(item.daily_pct)}}">{{f.n(item.price, 2)}}</text>
+          <text class="sub small num"> / 成本 {{f.n(item.cost, 3)}}</text>
+        </view>
+      </view>
+
+      <view class="pos-grid mt16">
+        <view class="between small">
+          <text class="sub">股数</text><text class="num bold">{{item.quantity}}</text>
+        </view>
+        <view class="between small">
+          <text class="sub">浮动盈亏</text>
+          <text class="num bold {{f.c(item.floating_pnl)}}">{{f.money(item.floating_pnl, 2, true)}} ({{f.p(item.floating_pct, 2)}})</text>
+        </view>
+        <view class="between small">
+          <text class="sub">当日盈亏</text>
+          <text class="num {{f.c(item.daily_pnl)}}">{{f.money(item.daily_pnl, 2, true)}} ({{f.p(item.daily_pct, 2)}})</text>
+        </view>
+        <view class="between small">
+          <text class="sub">仓位占比</text>
+          <text class="num">{{f.n(item.weight_pct, 1)}}%</text>
+        </view>
+      </view>
+
+      <view wx:if="{{f.has(item.stop_loss) || item.industry}}" class="row wrap mt12">
+        <text wx:if="{{f.has(item.stop_loss)}}" class="tag {{item.stop_breached ? 'red' : 'gray'}}">止损 {{f.n(item.stop_loss, 2)}}</text>
+        <text wx:if="{{f.has(item.take_profit_1)}}" class="tag gold">一止盈 {{f.n(item.take_profit_1, 2)}}</text>
+        <text wx:if="{{item.industry}}" class="tag {{item.industry_risk ? 'gold' : 'gray'}}">
+          {{item.industry}}{{item.industry_risk ? (' · ' + item.industry_risk) : ''}}
+        </text>
+      </view>
+
+      <view wx:if="{{item.exit_reason}}" class="small sub mt12">▸ {{item.exit_reason}}</view>
+
+      <view class="between pos-foot mt16">
+        <text class="link" data-code="{{item.code}}" data-name="{{item.name}}" data-view="kline" bindtap="openDetail">查看K线 ›</text>
+        <text class="link" data-code="{{item.code}}" data-name="{{item.name}}" data-view="diag" bindtap="openDetail">全面诊断 ›</text>
+      </view>
+    </view>
+
+    <view wx:if="{{!d.positions.length}}" class="card state">当前台账暂无持仓</view>
+
+    <!-- 观察池 -->
+    <view wx:if="{{d.watchlist && d.watchlist.length}}" class="card">
+      <view class="card-title"><text class="t">电脑端自选观察</text><text class="s">{{d.watchlist.length}} 只</text></view>
+      <view wx:for="{{d.watchlist}}" wx:key="code" class="item between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view>
+          <text class="bold">{{item.name}}</text>
+          <text class="sub small num ml10">{{item.code}}</text>
+        </view>
+        <view>
+          <text class="num bold {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</text>
+          <text class="num small ml10 {{f.c(item.pct)}}">{{f.p(item.pct)}}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="footer-note">{{d.pnl_note || '仅同步电脑端衡势台账，手机端为只读展示，不连接券商下单。'}}</view>
+  </block>
+</view>

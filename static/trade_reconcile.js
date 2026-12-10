@@ -116,19 +116,28 @@ function renderRows(target, events, archive = false) {
 function renderSnapshot(result) {
   const { snapshot, changes } = result;
   const changed = new Map(changes.map(row => [row.code, row]));
+  const costLevels = result.cost_levels || {};
+  const costChanges = result.cost_plan_changes || [];
   const changeLabels = { added: '新增', updated: '更新', removed: '移除' };
   const positionPnl = [['broker_floating_pnl', '持仓盈亏'], ['broker_daily_pnl', '当日参考盈亏']]
     .filter(([key]) => snapshot.positions.some(row => row[key] != null));
+  const formatLevels = code => {
+    const lv = costLevels[code];
+    if (!lv) return '—';
+    const base = `止损 ${lv.stop_loss} / 一盈 ${lv.take_profit_1} / 二盈 ${lv.take_profit_2}`;
+    return lv.action_label ? `${base}（${lv.action_label}）` : base;
+  };
   const values = snapshot.positions.map(row => {
     const change = changed.get(row.code);
     const diff = (key, value) => change?.kind === 'updated' && change.before[key] !== value ?
       `${change.before[key]} → ${value}` : value;
     return [`${row.code} ${row.name}`, changeLabels[change?.kind] || '一致', diff('quantity', row.quantity),
       row.available_quantity ?? '待核验', diff('cost', row.cost), row.screenshot_price, money(row.market_value),
+      formatLevels(row.code),
       ...positionPnl.map(([key]) => money(row[key]))];
   });
   for (const row of changes.filter(row => row.kind === 'removed')) {
-    values.push([`${row.code} ${row.name}`, '移除', `${row.before.quantity} → 0`, '—', row.before.cost, '—', '—',
+    values.push([`${row.code} ${row.name}`, '移除', `${row.before.quantity} → 0`, '—', row.before.cost, '—', '—', '—',
       ...positionPnl.map(() => '—')]);
   }
   const target = byId('preview-rows');
@@ -138,8 +147,16 @@ function renderSnapshot(result) {
     '可取资金 ' + money(snapshot.withdrawable_cash), ...payouts.map(([key, label]) => label + ' ' + money(snapshot[key]))];
   if (snapshot.broker_daily_reference_pct != null) reported.push('当日参考收益率 ' + snapshot.broker_daily_reference_pct + '%');
   target.replaceChildren(element('p', reported.join(' · ')));
+  if (costChanges.length) {
+    const updatedCount = costChanges.filter(item => item.action !== 'removed_auto').length;
+    const removedCount = costChanges.filter(item => item.action === 'removed_auto').length;
+    const parts = [];
+    if (updatedCount) parts.push(`将按买入成本自动生成/更新 ${updatedCount} 只持仓的止损与两级止盈`);
+    if (removedCount) parts.push(`清理 ${removedCount} 只已清仓证券的旧成本计划`);
+    target.append(element('p', `按成本自动止损止盈：${parts.join('，')}；确认同步后将直接显示在主页「当前持仓行动」。`));
+  }
   if (values.length) target.append(tableWithRows('券商截图持仓核对',
-    ['证券', '台账变化', '持仓数量', '券商可卖', '成本', '截图现价', '市值', ...positionPnl.map(([, label]) => label)], values));
+    ['证券', '台账变化', '持仓数量', '券商可卖', '成本', '截图现价', '市值', '按成本止损 / 止盈① / 止盈②', ...positionPnl.map(([, label]) => label)], values));
   else target.append(element('p', '当前为零持仓。'));
 }
 
@@ -229,7 +246,8 @@ function snapshotTable(rows) {
 function collectSnapshot() {
   const snapshot = Object.fromEntries(snapshotFields.map(key => [key, fields['snapshot_' + key].value]));
   return { ...snapshot, holdings_table: fields.holdings_table.value, complete: fields.snapshot_complete.checked,
-    empty_positions: fields.empty_positions.checked };
+    empty_positions: fields.empty_positions.checked,
+    auto_cost_plans: fields.auto_cost_plans ? fields.auto_cost_plans.checked : true };
 }
 
 byId('snapshot-template').addEventListener('click', () => {

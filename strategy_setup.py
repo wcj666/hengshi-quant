@@ -10,6 +10,7 @@ import math
 import pandas as pd
 from portfolio_risk_overlay import market_regime
 from quote_health import parse_provider_time
+from strategy_defaults import FIXED_STOP_PCT, initial_stop_limits
 
 CN = ZoneInfo('Asia/Shanghai')
 
@@ -169,9 +170,10 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
     ecap = _floor(float(h.iloc[-1]) + 0.25 * atr, tick)
     d_dec = Decimal(str(ecap)) - Decimal(str(stop))
     d = float(d_dec)
-    max_stop_pct = min(0.08, max(0.03, 2.5 * atr / ecap)) if adaptive_stop_cap and ecap > 0 else 0.06
-    min_stop_ok = (d >= 0.8 * atr) if adaptive_stop_cap and atr > 0 else True
-    check('固定价格区间', 0 < stop < trigger <= ecap and 0 < d / ecap <= max_stop_pct and min_stop_ok,
+    stop_limits = initial_stop_limits(ecap, atr, adaptive=adaptive_stop_cap)
+    min_stop, max_stop_pct = stop_limits or (0.0, FIXED_STOP_PCT)
+    check('固定价格区间', stop_limits is not None and 0 < stop < trigger <= ecap
+          and d / ecap <= max_stop_pct + 1e-9 and d + 1e-8 >= min_stop,
           f'固定触发区间须非空，初始结构止损距离不得超过Ecap的{max_stop_pct*100:.1f}%'
           + ('且不窄于0.8×ATR14' if adaptive_stop_cap else ''))
     result['levels'] = {'trigger_price': trigger, 'entry_price': ecap, 'stop_loss': stop,
@@ -183,6 +185,7 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
                           'pullback_dates': [d.isoformat() for d in pull.date],
                           'pullback_mode': pullback_mode,
                           'vcp_range_ratio': vcp_range_ratio,
+                          'adaptive_stop_cap': adaptive_stop_cap,
                           'max_stop_pct_applied': round(max_stop_pct * 100.0, 2),
                           'pullback_volume3': pv3, 'prior_volume5': pv5,
                           'signal_volume_ratio5': float(v.iloc[-1]) / prev5,
@@ -210,12 +213,32 @@ def _calendar(value, today):
     return days
 
 
-def _trailing_reference(history, current, plan, mode, atr_mult, clock):
+TRAILING_MODES = ('ema10', 'ema20', 'ma10', 'atr')
+
+
+def first_target_quantity(initial_quantity):
+    return initial_quantity if initial_quantity < 200 else (initial_quantity // 200) * 100
+
+
+def _latest_completed_session(days, clock):
+    return next((day for day in reversed(days or []) if day < clock.date()
+                 or (day == clock.date() and clock.time() >= time(15, 5))), None)
+
+
+def completed_atr14(frame):
+    if len(frame) < 15:
+        return None
+    previous = frame['close'].shift(1)
+    true_range = pd.concat([frame['high'] - frame['low'], (frame['high'] - previous).abs(),
+                            (frame['low'] - previous).abs()], axis=1).max(axis=1)
+    return _number(true_range.tail(14).mean())
+
+
+def _trailing_reference(history, current, plan, mode, atr_mult, clock, days, observed_peak):
     """Compute completed-bar trailing exit level for post-TP1 runner shares."""
-    if mode not in ('ema10', 'ema20', 'ma10', 'atr'):
-        return None, None
     frame, error = completed_history(history, clock)
-    if error or frame is None or frame.empty:
+    expected = _latest_completed_session(days, clock)
+    if error or frame is None or frame.empty or expected is None or frame.date.iloc[-1] != expected:
         return None, None
     close = pd.to_numeric(frame['close'], errors='coerce').dropna()
     if mode in ('ema10', 'ema20'):
@@ -229,20 +252,15 @@ def _trailing_reference(history, current, plan, mode, atr_mult, clock):
             return None, None
         level = float(close.tail(10).mean())
         return round(level, 4), 'MA10跟踪'
-    if len(frame) < 15:
-        return None, None
-    hi = pd.to_numeric(frame['high'], errors='coerce')
-    lo = pd.to_numeric(frame['low'], errors='coerce')
-    cl = pd.to_numeric(frame['close'], errors='coerce')
-    prev_cl = cl.shift(1)
-    tr = pd.concat([(hi - lo), (hi - prev_cl).abs(), (lo - prev_cl).abs()], axis=1).max(axis=1)
-    atr14 = _number(tr.tail(14).mean())
+    atr14 = completed_atr14(frame)
     if not atr14:
         return None, None
-    candidates = [v for v in (current, _number(plan.get('peak_price')), _number(plan.get('actual_entry'))) if v]
+    candidates = [v for v in (current, _number(observed_peak), _number(plan.get('peak_price')),
+                              _number(plan.get('actual_entry'))) if v]
     buy_day = _day(plan.get('buy_date'))
     if buy_day is not None:
-        since = frame[frame['date'] >= buy_day]
+        # The entry day's daily high may have happened before the actual fill.
+        since = frame[frame['date'] > buy_day]
         if not since.empty:
             hi_since = _number(pd.to_numeric(since['high'], errors='coerce').max())
             if hi_since:
@@ -254,7 +272,8 @@ def _trailing_reference(history, current, plan, mode, atr_mult, clock):
     return (round(level, 4), f'{mult:g}×ATR吊灯跟踪') if level > 0 else (None, None)
 
 
-def exit_review(cfg, position, plan, price, history=None, trading_dates=None, now=None):
+def exit_review(cfg, position, plan, price, history=None, trading_dates=None, now=None, *,
+                execution_costs=None, observed_peak=None):
     """Review recorded fills. A touched target is never treated as a fill."""
     clock = _now(now)
     plan = plan or {}
@@ -267,35 +286,53 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
     initial_qty = int(plan.get('initial_quantity', quantity) or quantity)
     effective = max(stop or 0, actual or 0) if sold > 0 else stop
     buy = _day(plan.get('buy_date'))
-    price_first=cfg.get('strategy_v1',{}).get('exit_mode')=='price_first'
+    raw_v1 = cfg.get('strategy_v1') or {}
+    price_first = raw_v1.get('exit_mode') == 'price_first'
     days = _calendar(trading_dates, clock.date())
     age = len([d for d in days if buy <= d <= clock.date()]) if days and buy in days and buy <= clock.date() else None
     raise_to = actual if sold > 0 and actual and (not stop or stop < actual) else None
-    breakeven_r = _number(cfg.get('strategy_v1', {}).get('breakeven_r'))
+    breakeven_r = _number(raw_v1.get('breakeven_r'))
     breakeven_armed = False
+    breakeven = None
     if breakeven_r and actual and initial_stop and actual > initial_stop:
-        peak = max(v for v in (current, _number(plan.get('peak_price'))) if v is not None) if (current or _number(plan.get('peak_price'))) else None
-        if peak is not None and peak >= actual + breakeven_r * (actual - initial_stop):
+        peak = max((value for value in (current, _number(plan.get('peak_price')), _number(observed_peak))
+                    if value is not None), default=None)
+        threshold = Decimal(str(actual)) + Decimal(str(breakeven_r)) * (Decimal(str(actual)) - Decimal(str(initial_stop)))
+        if peak is not None and Decimal(str(peak)) >= threshold:
+            from trade_levels import breakeven_stop_estimate
+
             breakeven_armed = True
-            tick = _number(plan.get('tick_size')) or (0.001 if position.get('type') == 'etf' else 0.01)
-            be_price = float(((Decimal(str(actual)) * Decimal('1.002')) / Decimal(str(tick))).to_integral_value(rounding=ROUND_HALF_UP) * Decimal(str(tick)))
-            if not stop or stop < be_price:
-                raise_to = max(raise_to or 0.0, be_price)
-    raw_v1 = cfg.get('strategy_v1', {}) if isinstance(cfg.get('strategy_v1'), dict) else {}
+            breakeven = breakeven_stop_estimate(cfg, position, plan, execution_costs=execution_costs)
+            if breakeven and (not stop or stop < breakeven['price']):
+                first = _number(plan.get('take_profit_1'))
+                if current and breakeven['price'] < current and (not first or breakeven['price'] < first):
+                    raise_to = max(raise_to or 0.0, breakeven['price'])
     trailing_mode = raw_v1.get('trailing_mode', 'fixed')
+    use_trailing = trailing_mode in TRAILING_MODES
+    target_qty = first_target_quantity(initial_qty)
+    outstanding = max(0, target_qty - sold)
+    runner_active = use_trailing and target_qty > 0 and outstanding == 0
     trailing_atr_mult = _number(raw_v1.get('trailing_atr_mult')) or 2.0
     trailing_level, trailing_label = (None, None)
-    if sold > 0 and trailing_mode in ('ema10', 'ema20', 'ma10', 'atr'):
-        trailing_level, trailing_label = _trailing_reference(history, current, plan, trailing_mode, trailing_atr_mult, clock)
+    if runner_active:
+        trailing_level, trailing_label = _trailing_reference(
+            history, current, plan, trailing_mode, trailing_atr_mult, clock, days, observed_peak)
     result = {'action': 'hold', 'trigger': None, 'reason': '继续按已记录的固定计划复核。',
               'quantity': 0, 'days_held': age, 'pending': [], 'blockers': [],
               'stop_loss': effective, 'raise_stop_to': raise_to, 'breakeven_armed': breakeven_armed,
-              'breakeven_r': breakeven_r, 'trailing_mode': trailing_mode,
+              'breakeven_r': breakeven_r, 'breakeven_estimate': breakeven,
+              'observed_peak': _number(observed_peak),
+              'trailing_mode': trailing_mode, 'trailing_active': runner_active,
               'trailing_level': trailing_level, 'trailing_label': trailing_label,
               'broker_sellable_required': True, 'sellable': None,
               'note': '仅复核提醒；可卖数量、T+1、停牌、跌停及实际成交必须在券商核验。'}
-    if breakeven_armed and raise_to and (not stop or stop < raise_to):
-        result['pending'].append(f'浮盈已达 {breakeven_r:g}R，建议将固定止损上移至保本价 {raise_to:.3f}')
+    if breakeven and raise_to == breakeven['price'] and (not stop or stop < raise_to):
+        result['pending'].append(f'浮盈曾达 {breakeven_r:g}R，建议上移止损至估算保本价 {raise_to:.3f}'
+                                 f'（{breakeven["fee_basis"]}，含模型滑点）')
+    elif breakeven and (not stop or stop < breakeven['price']):
+        result['pending'].append('已达到保本观察门槛，估算保本价须低于现价和第一目标，暂不提示上移至该价')
+    if runner_active and trailing_level is None:
+        result['pending'].append('最近完整交易日日线或交易日历待核验，暂不使用跟踪止盈，继续核对固定止损')
     if not quantity:
         return result
     if not stop:
@@ -326,7 +363,7 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
         return result
     if current and effective and current <= effective:
         return action('stop', '触及固定止损（分批后剩余止损至少抬至原成交价），优先退出复核。')
-    if (sold > 0 and current and trailing_level is not None
+    if (runner_active and current and trailing_level is not None
             and (effective is None or trailing_level > effective) and current <= trailing_level):
         if trailing_mode in ('ema10', 'ema20'):
             if clock.time() >= time(14, 45):
@@ -342,11 +379,9 @@ def exit_review(cfg, position, plan, price, history=None, trading_dates=None, no
                 f'trailing_{trailing_mode}',
                 f'TP1后残仓跌破{trailing_label}（{trailing_level:.3f}），建议退出剩余仓位复核。',
             )
-    if current and _number(plan.get('take_profit_2')) and current >= float(plan['take_profit_2']):
+    if not use_trailing and current and _number(plan.get('take_profit_2')) and current >= float(plan['take_profit_2']):
         return action('take_profit_2', '触及盘前固定第二目标，退出剩余仓位复核。')
     if current and _number(plan.get('take_profit_1')) and current >= float(plan['take_profit_1']):
-        target_qty = initial_qty if initial_qty < 200 else (initial_qty // 200) * 100
-        outstanding = max(0, target_qty - sold)
         if outstanding:
             return action('take_profit_1', '触及固定第一目标；100股全退，至少200股约半仓向下取整到100股。仅成交记录可标记已完成。', outstanding)
     if price_first:
@@ -383,6 +418,7 @@ def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None, portfoli
     clock = _now(now)
     snapshot, quote = snapshot or {}, quote or {}
     blockers = []
+    account_blockers = []
     if (cfg.get('execution_preferences') or {}).get('mode') == 'exit_only':
         blockers.append('退出休息模式：暂停新增买入')
     plan = cfg.get('trade_plans', {}).get(code) or {}
@@ -404,12 +440,12 @@ def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None, portfoli
     if clock.time() < time(9, 45) or not (time(9, 45) <= clock.time() <= time(11, 30) or time(13) <= clock.time() <= time(15)):
         blockers.append('仅交易日9:45以后连续竞价时段复核新增')
     if not strategy or strategy.get('can_open', strategy.get('new_entries_allowed', False)) is not True:
-        blockers.append('V1账户状态未允许新增')
+        account_blockers.append('V1账户状态未允许新增')
     account = snapshot.get('strategy_account')
     from strategy_v1 import strategy_prefs
     if (not isinstance(account, dict) or account.get('opens_today', 0) >= strategy_prefs(cfg)['max_daily_opens']
             or account.get('paused') or account.get('needs_reconcile')):
-        blockers.append('当日新增已用、策略暂停或账户对账待完成')
+        account_blockers.append('当日新增已用、策略暂停或账户对账待完成')
     if snapshot.get('entry_costs_stale'):
         blockers.append('券商费用参数已更新，等待新一轮开仓测算')
     if plan.get('strategy_version') != '1.0' or plan.get('setup_verified') is not True:
@@ -442,8 +478,10 @@ def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None, portfoli
         blockers.append('当日涨停价状态未核验，暂停新增')
     if any(int(p.get('quantity', 0)) > 0 for p in cfg.get('positions', [])) and snapshot.get('quote_health', {}).get('provider_timestamps_verified') is not True:
         blockers.append('已有持仓的源时间戳未全部核验')
-    if blockers:
+    if blockers or not isinstance(account, dict):
+        blockers.extend(account_blockers)
         return result
+    blockers.extend(account_blockers)
     prices = {str(r.get('code')).zfill(6): r.get('price') for r in snapshot.get('quotes', []) if r.get('held') and _number(r.get('price'))}
     computed = compute(cfg, prices, fresh=True, watch_quotes=[{'code': code, 'name': quote.get('name', code), 'price': price,
                                                              'asset_type': quote.get('asset_type', 'stock')}],
@@ -452,8 +490,10 @@ def evaluate_entry(cfg, code, quote, snapshot, *, setup=None, now=None, portfoli
     gate = computed.get('strategy') or {}
     size = next((s for s in computed.get('sizing', []) if str(s.get('code')).zfill(6) == code), {})
     result['entry_economics'] = size
-    if not computed.get('valid') or computed.get('over_budget') or gate.get('can_open', gate.get('new_entries_allowed', False)) is not True or (size.get('max_buy_shares') or 0) < 100:
+    if (not computed.get('valid') or computed.get('over_budget')
+            or gate.get('can_open', gate.get('new_entries_allowed', False)) is not True
+            or (size.get('max_buy_shares') or 0) < 100):
         blockers.append(size.get('reason') or '最新账户重算未通过新增约束')
-    else:
+    elif not blockers:
         result.update(allowed=True, max_buy_shares=size['max_buy_shares'], reward_risk=size.get('reward_risk'))
     return result

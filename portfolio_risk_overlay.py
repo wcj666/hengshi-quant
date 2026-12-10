@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import math
 import pandas as pd
-from strategy_defaults import V1_DEFAULTS
+from strategy_defaults import (
+    CORRELATED_RISK_MULTIPLIER, V1_DEFAULTS, V2_RECOMMENDED,
+    WEAK_REBOUND_RISK_MULTIPLIER, default_risk_percentages,
+)
 
 
 def _finite(value):
@@ -23,7 +26,7 @@ def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEF
 
     Uses completed benchmark daily bars only:
       - bear_defensive: close <= MA20 or MA20 not rising vs 5 sessions ago -> 0x risk / 0% exposure
-      - weak_rebound:   close > MA20 & MA20 rising, but MA20 <= MA60 or breadth < 45% -> 0.5x risk / 30% exposure
+      - weak_rebound:   close > MA20 & MA20 rising, but MA20 <= MA60 or breadth < 45% -> 0.6x risk / half exposure
       - strong_bull:    close > MA20 > MA60 & MA20 rising & healthy breadth -> 1.0x risk / configured exposure
     """
     result = {
@@ -59,8 +62,9 @@ def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEF
     if ma20 <= ma60 or weak_breadth:
         weak_cap = round(base_exp * 0.5, 2)
         reason = '市场宽度偏弱' if weak_breadth else 'MA20仍在MA60下方'
-        result.update(regime='weak_rebound', label=f'弱反弹/震荡（{reason}，仓位上限{weak_cap:g}%、单笔风险缩至60%）',
-                      risk_multiplier=0.6, exposure_cap_pct=weak_cap)
+        result.update(regime='weak_rebound',
+                      label=f'弱反弹/震荡（{reason}，仓位上限{weak_cap:g}%、单笔风险缩至{WEAK_REBOUND_RISK_MULTIPLIER:.0%}）',
+                      risk_multiplier=WEAK_REBOUND_RISK_MULTIPLIER, exposure_cap_pct=weak_cap)
         return result
     result.update(regime='strong_bull', label='强多头（指数站稳MA20>MA60且上升，按标准上限）',
                   risk_multiplier=1.0, exposure_cap_pct=base_exp)
@@ -112,7 +116,7 @@ def _close_series(frame):
 
 
 def correlation_check(candidate_frame, held_frames, *, benchmark_frame=None,
-                      max_pair_corr=0.75, window=60, min_overlap=20):
+                      max_pair_corr=V2_RECOMMENDED['max_pair_correlation'], window=60, min_overlap=20):
     """Check 60-day daily return correlation between a candidate and existing holdings."""
     cand = _close_series(candidate_frame)
     result = {
@@ -174,7 +178,7 @@ def correlation_check(candidate_frame, held_frames, *, benchmark_frame=None,
 
 def combine_risk_scaling(settings, *, regime_info=None, dd_info=None, corr_info=None,
                          vol_info=None, progressive_info=None, cppi_info=None,
-                         regime_sizing=False, correlation_action='halve'):
+                         regime_sizing=False, correlation_action=V2_RECOMMENDED['correlation_action']):
     """Combine active overlays into tightened per-trade risk and max exposure caps."""
     base_risk = float(settings['per_trade_risk'])
     base_exp = float(settings['max_exposure_pct'])
@@ -233,10 +237,18 @@ def combine_risk_scaling(settings, *, regime_info=None, dd_info=None, corr_info=
             risk_mult = 0.0
             reasons.append(corr_info['warning'] + '，已阻断新开')
         elif correlation_action == 'halve':
-            risk_mult = min(risk_mult, 0.6)
-            reasons.append(corr_info['warning'] + '，单笔风险缩至60%')
+            risk_mult = min(risk_mult, CORRELATED_RISK_MULTIPLIER)
+            reasons.append(corr_info['warning'] + f'，单笔风险缩至{CORRELATED_RISK_MULTIPLIER:.0%}')
         elif correlation_action == 'warn':
             reasons.append(corr_info['warning'])
+
+    if corr_info and corr_info.get('missing_codes'):
+        missing = '相关性日线待核验：' + '、'.join(corr_info['missing_codes'])
+        if correlation_action == 'block':
+            blocked = True
+            risk_mult = 0.0
+            missing += '，暂停新增'
+        reasons.append(missing)
 
     effective_risk = 0.0 if blocked else max(fee_floor + 1.0, round(base_risk * risk_mult, 2))
     effective_risk = min(base_risk, effective_risk)
@@ -254,10 +266,9 @@ def resolve_dynamic_limits(equity, settings, raw_v1=None):
 
     When sizing_mode == 'percent' (or per_trade_risk_pct / loss_budget_pct is configured),
     computes dynamic RMB budgets from current equity with hard safety percentage ceilings:
-      - per_trade_risk_pct capped at <= 1.5% NAV (default 0.5% NAV)
-      - loss_budget_pct capped at <= 10.0% NAV (default 4.0% NAV)
-      - pause_drawdown_pct capped at <= loss_budget_pct * 0.5 (default 2.0% NAV)
-      - reduce_drawdown_pct capped at <= loss_budget_pct * 0.8 (default 3.2% NAV)
+      - per_trade_risk_pct capped at 1.5% NAV
+      - loss_budget_pct capped at 10.0% NAV
+      - drawdown thresholds ordered within the budget, defaulting to half and 80% of it
     Falls back transparently to legacy V1 fixed-RMB limits when percent mode is not enabled.
     """
     raw = raw_v1 if isinstance(raw_v1, dict) else {}
@@ -279,10 +290,11 @@ def resolve_dynamic_limits(equity, settings, raw_v1=None):
             return default
         return min(val, hard_cap)
 
-    risk_pct = _clamped_pct('per_trade_risk_pct', 0.5, 1.5)
-    budget_pct = _clamped_pct('loss_budget_pct', 4.0, 10.0)
-    pause_pct = min(_clamped_pct('pause_drawdown_pct', budget_pct * 0.5, budget_pct), budget_pct)
-    reduce_pct = min(max(pause_pct, _clamped_pct('reduce_drawdown_pct', budget_pct * 0.8, budget_pct)), budget_pct)
+    budget_pct = _clamped_pct('loss_budget_pct', V2_RECOMMENDED['loss_budget_pct'], 10.0)
+    defaults = default_risk_percentages(budget_pct)
+    risk_pct = _clamped_pct('per_trade_risk_pct', defaults['per_trade_risk_pct'], 1.5)
+    pause_pct = _clamped_pct('pause_drawdown_pct', defaults['pause_drawdown_pct'], budget_pct)
+    reduce_pct = max(pause_pct, _clamped_pct('reduce_drawdown_pct', defaults['reduce_drawdown_pct'], budget_pct))
 
     per_trade_risk = round(eq * risk_pct / 100.0, 2)
     cap_yuan = _finite(raw.get('max_per_trade_risk_yuan'))

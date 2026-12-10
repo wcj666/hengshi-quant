@@ -37,13 +37,25 @@ class MaximNotificationTests(TestCase):
     def test_desktop_banner_places_the_same_action_before_the_evidence(self):
         action = '先核对券商可卖量，再复核减仓计划。'
         hit = match(action=action)
-        with patch('maxim_notifications.platform.system', return_value='Darwin'), \
-             patch('maxim_notifications.subprocess.run') as osascript:
+        with patch('maxim_notifications.submit_desktop_notification', return_value=True) as submit:
             self.assertTrue(send_desktop(hit, sound=True))
-        argv = osascript.call_args.args[0]
-        self.assertEqual(argv[-4:], [f'怎么办：{action}\n{hit["evidence"]}',
-                                     f'衡势 · 大A祖训 · {hit["label"]}',
-                                     f'{hit["scope"]} · {hit["moment"]}', 'sound'])
+        submit.assert_called_once_with(f'衡势 · 大A祖训 · {hit["label"]}',
+                                      f'{hit["scope"]} · {hit["moment"]}',
+                                      f'怎么办：{action}\n{hit["evidence"]}', sound=True)
+
+    def test_desktop_trade_notice_forwards_complete_explanation(self):
+        from intraday_monitor import native_notice
+
+        event = {'name': '测试标的', 'kind': '价格观察', 'price': 10, 'level': 11,
+                 'reason': '触发原因一\n下一步，核对券商报价。', 'sound': True}
+        with (patch('intraday_monitor.platform.system', return_value='Darwin'),
+              patch('intraday_monitor.submit_desktop_notification', return_value=True) as submit,
+              patch('intraday_monitor.voice_notice') as voice):
+            self.assertTrue(native_notice(event))
+        voice.assert_called_once_with(event)
+        self.assertEqual(submit.call_args.args[1], '测试标的 · 价格观察')
+        self.assertIn(event['reason'], submit.call_args.args[2])
+        self.assertTrue(submit.call_args.kwargs['sound'])
 
     def test_one_notice_per_subject_rule_and_trading_day(self):
         send = Mock(return_value=True)

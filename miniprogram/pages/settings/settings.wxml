@@ -1,0 +1,43 @@
+<view class="container">
+  <view class="card">
+    <view class="card-title"><text class="t">连接衡势网关</text><text class="link" bindtap="resetDefault">恢复默认地址</text></view>
+
+    <view class="field">
+      <view class="label small sub">网关地址</view>
+      <input class="input" value="{{base}}" placeholder="http://127.0.0.1:8766 或内网穿透 HTTPS 地址"
+        placeholder-style="color:#5d6578" bindinput="onBaseInput" />
+    </view>
+
+    <view class="field mt24">
+      <view class="label small sub">访问令牌（Bearer Token）</view>
+      <input class="input" value="{{token}}" placeholder="hs_xxxxxxxx..."
+        placeholder-style="color:#5d6578" bindinput="onTokenInput" />
+    </view>
+
+    <view class="btn mt24" hover-class="btn-hover" bindtap="saveAndTest">
+      {{testing ? '正在检测连接...' : '保存并测试连接'}}
+    </view>
+
+    <view wx:if="{{result}}" class="notice mt24 {{result.ok ? 'info' : 'danger'}}">
+      {{result.text}}
+    </view>
+  </view>
+
+  <view class="card guide">
+    <view class="bold">三种连接方式说明</view>
+    <view class="g-item mt16">
+      <view class="bold small">1. 电脑开发者工具调试</view>
+      <view class="sub small mt4">网关地址填 <text class="num blue">http://127.0.0.1:8766</text>，工具右上角「详情 → 本地设置」勾选「不校验合法域名」。</view>
+    </view>
+    <view class="g-item mt16">
+      <view class="bold small">2. 手机同 Wi-Fi 局域网直连</view>
+      <view class="sub small mt4">Mac 启动网关时加上 <text class="num">--host 0.0.0.0</text>，此处填 Mac 的局域网 IP（如 <text class="num">http://192.168.x.x:8766</text>），手机预览时点右上角「··· → 打开调试」。</view>
+    </view>
+    <view class="g-item mt16">
+      <view class="bold small">3. 外网 / 小圈子使用</view>
+      <view class="sub small mt4">用 Cloudflare Tunnel / cpolar / frp 将 <text class="num">127.0.0.1:8766</text> 映射为公网 HTTPS 地址填入此处，并给每人生成一个独立令牌。</view>
+    </view>
+  </view>
+
+  <view class="footer-note">本小程序只读访问衡势网关，不会修改电脑端持仓台账，也不连接券商下单。</view>
+</view>

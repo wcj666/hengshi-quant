@@ -9,7 +9,7 @@ import argparse
 import json
 from pathlib import Path
 
-from strategy_defaults import initial_v1_rules
+from strategy_defaults import V2_RECOMMENDED, initial_v1_rules
 from v1_backtest import run_backtest
 from v1_backtest_data import demo_bundle, load_bundle
 
@@ -52,28 +52,10 @@ def default_variants(base_rules=None):
             'trailing_mode': 'atr',
             'trailing_atr_mult': 2.0,
         }, ('take_profit_2',)),
-        ('modern_v2_dynamic', '现代 V2 动态版（0.5%净值风险+CPPI+15%波目标+VCP+EMA10跟踪）', {
+        ('modern_v2_dynamic', '现代 V2 动态版（推荐配置）', {
             **base,
-            'sizing_mode': 'percent',
-            'per_trade_risk_pct': 0.5,
-            'loss_budget_pct': 4.0,
-            'pause_drawdown_pct': 2.0,
-            'reduce_drawdown_pct': 3.2,
-            'cppi_drawdown': True,
-            'vol_target_pct': 15.0,
-            'regime_sizing': True,
-            'correlation_guard': True,
-            'max_pair_correlation': 0.75,
-            'correlation_action': 'halve',
-            'dynamic_fee_reserve': True,
-            'pullback_mode': 'vcp',
-            'adaptive_stop_cap': True,
-            'min_close_position': 0.60,
-            'require_positive_rs': True,
-            'rank_by_strength': True,
-            'breakeven_r': 1.2,
-            'trailing_mode': 'ema10',
-        }, ('take_profit_2',)),
+            **V2_RECOMMENDED,
+        }, ()),
     ]
 
 

@@ -1,0 +1,10 @@
+.month-btn { font-size: 24rpx; color: var(--blue); padding: 8rpx 16rpx; background: var(--card-2); border-radius: 10rpx; }
+.month-title { font-size: 32rpx; }
+.mt12 { margin-top: 12rpx; }
+.ev-card { position: relative; border-left: 6rpx solid var(--line); }
+.ev-card.risk-high { border-left-color: var(--up); }
+.ev-card.risk-mid { border-left-color: var(--gold); }
+.ev-card.is-passed { opacity: 0.78; }
+.ev-card .tag { margin-top: 0; }
+.ev-title { font-size: 30rpx; line-height: 1.4; }
+.ev-foot { border-top: 1rpx solid var(--line); padding-top: 14rpx; }

@@ -417,16 +417,17 @@ def persist_alerts(df,mode,notify=False):
     try: sent=set(json.loads(keys_path.read_text(encoding='utf-8')))
     except (OSError,ValueError):sent=set()
     today=datetime.now().strftime('%Y-%m-%d');cnt=0
-    import subprocess
+    from desktop_notice import submit_desktop_notification
     for _,row in df.iterrows():
         key=f'{today}:{row["code"]}:{row["type"]}'
         if key in sent:continue
-        msg=f'{row["name"]}: {row["type"]}，请打开报告核实行情'
-        script='display notification '+json.dumps(msg,ensure_ascii=False)+' with title '+json.dumps('A股量化助手',ensure_ascii=False)
-        try:
-            subprocess.run(['osascript','-e',script],timeout=8,check=True,capture_output=True)
-            sent.add(key);cnt+=1
-        except Exception as e:print('本地通知失败:',e,file=sys.stderr)
+        subtitle=f'{row["name"]} · {row["type"]}'
+        body=f'{row["detail"]}\n\n请在衡势的盘后报告中核实行情。'
+        submitted=submit_desktop_notification('衡势 · 盘后提醒',subtitle,body)
+        if submitted is not False:
+            sent.add(key)
+        if submitted is True:
+            cnt+=1
     keys_path.write_text(json.dumps(sorted(x for x in sent if x[:10]>=today),ensure_ascii=False),encoding='utf-8')
     return cnt
 

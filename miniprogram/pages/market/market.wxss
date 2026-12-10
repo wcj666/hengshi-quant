@@ -1,0 +1,21 @@
+.market-brand { gap: 14rpx; margin: 0 4rpx 20rpx; font-size: 32rpx; }
+.market-brand-logo { flex: none; width: 52rpx; height: 52rpx; border-radius: 12rpx; }
+.card-title-t { font-size: 32rpx; font-weight: 600; }
+.temp { display: flex; align-items: baseline; }
+.thermo { position: relative; height: 20rpx; }
+.thermo-track { position: absolute; left: 0; right: 0; top: 6rpx; height: 8rpx; border-radius: 4rpx; background: linear-gradient(90deg, #1fbf75, #4c8dff 40%, #f5b83d 65%, #f2495c); }
+.thermo-dot { position: absolute; top: 0; width: 20rpx; height: 20rpx; margin-left: -10rpx; border-radius: 50%; background: #fff; box-shadow: 0 0 0 4rpx rgba(255, 255, 255, 0.2); }
+.headline { background: var(--card-2); border-radius: 14rpx; padding: 16rpx 20rpx; font-size: 26rpx; }
+.headline .tag { margin-top: 0; }
+.dist { display: flex; height: 10rpx; border-radius: 5rpx; overflow: hidden; }
+.dist-up { background: var(--up); }
+.dist-flat { background: #5d6578; }
+.dist-down { flex: 1; background: var(--down); }
+.part { margin-bottom: 20rpx; }
+.part:last-child { margin-bottom: 0; }
+.idx-scroll { white-space: nowrap; margin-bottom: 20rpx; }
+.idx-card { display: inline-block; vertical-align: top; width: 300rpx; margin-right: 16rpx; background: var(--card); border: 1rpx solid var(--line); border-radius: 20rpx; padding: 22rpx; white-space: normal; box-sizing: border-box; }
+.idx-card .tag { margin: 0; }
+.idx-price { font-size: 40rpx; font-weight: 700; margin-top: 12rpx; }
+.idx-meta { margin-top: 14rpx; border-top: 1rpx solid var(--line); padding-top: 10rpx; line-height: 1.8; }
+.setup { text-align: center; padding: 50rpx 30rpx; }

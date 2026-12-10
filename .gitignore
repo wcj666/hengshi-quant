@@ -20,3 +20,6 @@ __pycache__/
 node_modules/
 .DS_Store
 *.zip
+mp_gateway.local.json
+miniprogram/utils/local.js
+miniprogram/project.private.config.json

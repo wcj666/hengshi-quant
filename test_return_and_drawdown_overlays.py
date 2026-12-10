@@ -168,7 +168,7 @@ class ReturnAndDrawdownOverlayTests(unittest.TestCase):
         rules_trail = {**initial_v1_rules(), 'trailing_mode': 'atr', 'trailing_atr_mult': 2.0}
         res_trail = run_backtest(bundle2, '2024-06-17', '2024-06-19', rules=rules_trail,
                                  disabled_profit_targets=('take_profit_2',))
-        self.assertEqual([f['reason'] for f in res_trail['fills']], ['breakout', 'take_profit_1', 'stop_loss'])
+        self.assertEqual([f['reason'] for f in res_trail['fills']], ['breakout', 'take_profit_1', 'trailing_atr'])
 
     def test_t_engine_adaptive_atr_and_strong_trend_guard(self):
         t0 = datetime(2026, 11, 18, 9, 31, tzinfo=CN)

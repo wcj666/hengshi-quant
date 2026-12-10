@@ -1,75 +1,323 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>模拟持仓 · 衡势</title><link rel="icon" href="/static/hengshi-logo.svg"><link rel="stylesheet" href="/static/paper_contest.css?v=4"><script src="/static/paper_contest.js?v=6" defer></script>{% include '_live_reminder_assets.html' %}</head>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>模拟持仓 · 短线自动模拟 · 衡势</title>
+<link rel="icon" href="/static/hengshi-logo.svg">
+<link rel="stylesheet" href="/static/paper_contest.css?v=5">
+<script src="/static/paper_contest.js?v=7" defer></script>
+{% include '_live_reminder_assets.html' %}
+</head>
 <body><main>
-<header><div class="brand"><img src="/static/hengshi-logo.svg" alt="衡势"><div><span class="eyebrow">衡势 · 模拟账户</span><h1>我的模拟持仓</h1></div></div><div class="actions"><a href="/">返回研究台</a><button id="refresh" type="button">刷新行情</button></div></header>
-<div class="intro"><p><strong>独立虚拟账户</strong> · 初始资金和持仓照录期初截图，之后独立模拟操作。</p><span id="period">读取交易安排…</span></div>
-<div id="status" class="status" role="status">正在读取模拟账本…</div>
-<p id="refresh-status" class="refresh-status" role="status">正在读取后台取价状态…</p>
-<section class="metrics" aria-label="模拟账户概览">
-<article><span>最近估算总资产</span><strong id="equity">—</strong><small id="source">—</small></article>
-<article><span id="daily-label">当日盈亏</span><strong id="daily-pnl">—</strong><small id="daily-basis">等待读取收盘基准</small></article>
-<article><span>累计净盈亏</span><strong id="pnl">—</strong><small id="return">从期初净值计起</small></article>
-<article><span>可用模拟现金</span><strong id="cash">—</strong><small id="exposure">—</small></article>
-<article><span>虚拟成交记录</span><strong id="trade-count">—</strong><small id="drawdown">—</small></article>
-</section>
-<section class="panel" aria-labelledby="paper-discipline-title">
-<div class="panel-head"><div><h2 id="paper-discipline-title">风控与复盘</h2><p id="paper-discipline-mode">正在读取模拟策略规则…</p></div><a href="/backtest/validation">回测验证</a></div>
-<dl id="paper-discipline" class="paper-discipline"></dl>
-<div id="paper-resume-review" class="risk-review operation" hidden>
-<h3>恢复开仓复核</h3>
-<ul id="paper-resume-blockers"></ul>
-<form id="paper-resume-form" hidden>
-<label class="reason-field">恢复依据<textarea name="reason" rows="2" maxlength="300" required></textarea></label>
-<div class="operation-actions"><button class="operation-primary" type="submit">预览恢复条件</button></div>
-</form>
-<dl id="paper-resume-details" class="risk-details" hidden></dl>
-<button id="paper-resume-confirm" class="operation-confirm" type="button" hidden>确认恢复模拟开仓</button>
-<p id="paper-resume-status" class="operation-status" role="status" hidden></p>
+<header>
+  <div class="brand">
+    <img src="/static/hengshi-logo.svg" alt="衡势">
+    <div>
+      <span class="eyebrow">衡势 · 短线自动模拟实战</span>
+      <h1>我的模拟持仓</h1>
+    </div>
+  </div>
+  <div class="actions">
+    <a href="/">返回研究台</a>
+    <button id="st-tick" class="btn-accent" type="button">立即巡检</button>
+    <button id="refresh" type="button">刷新行情</button>
+  </div>
+</header>
+
+<div class="intro">
+  <p><strong>独立虚拟账户</strong> · 交易时段每 60 秒自动按短线规则巡检买卖（T+1 / 防追高 / 刚性止损 / 分批止盈 / 移动锁利 / 定时换血），绝不触碰实盘配置。</p>
+  <span id="st-session-badge" class="badge neutral-badge">读取状态…</span>
 </div>
+
+<section class="st-banner" aria-label="短线引擎状态与大盘情绪控仓">
+  <div class="st-banner-main">
+    <div id="st-status" class="status" role="status">正在读取短线模拟账本…</div>
+    <div class="st-gate-row">
+      <span id="st-gate-pill" class="badge info-badge">大盘情绪闸门加载中…</span>
+      <span id="st-rule-summary" class="st-rule-summary">—</span>
+    </div>
+  </div>
+  <div class="st-banner-actions">
+    <button id="st-toggle-auto" type="button" class="toggle-btn">切换自动交易</button>
+  </div>
 </section>
-<section class="panel"><div class="panel-head"><div><h2>当前模拟持仓</h2><p>逐只当日盈亏按行情昨收、当日虚拟成交和费用计算。账户当日盈亏也包含已清仓证券。</p></div><span id="holding-count" class="tag">—</span></div>
-<div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 可卖</th><th>账面成本</th><th>估值价 / 市值</th><th>当日盈亏</th><th>持仓模拟盈亏</th><th>退出复核</th><th>操作</th></tr></thead><tbody id="holdings"><tr><td colspan="8">账本加载中…</td></tr></tbody></table></div>
+
+<section class="metrics" aria-label="短线模拟账户概览">
+  <article>
+    <span>短线模拟总资产</span>
+    <strong id="st-equity">—</strong>
+    <small id="st-updated">等待巡检</small>
+  </article>
+  <article>
+    <span>累计净盈亏</span>
+    <strong id="st-pnl">—</strong>
+    <small id="st-return">初始虚拟本金 —</small>
+  </article>
+  <article>
+    <span>可用模拟现金</span>
+    <strong id="st-cash">—</strong>
+    <small id="st-exposure">当前仓位 —</small>
+  </article>
+  <article>
+    <span>已平仓胜率 / 笔数</span>
+    <strong id="st-winrate">—</strong>
+    <small id="st-realized">已实现盈亏 —</small>
+  </article>
+  <article>
+    <span>最大观察回撤</span>
+    <strong id="st-drawdown">—</strong>
+    <small id="st-fees">累计模拟费用 —</small>
+  </article>
 </section>
-<section class="panel operation" id="paper-exit-review" aria-labelledby="paper-exit-title" hidden>
-<div class="panel-head"><div><h2 id="paper-exit-title" tabindex="-1">固定退出计划</h2><p id="paper-exit-security"></p></div></div>
-<div class="operation-content">
-<form id="paper-exit-form">
-<div class="order-fields risk-fields">
-<label>行业或 ETF 类别（可选）<input name="sector" maxlength="40" placeholder="按核验资料填写"></label>
-<label>分类来源（HTTPS）<input type="url" name="source" maxlength="500" placeholder="填写已核验来源链接"></label>
-</div>
-<div class="operation-actions"><button class="operation-primary" type="submit">预览退出计划</button></div>
-</form>
-<dl id="paper-exit-details" class="risk-details" hidden></dl>
-<button id="paper-exit-confirm" class="operation-confirm" type="button" hidden>确认保存计划</button>
-<p id="paper-exit-status" class="operation-status" role="status" hidden></p>
-</div>
+
+<section class="panel" aria-labelledby="st-holdings-title">
+  <div class="panel-head">
+    <div>
+      <h2 id="st-holdings-title">当前短线模拟持仓</h2>
+      <p>自动执行刚性止损、第一止盈半仓落袋并上移保本止损、第二止盈全清、移动回撤锁利，以及尾盘滞涨/超期换血。</p>
+    </div>
+    <span id="st-holding-count" class="tag">0 只持仓</span>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>证券</th>
+          <th>持仓 / 可卖</th>
+          <th>成本 / 现价</th>
+          <th>浮动盈亏</th>
+          <th>持有天数</th>
+          <th>自动止损 / 止盈纪律</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="st-holdings"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </div>
 </section>
-<section class="panel operation" id="paper-operation" aria-labelledby="paper-operation-title">
-<div class="panel-head"><div><h2 id="paper-operation-title">模拟买卖</h2><p>先核验盘口与数量，确认后记入模拟账本。</p></div><span class="tag">虚拟账户</span></div>
-<div class="operation-content">
-<p id="paper-session" class="operation-hint">正在读取操作状态…</p>
-<form id="paper-order-form">
-<div class="order-fields">
-<label>方向<select id="paper-side" name="side"><option value="sell">模拟卖出</option><option value="buy">模拟买入</option></select></label>
-<label>证券代码<input id="paper-code" name="code" type="text" list="paper-securities" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="输入六位代码" autocomplete="off" required><datalist id="paper-securities"></datalist></label>
-<label>数量（股／份）<input id="paper-quantity" name="quantity" type="number" min="1" step="1" required></label>
-<button id="paper-fill-sellable" class="holding-action fill-sellable" type="button" hidden>填入可卖量</button>
-</div>
-<p id="paper-inventory" class="operation-hint">选择证券后显示持仓和可卖数量。</p>
-<label class="reason-field">操作依据<textarea id="paper-reason" name="reason" placeholder="例如：仓位过重，按计划分批减仓" rows="2" maxlength="300" required></textarea></label>
-<div class="operation-actions"><button class="operation-primary" id="paper-preview-button" type="submit" disabled>预览模拟成交</button></div>
-</form>
-<p id="paper-order-status" class="operation-status" role="status" hidden></p>
-<section id="paper-preview" class="order-preview" aria-labelledby="paper-preview-title" hidden>
-<div class="preview-head"><h3 id="paper-preview-title" tabindex="-1">成交预览</h3><small id="paper-preview-expiry"></small></div>
-<dl id="paper-preview-details"></dl>
-<p id="paper-preview-note" class="operation-hint"></p>
-<button class="operation-confirm" id="paper-confirm-button" type="button">确认模拟成交</button>
+
+<section class="panel" aria-labelledby="st-candidates-title">
+  <div class="panel-head">
+    <div>
+      <h2 id="st-candidates-title">短线候选观察池（实时评分）</h2>
+      <p>自动汇聚短线自定池、我的自选（只读参考）、盘后优选与强势活跃池，按盘中涨幅甜点区、VWAP 承接、换手与均线趋势打分，拒绝追高和涨停封板。</p>
+    </div>
+    <span id="st-candidate-count" class="tag">0 只观察</span>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>证券 / 来源</th>
+          <th>现价 / 日内涨幅</th>
+          <th>换手率</th>
+          <th>分时均价 / MA5</th>
+          <th>短线评分</th>
+          <th>判定 / 拦截原因</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="st-candidates"><tr><td colspan="7" class="empty">点击「立即巡检」或等待交易时段自动拉取候选池…</td></tr></tbody>
+    </table>
+  </div>
 </section>
-</div>
+
+<section class="panel" aria-labelledby="st-trades-title">
+  <div class="panel-head">
+    <div>
+      <h2 id="st-trades-title">短线虚拟成交记录</h2>
+      <p>交易日的连续竞价时段内，按 90 秒内的源报价和最优档剩余可见量模拟成交。按模型估算佣金（万 2.5、最低 5 元）、卖出印花税（万 5）和过户费（万 0.1）。</p>
+    </div>
+    <span id="st-trade-count" class="tag">0 笔成交</span>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>证券</th>
+          <th>方向 / 数量</th>
+          <th>成交价</th>
+          <th>实现盈亏 / 费用</th>
+          <th>触发类型与依据</th>
+        </tr>
+      </thead>
+      <tbody id="st-trades"><tr><td colspan="6" class="empty">暂无短线模拟成交</td></tr></tbody>
+    </table>
+  </div>
 </section>
-<section class="panel"><div class="panel-head"><div><h2>虚拟成交</h2><p>只记录实际巡检时取得有效盘口的估计成交，非券商成交回报。</p></div></div><div class="scroll"><table><thead><tr><th>时间</th><th>证券</th><th>方向 / 数量</th><th>估计成交价</th><th>费用 / 额外滑点</th><th>依据</th></tr></thead><tbody id="trades"><tr><td colspan="6">—</td></tr></tbody></table></div></section>
-<section class="foot"><p id="costs">—</p><p id="opening">—</p><p>后台在交易时段每30秒取价，页面每15秒更新显示。“刷新行情”可主动请求取价，同样受30秒频率限制。Mac需运行软件并保持联网。</p></section>
+
+<section class="panel" aria-labelledby="st-logs-title">
+  <div class="panel-head">
+    <div>
+      <h2 id="st-logs-title">短线引擎决策日志</h2>
+      <p>透明记录每次自动巡检为什么买入、为什么卖出、或为什么保持观望。</p>
+    </div>
+    <span id="st-log-count" class="tag">0 条记录</span>
+  </div>
+  <ul id="st-logs" class="decision-log"><li class="empty">暂无巡检日志</li></ul>
+</section>
+
+<details id="st-controls" class="panel st-controls">
+  <summary class="panel-head controls-summary">
+    <div>
+      <h2>短线参数配置、手动模拟买卖与账户重置</h2>
+      <p>可按自己的短线风格调整止损/止盈/周期/自定观察池，或手工在虚拟账本中模拟建仓/卖出、重置虚拟本金。</p>
+    </div>
+    <span class="tag">展开设置</span>
+  </summary>
+  <div class="operation-content">
+    <div class="st-control-block">
+      <h3>1. 短线自动策略参数</h3>
+      <form id="st-settings-form" class="st-form">
+        <div class="st-checks">
+          <label class="check-label"><input type="checkbox" name="auto_enabled"><span>开启交易时段自动短线买卖（09:30–11:30 / 13:00–15:00）</span></label>
+          <label class="check-label"><input type="checkbox" name="follow_market_pulse"><span>联动大盘情绪温度自动控仓（冰点停买 / 低迷 ≤35% / 震荡 ≤60%）</span></label>
+        </div>
+        <div class="st-grid">
+          <label>刚性止损 (%)<input type="number" name="stop_loss_pct" step="0.5" min="1.5" max="12" required></label>
+          <label>第一止盈·半仓 (%)<input type="number" name="tp1_pct" step="0.5" min="3" max="30" required></label>
+          <label>第二止盈·全清 (%)<input type="number" name="tp2_pct" step="0.5" min="6" max="60" required></label>
+          <label>移动止盈激活 (%)<input type="number" name="trailing_arm_pct" step="0.5" min="2" max="20" required></label>
+          <label>高点回撤锁利 (%)<input type="number" name="trailing_drawdown_pct" step="0.5" min="1" max="10" required></label>
+          <label>最长持有交易日<input type="number" name="max_hold_days" step="1" min="2" max="20" required></label>
+          <label>最大持股数量<input type="number" name="max_positions" step="1" min="1" max="10" required></label>
+          <label>单票仓位上限 (%)<input type="number" name="max_single_pct" step="1" min="10" max="50" required></label>
+          <label>总仓位上限 (%)<input type="number" name="max_exposure_pct" step="5" min="20" max="100" required></label>
+          <label>单日最多新开笔数<input type="number" name="max_daily_buys" step="1" min="1" max="5" required></label>
+          <label>启动涨幅下限 (%)<input type="number" name="min_intraday_pct" step="0.5" min="-3" max="8" required></label>
+          <label>防追高上限 (%)<input type="number" name="max_intraday_pct" step="0.5" min="2" max="9.5" required></label>
+          <label>最低短线评分<input type="number" name="min_buy_score" step="1" min="45" max="90" required></label>
+        </div>
+        <label class="pool-field">短线自定观察池（6 位沪深代码，逗号或空格分隔，优先纳入候选打分）
+          <input type="text" name="custom_pool" placeholder="例如：603009, 000417, 600839">
+        </label>
+        <div class="operation-actions">
+          <button type="submit" class="operation-primary" id="st-settings-save">保存短线参数</button>
+        </div>
+        <p id="st-settings-status" class="operation-status" role="status" hidden></p>
+      </form>
+    </div>
+
+    <div class="st-control-block operation">
+      <h3>2. 手工短线模拟买卖（独立虚拟账本）</h3>
+      <form id="st-manual-form">
+        <div class="order-fields">
+          <label>方向
+            <select id="st-manual-side" name="side">
+              <option value="buy">模拟买入</option>
+              <option value="sell">模拟卖出</option>
+            </select>
+          </label>
+          <label>证券代码<input id="st-manual-code" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6位代码" required></label>
+          <label>数量（100 股整数倍）<input id="st-manual-qty" name="quantity" type="number" min="100" step="100" value="100" required></label>
+        </div>
+        <label class="reason-field">操作依据<input id="st-manual-reason" name="reason" type="text" maxlength="200" placeholder="例如：板块回流低吸试仓 / 冲高手动落袋"></label>
+        <div class="operation-actions">
+          <button type="submit" class="operation-confirm" id="st-manual-submit">立即记入短线模拟账本</button>
+        </div>
+        <p id="st-manual-status" class="operation-status" role="status" hidden></p>
+      </form>
+    </div>
+
+    <div class="st-control-block operation">
+      <h3>3. 重置短线虚拟本金</h3>
+      <form id="st-reset-form" class="reset-row">
+        <label>新虚拟本金（元）<input id="st-reset-cash" name="initial_cash" type="number" min="10000" max="10000000" step="10000" value="100000" required></label>
+        <button type="submit" id="st-reset-btn" class="danger-btn">重置短线账户</button>
+      </form>
+      <p id="st-reset-status" class="operation-status" role="status" hidden></p>
+    </div>
+  </div>
+</details>
+
+<details class="panel legacy-archive" id="legacy-archive">
+  <summary class="panel-head controls-summary">
+    <div>
+      <h2>历史 11-13 模拟账本（归档 · 旧 V1 规则）</h2>
+      <p>旧账本因仅支持手工复核下单、且期初 5 只持仓触及回撤暂停线且无自动交易引擎而长期未动；此处完整保留历史记录与原有手工操作功能。</p>
+    </div>
+    <span class="tag">查看归档</span>
+  </summary>
+  <div class="legacy-inner">
+    <div class="intro"><p><strong>历史独立账本</strong> · 初始资金和持仓照录 2026-11-12 期初截图。</p><span id="period">读取交易安排…</span></div>
+    <div id="status" class="status" role="status">正在读取模拟账本…</div>
+    <p id="refresh-status" class="refresh-status" role="status">正在读取后台取价状态…</p>
+    <section class="metrics" aria-label="历史模拟账户概览">
+      <article><span>最近估算总资产</span><strong id="equity">—</strong><small id="source">—</small></article>
+      <article><span id="daily-label">当日盈亏</span><strong id="daily-pnl">—</strong><small id="daily-basis">等待读取收盘基准</small></article>
+      <article><span>累计净盈亏</span><strong id="pnl">—</strong><small id="return">从期初净值计起</small></article>
+      <article><span>可用模拟现金</span><strong id="cash">—</strong><small id="exposure">—</small></article>
+      <article><span>虚拟成交记录</span><strong id="trade-count">—</strong><small id="drawdown">—</small></article>
+    </section>
+    <section class="panel" aria-labelledby="paper-discipline-title">
+      <div class="panel-head"><div><h2 id="paper-discipline-title">风控与复盘</h2><p id="paper-discipline-mode">正在读取模拟策略规则…</p></div><a href="/backtest/validation">回测验证</a></div>
+      <dl id="paper-discipline" class="paper-discipline"></dl>
+      <div id="paper-resume-review" class="risk-review operation" hidden>
+        <h3>恢复开仓复核</h3>
+        <ul id="paper-resume-blockers"></ul>
+        <form id="paper-resume-form" hidden>
+          <label class="reason-field">恢复依据<textarea name="reason" rows="2" maxlength="300" required></textarea></label>
+          <div class="operation-actions"><button class="operation-primary" type="submit">预览恢复条件</button></div>
+        </form>
+        <dl id="paper-resume-details" class="risk-details" hidden></dl>
+        <button id="paper-resume-confirm" class="operation-confirm" type="button" hidden>确认恢复模拟开仓</button>
+        <p id="paper-resume-status" class="operation-status" role="status" hidden></p>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><div><h2>历史模拟持仓</h2><p>逐只当日盈亏按行情昨收、当日虚拟成交和费用计算。账户当日盈亏也包含已清仓证券。</p></div><span id="holding-count" class="tag">—</span></div>
+      <div class="scroll"><table><thead><tr><th>证券</th><th>数量 / 可卖</th><th>账面成本</th><th>估值价 / 市值</th><th>当日盈亏</th><th>持仓模拟盈亏</th><th>退出复核</th><th>操作</th></tr></thead><tbody id="holdings"><tr><td colspan="8">账本加载中…</td></tr></tbody></table></div>
+    </section>
+    <section class="panel operation" id="paper-exit-review" aria-labelledby="paper-exit-title" hidden>
+      <div class="panel-head"><div><h2 id="paper-exit-title" tabindex="-1">固定退出计划</h2><p id="paper-exit-security"></p></div></div>
+      <div class="operation-content">
+        <form id="paper-exit-form">
+          <div class="order-fields risk-fields">
+            <label>行业或 ETF 类别（可选）<input name="sector" maxlength="40" placeholder="按核验资料填写"></label>
+            <label>分类来源（HTTPS）<input type="url" name="source" maxlength="500" placeholder="填写已核验来源链接"></label>
+          </div>
+          <div class="operation-actions"><button class="operation-primary" type="submit">预览退出计划</button></div>
+        </form>
+        <dl id="paper-exit-details" class="risk-details" hidden></dl>
+        <button id="paper-exit-confirm" class="operation-confirm" type="button" hidden>确认保存计划</button>
+        <p id="paper-exit-status" class="operation-status" role="status" hidden></p>
+      </div>
+    </section>
+    <section class="panel operation" id="paper-operation" aria-labelledby="paper-operation-title">
+      <div class="panel-head"><div><h2 id="paper-operation-title">历史账本模拟买卖</h2><p>按组合剩余风险和盘口可成交量核验，确认后记入历史模拟账本。实盘 V2 的单笔风险限额另行核算。</p></div><span class="tag">组合风险模式</span></div>
+      <div class="operation-content">
+        <p id="paper-session" class="operation-hint">正在读取操作状态…</p>
+        <form id="paper-order-form">
+          <div class="order-fields">
+            <label>方向<select id="paper-side" name="side"><option value="sell">模拟卖出</option><option value="buy">模拟买入</option></select></label>
+            <label>证券代码<input id="paper-code" name="code" type="text" list="paper-securities" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="输入六位代码" autocomplete="off" required><datalist id="paper-securities"></datalist></label>
+            <label>数量（股／份）<input id="paper-quantity" name="quantity" type="number" min="1" step="1" required></label>
+            <button id="paper-fill-sellable" class="holding-action fill-sellable" type="button" hidden>填入可卖量</button>
+          </div>
+          <p id="paper-inventory" class="operation-hint">选择证券后显示持仓和可卖数量。</p>
+          <label class="reason-field">操作依据<textarea id="paper-reason" name="reason" placeholder="例如：仓位过重，按计划分批减仓" rows="2" maxlength="300" required></textarea></label>
+          <div class="operation-actions"><button class="operation-primary" id="paper-preview-button" type="submit" disabled>预览模拟成交</button></div>
+        </form>
+        <p id="paper-order-status" class="operation-status" role="status" hidden></p>
+        <section id="paper-preview" class="order-preview" aria-labelledby="paper-preview-title" hidden>
+          <div class="preview-head"><h3 id="paper-preview-title" tabindex="-1">成交预览</h3><small id="paper-preview-expiry"></small></div>
+          <dl id="paper-preview-details"></dl>
+          <p id="paper-preview-note" class="operation-hint"></p>
+          <button class="operation-confirm" id="paper-confirm-button" type="button">确认模拟成交</button>
+        </section>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><div><h2>历史虚拟成交</h2><p>只记录实际巡检时取得有效盘口的估计成交，非券商成交回报。</p></div></div>
+      <div class="scroll"><table><thead><tr><th>时间</th><th>证券</th><th>方向 / 数量</th><th>估计成交价</th><th>费用 / 额外滑点</th><th>依据</th></tr></thead><tbody id="trades"><tr><td colspan="6">—</td></tr></tbody></table></div>
+    </section>
+    <section class="foot"><p id="costs">—</p><p id="opening">—</p></section>
+  </div>
+</details>
+
+<section class="foot">
+  <p>短线模拟引擎在交易时段每 60 秒自动巡检买卖并更新净值曲线，页面每 15 秒刷新展示；所有交易均为本机虚拟记账，绝不连接券商下单。Mac 需保持运行并联网。</p>
+</section>
 </main></body></html>

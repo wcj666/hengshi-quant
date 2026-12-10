@@ -1,0 +1,22 @@
+.stock-name { font-size: 36rpx; }
+.ml6 { margin-left: 6rpx; }
+.ml8 { margin-left: 8rpx; }
+.ml10 { margin-left: 10rpx; }
+.mt6 { margin-top: 6rpx; }
+.mt12 { margin-top: 12rpx; }
+.mb12 { margin-bottom: 12rpx; }
+.mb20 { margin-bottom: 20rpx; }
+.right-col { text-align: right; flex-shrink: 0; margin-left: 16rpx; }
+.price { font-size: 40rpx; }
+.fav-btn { font-size: 22rpx; color: var(--sub); padding: 4rpx 14rpx; border-radius: 999rpx; background: var(--card-2); border: 1rpx solid var(--line); margin-left: 14rpx; }
+.fav-btn.on { color: var(--gold); border-color: rgba(245, 184, 61, 0.4); background: rgba(245, 184, 61, 0.1); }
+.score-card { margin-bottom: 0; padding: 22rpx; }
+.plan-card { border-color: rgba(76, 141, 255, 0.35); background: linear-gradient(180deg, rgba(76, 141, 255, 0.08), var(--card)); }
+.plan-card .tag { margin-top: 0; }
+.sm-v { font-size: 30rpx !important; }
+.xs-v { font-size: 24rpx !important; }
+.sub-box { background: var(--card-2); border-radius: 12rpx; padding: 14rpx 16rpx; line-height: 1.65; }
+.chk-row { display: flex; align-items: flex-start; padding: 8rpx 0; border-bottom: 1rpx solid var(--line); }
+.chk-row:last-child { border-bottom: none; }
+.part-row { margin-bottom: 16rpx; }
+.part-row:last-child { margin-bottom: 0; }

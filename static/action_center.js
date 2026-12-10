@@ -78,9 +78,10 @@ function renderThreshold(item) {
       Number.isFinite(item.max_price) && -item.distance > item.max_price - item.price + 1e-8 ?
         '已超过最高接受价' : '价格已到位';
   }
+  const basisBadge = item.basis ? ' <span class="cost-basis-tag' + (item.unconfirmed ? ' pending' : '') + '">' + esc(item.basis) + '</span>' : '';
   const nearBadge = item.near ? '<span class="near-badge">临近预警</span>' : '';
   return '<li><b>' + esc(item.label + ' ' + direction + ' ' + price(item.price)) +
-    '</b>' + (item.max_price == null ? '' : ' · 最高接受价 ' + price(item.max_price)) +
+    '</b>' + basisBadge + (item.max_price == null ? '' : ' · 最高接受价 ' + price(item.max_price)) +
     ' · ' + esc(detail) + nearBadge + '</li>';
 }
 
@@ -137,12 +138,32 @@ function renderCard(card, open) {
   const raiseBtn = (Number.isFinite(card.raise_stop_to) && card.raise_stop_to > curStop + 1e-6 && curStop > 0)
     ? '<button type="button" class="btn small primary action-raise-stop-btn" data-raise-code="' + esc(card.code) +
       '" data-raise-stop="' + esc(card.raise_stop_to) + '" data-raise-name="' + esc(card.name) +
-      '">一键上移止损至保本价 ' + esc(price(card.raise_stop_to)) + '</button>' : '';
+      '">复核并上移止损至估算价 ' + esc(price(card.raise_stop_to)) + '</button>' : '';
+  const cl = card.cost_levels;
+  const applyCostBtn = (cl && (card.plan_source === 'cost_preview' || card.plan_source === 'stop_only' || card.cost_plan_stale))
+    ? '<button type="button" class="btn small primary action-apply-cost-btn" data-apply-cost-code="' + esc(card.code) +
+      '" data-apply-cost-name="' + esc(card.name) + '" data-apply-cost-basis="' + esc(cl.basis || '') +
+      '" data-apply-cost-stop="' + esc(cl.stop_loss) + '" data-apply-cost-tp1="' + esc(cl.take_profit_1) +
+      '" data-apply-cost-tp2="' + esc(cl.take_profit_2) + '">' +
+      (card.cost_plan_stale ? '按新比例重算成本止损止盈' : '按成本锁定止损止盈') + '</button>' : '';
+  const sourceLabels = {
+    auto_cost: ['auto', '按买入成本自动测算'],
+    cost_preview: ['preview', '按买入成本预估（待锁定）'],
+    stop_only: ['partial', '已锁止损 · 止盈按成本预估'],
+    manual: ['manual', '已手工锁定计划'],
+  };
+  const sourceInfo = sourceLabels[card.plan_source];
+  const sourceBadge = sourceInfo
+    ? '<span class="cost-source-badge ' + sourceInfo[0] + '">' + esc(sourceInfo[1]) + '</span>' : '';
+  const pnlText = Number.isFinite(card.cost_pnl_pct)
+    ? (card.cost_pnl_pct >= 0 ? '+' : '') + card.cost_pnl_pct.toFixed(2) + '%' : null;
   return '<article class="action-card ' + esc(card.state) + '"><div class="action-heading"><strong>' +
-    esc(card.name) + ' ' + esc(card.code) + '</strong><b>' + esc(card.label) + '</b></div>' +
+    esc(card.name) + ' ' + esc(card.code) + '</strong><span>' + sourceBadge + '<b>' + esc(card.label) + '</b></span></div>' +
     (ctxParts.length ? '<p class="action-context-bar">联动环境：' + esc(ctxParts.join(' · ')) + '</p>' : '') +
     '<p>' + esc(card.reason) +
     '</p><dl>' + metric(card.side === 'sell' ? '卖出参考价' : '最新参考价', price(card.price)) +
+    (Number.isFinite(card.cost) ? metric('买入成本', price(card.cost)) : '') +
+    (pnlText != null ? metric('成本盈亏', pnlText) : '') +
     metric('本次核验上限', quantity(card.quantity)) +
     (card.available_quantity == null ? '' : metric('券商记录可卖', quantity(card.available_quantity))) +
     (card.estimated_cash_after == null ? '' : metric('扣预计费用后现金', amount(card.estimated_cash_after))) +
@@ -157,7 +178,7 @@ function renderCard(card, open) {
     (card.plan?.signal_date ? '<p>计划信号日 ' + esc(card.plan.signal_date) + '。</p>' : '') +
     (card.reserved_cost != null ? '<p>预计手续费 ' + amount(card.estimated_fee) + ' · 额外安全预留 ' + amount(card.safety_reserve) + '。' + esc(card.fee_note) + '</p>' : '') +
     list(card.cancel || []) + (card.inventory_at ? '<p>券商数量记录于 ' + esc(card.inventory_at) + '</p>' : '') +
-    '</details>' + raiseBtn + copyBtn + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
+    '</details>' + applyCostBtn + raiseBtn + copyBtn + (card.alert_id && card.quantity != null ? '<a href="/trade-reconcile?alert_id=' + encodeURIComponent(card.alert_id) +
       '">登记实际成交</a>' : '') + '</article>';
 }
 
@@ -165,16 +186,32 @@ function drawSafetyDistances(rows) {
   const wrap = node('safety-distance-wrap');
   if (!wrap) return;
   if (!rows || !rows.length) { wrap.hidden = true; wrap.innerHTML = ''; return; }
+  const levelCell = (val, isAuto, unconfirmed) => {
+    if (!Number.isFinite(val)) return '—';
+    const tag = unconfirmed ? '<small class="safety-auto">（成本待锁）</small>'
+      : isAuto ? '<small class="safety-auto">（成本）</small>' : '';
+    return esc(price(val)) + tag;
+  };
   const body = rows.map(row => {
-    const stopText = Number.isFinite(row.stop_distance_pct) ? (row.stop_distance_pct <= 0 ? '已触及' : row.stop_distance_pct.toFixed(2) + '%') : '未设止损';
-    const tp1Text = Number.isFinite(row.tp1_distance_pct) ? (row.tp1_distance_pct <= 0 ? '已到位' : row.tp1_distance_pct.toFixed(2) + '%') : '—';
+    const stopText = Number.isFinite(row.stop_distance_pct)
+      ? (row.stop_distance_pct <= 0 ? '已触及' : row.stop_distance_pct.toFixed(2) + '%')
+      : (Number.isFinite(row.stop_loss) ? '等待报价' : '未设止损');
+    const tp1Text = Number.isFinite(row.tp1_distance_pct)
+      ? (row.tp1_distance_pct <= 0 ? '已到位' : row.tp1_distance_pct.toFixed(2) + '%')
+      : (Number.isFinite(row.take_profit_1) ? '等待报价' : '—');
+    const tp2Text = Number.isFinite(row.tp2_distance_pct)
+      ? (row.tp2_distance_pct <= 0 ? '已到位' : row.tp2_distance_pct.toFixed(2) + '%')
+      : (Number.isFinite(row.take_profit_2) ? '等待报价' : '—');
     const cls = row.near_stop ? 'safety-near' : Number.isFinite(row.stop_distance_pct) ? 'safety-safe' : '';
-    return '<tr><td>' + esc(row.name + ' ' + row.code) + '</td><td>' + esc(price(row.price)) + '</td><td>' +
-      esc(price(row.stop_loss)) + '</td><td class="' + cls + '">' + esc(stopText) + '</td><td>' +
-      esc(price(row.take_profit_1)) + '</td><td>' + esc(tp1Text) + '</td><td>' + esc(row.label) + '</td></tr>';
+    return '<tr><td>' + esc(row.name + ' ' + row.code) + '</td><td>' + esc(price(row.cost)) + '</td><td>' +
+      esc(price(row.price)) + '</td><td>' + levelCell(row.stop_loss, row.stop_is_auto, row.stop_unconfirmed) +
+      '</td><td class="' + cls + '">' + esc(stopText) + '</td><td>' +
+      levelCell(row.take_profit_1, row.tp1_is_auto, false) + '</td><td>' + esc(tp1Text) + '</td><td>' +
+      levelCell(row.take_profit_2, row.tp2_is_auto, false) + '</td><td>' + esc(tp2Text) + '</td><td>' +
+      esc(row.label) + '</td></tr>';
   }).join('');
   wrap.hidden = false;
-  wrap.innerHTML = '<table><thead><tr><th>持仓安全距离表</th><th>现价</th><th>固定止损</th><th>距止损</th><th>第一止盈</th><th>距一盈</th><th>状态</th></tr></thead><tbody>' + body + '</tbody></table>';
+  wrap.innerHTML = '<table><thead><tr><th>持仓安全距离表</th><th>买入成本</th><th>现价</th><th>止损位</th><th>距止损</th><th>第一止盈</th><th>距一盈</th><th>第二止盈</th><th>距二盈</th><th>状态</th></tr></thead><tbody>' + body + '</tbody></table>';
 }
 
 function drawCloseoutBanner(items, preopen = []) {
@@ -196,7 +233,48 @@ function drawCloseoutBanner(items, preopen = []) {
   banner.innerHTML = parts.join('');
 }
 
+let wxPrefsSynced = false;
+function drawWechatHealthBanner(queue) {
+  const banner = node('wechat-health-banner');
+  if (!banner) return;
+  const h = queue?.health;
+  if (!h || !h.needs_keepalive) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
+  banner.hidden = false;
+  banner.innerHTML = '<div class="wechat-health-text"><strong>⚠ 微信机器人推送异常</strong> · ' +
+    esc(h.headline || '个人微信机器人会话可能已失效（ret=-2），请在微信里给机器人发个“1”刷新会话。') +
+    '</div><button type="button" class="btn small primary" id="banner-test-wechat">已发“1”，测试恢复</button>';
+  node('banner-test-wechat')?.addEventListener('click', async event => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '测试中…';
+    try {
+      const res = await actionApi('/api/wechat-queue/test', 'POST');
+      showToast(res.message || '已投递测试消息，请稍候核对微信');
+      setTimeout(() => void refresh(), 2500);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '已发“1”，测试恢复';
+    }
+  });
+}
+
 function drawWechatDelivery(queue) {
+  drawWechatHealthBanner(queue);
+  const prefs = queue?.preferences;
+  if (prefs && !wxPrefsSynced && node('wx-pref-maxims')) {
+    node('wx-pref-maxims').checked = Boolean(prefs.include_maxims);
+    node('wx-pref-hot-sectors').checked = Boolean(prefs.include_hot_sectors);
+    node('wx-pref-market-activity').checked = Boolean(prefs.include_market_activity);
+    node('wx-pref-health-alert').checked = prefs.health_desktop_alert !== false;
+    node('wx-pref-keepalive').checked = prefs.keepalive_reminders !== false;
+    wxPrefsSynced = true;
+  }
   const summary = node('action-wechat-status');
   if (!summary || !queue) return;
   const delivery = queue.delivery || {};
@@ -308,7 +386,7 @@ function drawAlerts(data, allowSound = true) {
   const now = Date.now();
   const globalFresh = data.deadline == null || (Number.isFinite(data.deadline) && data.deadline > now);
   const active = (data.alerts || []).filter(alert =>
-    (alert.ledger_notice || data.valid && globalFresh) &&
+    (alert.ledger_notice || alert.portfolio_quote_limited || data.valid && globalFresh) &&
     Number.isFinite(alert.deadline ?? data.deadline) && (alert.deadline ?? data.deadline) > now &&
     (alert.ledger_notice || !(data.cards || []).some(card => card.code === alert.code &&
       (card.state === 'paused' || (card.deadline != null && card.deadline <= now)))) &&
@@ -332,13 +410,14 @@ function expire(data, now) {
   const elapsed = at => at != null && at <= now;
   let changed = false;
   if (elapsed(data.deadline)) {
-    if (!(data.alerts || []).some(a => a.ledger_notice && !elapsed(a.deadline))) {
+    if (!(data.alerts || []).some(a => (a.ledger_notice || a.portfolio_quote_limited) && !elapsed(a.deadline))) {
       resetAlerts('行情、持仓或交易时段核验已过期，等待刷新。');
       return false;
     }
     data.valid = false;
-    data.alerts = data.alerts.filter(a => a.ledger_notice);
-    for (const card of data.cards) card.deadline = now;
+    data.alerts = data.alerts.filter(a => a.ledger_notice || a.portfolio_quote_limited);
+    const partialIds = new Set(data.alerts.filter(a => a.portfolio_quote_limited).map(a => a.id));
+    for (const card of data.cards) if (!partialIds.has(card.alert_id)) card.deadline = now;
     data.deadline = null;
     changed = true;
   }
@@ -349,7 +428,7 @@ function expire(data, now) {
       Object.assign(card, {deadline:null, expires_at:null, state:'paused', label:'行情或条件已过期',
         reason:'等待新一轮行情与条件核验。', price:null, quantity:null, cash_after:null, fee:null,
         side:null, alert_id:null, notification:null, blockers:[], quote_at:null});
-      for (const threshold of card.thresholds) threshold.distance = null;
+      for (const threshold of card.thresholds) { threshold.distance = null; threshold.distance_pct = null; }
     }
     if (card.t && (cardExpired || elapsed(card.t.deadline))) {
       changed = true;
@@ -519,18 +598,39 @@ function init() {
   node('strong-alerts').addEventListener('click', feedback);
   node('action-refresh').addEventListener('click', refresh);
   node('action-cards').addEventListener('click', async event => {
+    const applyCostBtn = event.target.closest?.('[data-apply-cost-code]');
+    if (applyCostBtn) {
+      const code = applyCostBtn.getAttribute('data-apply-cost-code');
+      const name = applyCostBtn.getAttribute('data-apply-cost-name') || code;
+      const basis = applyCostBtn.getAttribute('data-apply-cost-basis') || '按买入成本自动测算';
+      const stop = Number(applyCostBtn.getAttribute('data-apply-cost-stop'));
+      const tp1 = Number(applyCostBtn.getAttribute('data-apply-cost-tp1'));
+      const tp2 = Number(applyCostBtn.getAttribute('data-apply-cost-tp2'));
+      if (!code) return;
+      const promptMsg = `确认按买入成本为 ${name}（${code}）锁定止损 ${price(stop)} / 第一止盈 ${price(tp1)} / 第二止盈 ${price(tp2)}？\n依据：${basis}（仅本地风控提醒，不自动下单）`;
+      if (!confirm(promptMsg)) return;
+      applyCostBtn.disabled = true;
+      try {
+        const res = await actionApi('/api/trade-plan/' + encodeURIComponent(code) + '/apply-cost-plan', 'POST', {});
+        if (typeof showToast === 'function') showToast(res.message || '已按买入成本锁定止损止盈');
+        await refresh();
+      } catch (error) {
+        if (typeof showToast === 'function') showToast(error.message, true);
+      } finally { applyCostBtn.disabled = false; }
+      return;
+    }
     const raiseBtn = event.target.closest?.('[data-raise-code]');
     if (raiseBtn) {
       const code = raiseBtn.getAttribute('data-raise-code');
       const stop = Number(raiseBtn.getAttribute('data-raise-stop'));
       const name = raiseBtn.getAttribute('data-raise-name') || code;
       if (!code || !Number.isFinite(stop) || stop <= 0) return;
-      if (!confirm(`确认将 ${name}（${code}）的固定止损安全上移至保本价 ${price(stop)}？（仅上移本地风控止损，不自动下单）`)) return;
+      if (!confirm(`确认将 ${name}（${code}）的固定止损上移至估算价 ${price(stop)}？（仅更新本地提醒，不自动下单）`)) return;
       raiseBtn.disabled = true;
       try {
         const res = await actionApi('/api/trade-plan/' + encodeURIComponent(code) + '/raise-stop', 'POST',
-          {stop_loss: stop, reason: 'V2 1.2R 浮盈保本一键上移'});
-        showToast(res.message || '已上移固定止损至保本价');
+          {stop_loss: stop, reason: 'V2 浮盈达阈值后复核上移止损'});
+        showToast(res.message || '已上移固定止损');
         await refresh();
       } catch (error) { showToast(error.message, true); }
       finally { raiseBtn.disabled = false; }
@@ -618,6 +718,28 @@ function init() {
     catch (error) { desktopTest = error.message; }
     finally {
       node('action-desktop-status').textContent = [current?.desktop_status, desktopTest].filter(Boolean).join('。');
+      button.disabled = false;
+    }
+  });
+  node('save-wechat-prefs')?.addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const payload = {
+      include_maxims: Boolean(node('wx-pref-maxims')?.checked),
+      include_hot_sectors: Boolean(node('wx-pref-hot-sectors')?.checked),
+      include_market_activity: Boolean(node('wx-pref-market-activity')?.checked),
+      health_desktop_alert: Boolean(node('wx-pref-health-alert')?.checked),
+      keepalive_reminders: Boolean(node('wx-pref-keepalive')?.checked),
+    };
+    payload.priority_only = !payload.include_maxims && !payload.include_hot_sectors && !payload.include_market_activity;
+    try {
+      const res = await actionApi('/api/wechat-queue/preferences', 'PUT', payload);
+      showToast(res.message || '微信降噪设置已保存');
+      wxPrefsSynced = false;
+      await refresh();
+    } catch (error) {
+      showToast('保存失败：' + error.message, true);
+    } finally {
       button.disabled = false;
     }
   });

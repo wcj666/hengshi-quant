@@ -27,7 +27,8 @@ from portfolio_journal import record_equity
 from account_snapshot import holding_codes, save_display_snapshot
 from action_center import holding_reminders
 from sell_execution import review_sell_signals
-from alert_journal import capture_rows, persist_cycle, followup_signals, ledger_notice
+from alert_journal import LEGACY_TRIGGERS, capture_rows, persist_cycle, followup_signals, ledger_notice
+from desktop_notice import submit_desktop_notification
 from reminder_policy import apply_policy
 from ths_reference import ReferenceQuotes
 from sector_fund_flow import SectorFundFlowMonitor
@@ -274,36 +275,96 @@ def voice_notice(e):
         return False
 
 
-def native_notice(e, *, queue_output=None):
+def native_notice(e):
     if platform.system()!='Darwin':return False
     blocker = e.get('sell_execution_blocker')
+    from_ledger = ledger_notice(e)
     observation = (not e.get('side') or blocker) and e.get('category') in ('t', 'reduce') and e.get('code') != 'PORT'
-    msg = (e.get('reason') if ledger_notice(e) else '这是衡势桌面提醒测试，请查看横幅或通知中心。' if e.get('test') else
+    test_message = ('这是衡势的桌面通知测试。\n\n'
+                    '点击右上角横幅或通知中心的这条通知，即可在详情窗口查看完整内容。\n\n'
+                    '正式通知会在这里显示触发条件、参考价和下一步说明。')
+    msg = (e.get('reason') if from_ledger else test_message if e.get('test') else
            f"{e['name']} {e['kind']}：价格/回撤 {e['price']}；参考位 {e['level']}，请核对券商行情"
            + (f'。{blocker}。' if blocker else '。仅条件观察，不提供下单数量。' if observation else ''))
-    applescript='display notification '+json.dumps(msg,ensure_ascii=False)+' with title "衡势 · 盘中提醒（非委托）"'
-    if e.get('sound') is True:applescript+=' sound name "Glass"'
-    try:
-        subprocess.run(['osascript','-e',applescript],check=True,timeout=8,capture_output=True)
+    reason = e.get('reason')
+    if not e.get('test') and not from_ledger and isinstance(reason, str) and reason and reason not in msg:
+        msg += f'\n\n{reason}'
+    parts = [e.get('kind') or e.get('title') or '盘中提醒']
+    if not e.get('test'):
+        parts.insert(0, e.get('name') or e.get('code') or '衡势')
+    subtitle = ' · '.join(parts)
+    submitted = submit_desktop_notification('衡势 · 盘中提醒（非委托）', subtitle, msg,
+                                             sound=e.get('sound') is True)
+    if submitted is True:
         voice_notice(e)
-        if queue_output is not None and not e.get('test'):
-            try:
-                from wechat_queue import dispatch_trade_alert
-                dispatch_trade_alert(queue_output, e)
-            except Exception:
-                pass
-        return True
-    except subprocess.TimeoutExpired:return None
-    except (OSError,subprocess.SubprocessError):return False
+    return submitted
+
+
+def _current_held_quote(code, quote, health, now):
+    check = (health.get('by_code') or {}).get(code) or {}
+    stamp = parse_provider_time(quote.get('source_timestamp'))
+    return bool(check.get('source_verified') is True and check.get('status') == 'ok'
+                and valid_price(quote.get('price')) is not None
+                and stamp and stamp.astimezone(CST).date() == now.date()
+                and 0 <= (now - stamp).total_seconds() <= 90)
+
+
+def _fixed_stop_observations(signals, quotes, plans):
+    """Show verified individual stop hits while combination-wide checks are paused."""
+    result = []
+    for signal in signals:
+        code = signal.get('code')
+        if signal.get('trigger') != 'stop' or code not in quotes:
+            continue
+        plan_stop = valid_price((plans.get(code) or {}).get('stop_loss'))
+        level = valid_price(signal.get('level'))
+        if plan_stop is None or level is None or level < plan_stop - 1e-6:
+            continue
+        reason = '其他持仓报价待核验，本条仅提示固定止损触发，卖出数量待券商核对。'
+        identifier = hashlib.sha256(f"{signal['id']}|individual_stop".encode()).hexdigest()[:20]
+        result.append({**signal, 'id': identifier, 'portfolio_quote_limited': True, 'shares': None,
+                       'executable_shares': None, 'priority': 'high',
+                       'blockers': [*(signal.get('blockers') or ()), reason],
+                       'reason': (signal.get('reason') or '') + ' ' + reason})
+    return result
+
+
+def _holding_peak(old, cfg, code, plan, quote, now, verified):
+    """Keep observed post-entry peaks tied to the recorded holding lifecycle."""
+    actual = valid_price(plan.get('actual_entry'))
+    buy_day = str(plan.get('buy_date') or '')
+    if not actual or not buy_day or len(buy_day) != 10 or buy_day > now.date().isoformat():
+        return None
+    # A confirmed sell-to-zero also invalidates a same-day re-entry with the same dates and costs.
+    closed = [str(fill.get('executed_at') or '') for fill in cfg.get('reconciled_trades', [])
+              if code_str(fill.get('code')) == code and fill.get('side') == 'sell'
+              and fill.get('quantity_after') == 0]
+    key = [buy_day, actual, plan.get('initial_quantity'),
+           max(closed, default='')]
+    old = old if isinstance(old, dict) and old.get('lifecycle') == key else {}
+    peak = valid_price(old.get('peak'))
+    if verified:
+        stamp = parse_provider_time(quote.get('source_timestamp'))
+        # On the entry day, a verified fill time is required before the quote may establish a peak.
+        entry_times = [stamp for fill in cfg.get('reconciled_trades', [])
+                       if code_str(fill.get('code')) == code and fill.get('side') == 'buy'
+                       and fill.get('quantity_before') == 0
+                       and (stamp := parse_provider_time(fill.get('executed_at'))) is not None
+                       and stamp.astimezone(CST).date().isoformat() == buy_day]
+        if (buy_day < now.date().isoformat()
+                or entry_times and stamp is not None and max(entry_times) <= stamp):
+            peak = max(peak or actual, float(quote['price']))
+    return {'lifecycle': key, 'peak': peak} if peak is not None else None
 
 
 def inactive_alert_reason(row, quotes, state, now):
     if row.get('config_hash') and row['config_hash'] != state.get('config_hash'):
         return '持仓或设置已更新，原提醒随旧台账失效。'
-    if (state.get('quote_health') or {}).get('block_trade_signals'):
-        return '持仓行情未通过校验，本轮暂停交易提醒。'
     code, trigger = row.get('code'), row.get('trigger')
     quote = quotes.get(code, {})
+    health = state.get('quote_health') or {}
+    if health.get('block_trade_signals') and (trigger != 'stop' or not _current_held_quote(code, quote, health, now)):
+        return '持仓行情未通过校验，本轮暂停交易提醒。'
     price = valid_price(quote.get('price'))
     stamp = parse_provider_time(quote.get('source_timestamp'))
     if code != 'PORT' and (price is None or not stamp or stamp.astimezone(CST).date() != now.date()
@@ -378,6 +439,18 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
         )
         if sector_summary:
             state['holding_sector_flows'] = sector_summary
+        if mode == 'live' and notify and cal_ok:
+            from wechat_queue import check_wechat_channel_health
+            try:
+                check_wechat_channel_health(
+                    STATUS_FILE.parent,
+                    cfg,
+                    now=now,
+                    cal_ok=cal_ok,
+                    send_desktop=submit_desktop_notification,
+                )
+            except (OSError, TypeError, ValueError):
+                pass
     if SIGNAL_HISTORY.exists():
         try:state['recent_trade_signals']=holding_reminders(held_codes, [json.loads(x) for x in
             SIGNAL_HISTORY.read_text(encoding='utf-8').splitlines()[-80:] if x.strip()])
@@ -469,18 +542,40 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     if costs is not None:
         state['entry_execution_costs']=costs
     quotes,events,risk=evaluate(cfg,feed,demo=demo,strategy_account=account,execution_costs=costs)
+    plans = cfg.get('trade_plans') or {}
     if strategy.enabled(cfg):
         from strategy_setup import exit_review
         dates=strategy.calendar_dates(OUT)
         prepared=strategy.read(OUT/'strategy_prepared.json')
+        peak_path = STATUS_FILE.with_name('strategy_exit_peaks.json')
+        old_peaks = read_json(peak_path, {}) if not demo and not probe else {}
+        old_peaks = old_peaks if isinstance(old_peaks, dict) else {}
+        peaks = {}
+        quote_clock = now_cn()
         for code,quote in quotes.items():
-            plan=cfg.get('trade_plans',{}).get(code,{})
+            plan=plans.get(code,{})
             proof=prepared.get(plan.get('prepared_id'),{})
             if proof.get('code')==code:quote['strategy_setup']=proof.get('setup')
             position=next((p for p in cfg.get('positions',[]) if code_str(p['code'])==code and int(p.get('quantity',0))>0),None)
             if position:
+                peak = _holding_peak(old_peaks.get(code), cfg, code, plan, quote, quote_clock,
+                                     not demo and not probe and market_open and cal_ok
+                                     and _current_held_quote(code, quote, health, quote_clock))
+                if peak is not None:
+                    peaks[code] = peak
                 quote['strategy_exit']=exit_review(cfg,position,plan,quote.get('price'),
-                     history=strategy.history_frame(strategy.evidence(OUT,code)),trading_dates=dates,now=now)
+                     history=strategy.history_frame(strategy.evidence(OUT,code)),trading_dates=dates,now=now,
+                     execution_costs=costs, observed_peak=(peak or {}).get('peak'))
+        if not demo and not probe and peaks != old_peaks:
+            try:
+                store_json(peak_path, peaks)
+            except OSError:
+                state['errors'].append('持仓峰值未能保存，本轮按已核验数据判断')
+        # V2 decides fixed-target priority and runner eligibility in exit_review.
+        # An informational basic threshold must not create a conflicting notice.
+        events = [event for event in events if event['kind'] not in LEGACY_TRIGGERS
+                  or (quotes[event['code']].get('strategy_exit') or {}).get('trigger')
+                  == LEGACY_TRIGGERS[event['kind']]]
         state['strategy_account']=account
         state['trading_dates']=dates
     state['quotes']=list(quotes.values())
@@ -498,8 +593,16 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     state['fetch_finished_at']=dt.datetime.now(dt.timezone.utc).isoformat()
     held_quotes={code:quote for code,quote in quotes.items() if code in held_codes}
     signal_cfg={**cfg, 'watchlist':holding_reminders(held_codes, cfg.get('watchlist', []))}
-    active_signals=build_signals(signal_cfg,held_quotes,risk,trading_day=now.date(),snapshot=state,now=dt.datetime.now(CST),
-        market_session=market_open and not probe and not health['block_trade_signals'],calendar_ok=cal_ok,demo=demo)
+    if health['block_trade_signals'] and market_open and cal_ok and not demo and not probe:
+        quote_clock = now_cn()
+        verified_held = {code: quote for code, quote in held_quotes.items()
+                         if _current_held_quote(code, quote, health, quote_clock)}
+        individual_signals = build_signals({**signal_cfg, 'watchlist': []}, verified_held, {},
+            trading_day=now.date(), now=quote_clock, market_session=True, calendar_ok=True)
+        active_signals = _fixed_stop_observations(individual_signals, verified_held, plans)
+    else:
+        active_signals=build_signals(signal_cfg,held_quotes,risk,trading_day=now.date(),snapshot=state,now=dt.datetime.now(CST),
+            market_session=market_open and not probe and not health['block_trade_signals'],calendar_ok=cal_ok,demo=demo)
     active_signals=holding_reminders(held_codes,active_signals)
     if not demo and not probe:
         if t_runtime.settings(cfg)['enabled']:
@@ -514,7 +617,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
         active_signals = apply_policy(OUT, cfg, active_signals, now=now)
         active_signals = followup_signals(OUT, active_signals, cfg.get('positions', []),
             book.get('availability') or {}, cfg.get('reconciled_trades', []), now=now)
-        active_signals = review_sell_signals(cfg, active_signals, held_quotes, book.get('availability') or {}, now)
+        active_signals = review_sell_signals(cfg, active_signals, held_quotes, book.get('availability') or {},
+                                             now, inventory_blockers=book.get('sell_inventory_blockers'))
     state['trade_signals']=active_signals
     seen=read_json(SIGNAL_SENT,{'date':str(now.date()),'ids':[]})
     seen_ids=set(seen.get('ids',[])) if seen.get('date')==str(now.date()) else set()
@@ -537,9 +641,9 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     state['status']=('演示数据，仅验证程序' if demo else '休市期间连接测试（无交易信号）' if probe and not market_open
                       else '当前无持仓，盘中提醒暂停' if not held_codes
                       else '行情接口异常或无价格，暂停提醒' if no_required_prices
-                      else '持仓报价缺失：'+ '、'.join(health['missing'])+'，暂停本轮新信号' if health['missing']
-                      else '报价异常/停滞疑似，暂停本轮新信号' if health['block_new_signals']
-                      else '源报价时间未全部核验：仅显示账户估算，暂停新交易提醒' if health['block_trade_signals']
+                      else '持仓报价缺失：'+ '、'.join(health['missing'])+'，暂停组合核验，已核验个股继续监测固定止损' if health['missing']
+                      else '部分报价异常或疑似停滞，暂停组合核验，已核验个股继续监测固定止损' if health['block_new_signals']
+                      else '源报价时间未全部核验：仅显示账户估算，已核验个股继续监测固定止损' if health['block_trade_signals']
                       else '盘中持仓已抓取；源报价时间戳已逐只验证（非交易所逐笔实时）')
     journal_clock=now_cn()
     if (mode=='live' and not probe and market_open and cal_ok and in_session(journal_clock)
@@ -560,16 +664,16 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
                     'name': '全账户', 'title': '行情暂停', 'trigger': 'quote_pause',
                     'category': 'diagnostic', 'reason': state['status'],
                     'blockers': [f'待核验证券 {affected}'] if affected else [],
-                }] + [s for s in active_signals if ledger_notice(s)]
+                }] + [s for s in active_signals if ledger_notice(s) or s.get('portfolio_quote_limited')]
+            from wechat_queue import dispatch_trade_alert
             archived = persist_cycle(
                 STATUS_FILE.parent,
                 capture_rows(recording_events, recording_signals, quotes, cfg.get('trade_plans', {}),
                              now=journal_clock, source=state['data_source'], config_hash=cfg_hash),
                 now=journal_clock, notify=notify,
                 send=lambda row:native_notice(
-                    {**row,'sound':(cfg.get('execution_preferences') or {}).get('native_sound') is True},
-                    queue_output=STATUS_FILE.parent,
-                ),
+                    {**row,'sound':(cfg.get('execution_preferences') or {}).get('native_sound') is True}),
+                send_wechat=lambda row:dispatch_trade_alert(STATUS_FILE.parent, row, now=now_cn()),
                 clock=now_cn, trades=cfg.get('reconciled_trades',[]),
                 inactive_reason=lambda row: inactive_alert_reason(
                     row, held_quotes, state, journal_clock),
@@ -577,6 +681,9 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
             if archived['attempted']:
                 state['notifications_attempted']=archived['attempted']
                 state['notifications_submitted']=archived['submitted']
+            if archived.get('wechat_attempted'):
+                state['wechat_notifications_attempted'] = archived['wechat_attempted']
+                state['wechat_notifications_queued'] = archived['wechat_submitted']
         except (OSError, ValueError) as exc:
             state['errors'].append(f'提醒记录保存失败：{exc}')
     if mode=='live' and not probe and notify and cal_ok and dt.time(14,40)<=journal_clock.time()<dt.time(14,55):

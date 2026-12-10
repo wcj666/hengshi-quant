@@ -43,6 +43,57 @@ def execution_fee(kind, side, notional, execution_costs):
     return money(commission + transfer + stamp, ROUND_CEILING)
 
 
+def estimated_breakeven_stop(kind, entry, quantity, *, tick_size=None, execution_costs=None,
+                             fee_reserve=20.0, entry_fee=None):
+    """Find the least stop tick covering entry cost and modeled exit slippage."""
+    if kind not in TICKS or quantity <= 0:
+        return None
+    costs = execution_costs if execution_costs is not None else normalize_execution_costs()
+    tick = decimal(tick_size) if tick_size else TICKS[kind]
+    entry = decimal(entry)
+    slippage = decimal(costs['slippage_rate'])
+    if not 0 <= slippage < 1:
+        return None
+    notional = entry * quantity
+    confirmed_entry_fee = nonnegative(entry_fee)
+    buy_fee = confirmed_entry_fee
+    if buy_fee is None:
+        buy_fee = execution_fee(kind, 'buy', notional, costs)
+    modeled_fees = buy_fee is not None and kind in costs['broker_terms']
+    if modeled_fees:
+        sale_rate = decimal(costs['broker_terms'][kind]['commission_per_10k']) / 10000
+        if kind == 'stock':
+            sale_rate += decimal(costs['stock_sell_stamp_rate']) + decimal(costs['stock_transfer_rate'])
+        if sale_rate >= 1:
+            return None
+
+    def proceeds(ticks):
+        gross = decimal(execution_price(tick * ticks, kind, 'sell', slippage)) * quantity
+        if modeled_fees:
+            fees = decimal(buy_fee) + decimal(execution_fee(kind, 'sell', gross, costs))
+        else:
+            reserve = decimal(fee_reserve)
+            fees = max(reserve, decimal(confirmed_entry_fee) + reserve / 2) if confirmed_entry_fee is not None else reserve
+        return gross - fees, fees
+
+    lower = int((entry / tick).to_integral_value(rounding=ROUND_FLOOR))
+    upper = lower + 1
+    while proceeds(upper)[0] < notional:
+        upper = lower + 2 * (upper - lower)
+    while upper - lower > 1:
+        middle = (lower + upper) // 2
+        if proceeds(middle)[0] < notional:
+            lower = middle
+        else:
+            upper = middle
+    ticks = lower if proceeds(lower)[0] >= notional else upper
+    if confirmed_entry_fee is not None:
+        fee_basis = '已确认买入费用及券商费率估算' if modeled_fees else '已确认买入费用及卖出费用预留估算'
+    else:
+        fee_basis = '券商费率估算' if modeled_fees else '费用预留估算'
+    return {'price': float(tick * ticks), 'estimated_fee': money(proceeds(ticks)[1]), 'fee_basis': fee_basis}
+
+
 def entry_economics(kind, quantity, price, stop, target, reserve, execution_costs=None):
     """The quoted buy price is an execution bound, already inclusive of entry slippage."""
     costs = execution_costs if execution_costs is not None else normalize_execution_costs()

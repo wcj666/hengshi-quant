@@ -1,6 +1,6 @@
 """Offline virtual settlement/cost tests, with fictional money and no broker I/O."""
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import unittest
 from paper_contest import (initialize,execute,observe,fees,sellable,validate_state,preview_trade,CN,fixed_rules_hash,
                            continue_account,effective_calendar)
@@ -222,6 +222,27 @@ class PaperContestTests(unittest.TestCase):
             state=account();plan(state);before=deepcopy(state);q={**quote(now),**changes}
             with self.assertRaises((ValueError,TypeError)):execute(state,'600406','buy',800,{'600406':q},now,'test')
             self.assertEqual(state,before)
+
+    def test_same_snapshot_cannot_supply_multiple_depth_allocations(self):
+        holding = {'code':'600406','name':'测试证券','type':'stock','quantity':400,'available_quantity':400,
+                   'cost':10.,'screenshot_price':10.,'market_value':4000.}
+        state = account([holding])
+        now = datetime(2026,11,13,10,tzinfo=CN)
+        initial = {**quote(now), 'bid1_shares': 1000}
+        execute(state, '600406', 'sell', 100, {'600406': initial}, now, '首笔消耗快照额度')
+        before = deepcopy(state)
+        same_snapshot = {**initial, 'source_timestamp': now.astimezone(timezone.utc).isoformat()}
+        soon = now + timedelta(seconds=3)
+        refused = preview_trade(state, '600406', 'sell', 100, {'600406': same_snapshot}, soon, '复用旧盘口')
+        self.assertFalse(refused['allowed'])
+        self.assertIn('本盘口快照还可成交 0', refused['error'])
+        with self.assertRaisesRegex(ValueError, '本盘口快照还可成交 0'):
+            execute(state, '600406', 'sell', 100, {'600406': same_snapshot}, soon, '复用旧盘口')
+        self.assertEqual(state, before)
+        new_snapshot = {**initial, 'source_timestamp': soon.isoformat()}
+        execute(state, '600406', 'sell', 100, {'600406': new_snapshot}, soon, '新盘口')
+        self.assertEqual(state['positions']['600406']['quantity'], 200)
+        validate_state(state)
 
     def test_moved_above_cap_not_filled_at_a_historical_price(self):
         state=account();plan(state);now=datetime(2026,11,13,10,tzinfo=CN)

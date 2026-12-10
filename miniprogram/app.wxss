@@ -1,0 +1,102 @@
+/* 衡势小程序全局样式：深色主题，红涨绿跌 */
+page {
+  --bg: #0b0f17;
+  --card: #141a25;
+  --card-2: #1b2230;
+  --line: #242d3d;
+  --text: #e8ebf2;
+  --sub: #8b94a7;
+  --muted: #5d6578;
+  --blue: #4c8dff;
+  --up: #f2495c;
+  --down: #1fbf75;
+  --gold: #f5b83d;
+  background-color: #0b0f17;
+  color: var(--text);
+  font-size: 28rpx;
+  font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+  line-height: 1.45;
+}
+
+.container { padding: 20rpx 24rpx 40rpx; box-sizing: border-box; }
+
+/* 卡片 */
+.card { background: var(--card); border: 1rpx solid var(--line); border-radius: 20rpx; padding: 26rpx; margin-bottom: 20rpx; }
+.card-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18rpx; }
+.card-title .t { font-size: 32rpx; font-weight: 600; }
+.card-title .s { font-size: 22rpx; color: var(--sub); }
+.section-title { font-size: 32rpx; font-weight: 600; margin: 30rpx 4rpx 16rpx; display: flex; justify-content: space-between; align-items: baseline; }
+.section-title .s { font-size: 22rpx; color: var(--sub); font-weight: 400; }
+
+/* 数字 */
+.num { font-family: "DIN Alternate", "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
+.up { color: var(--up); }
+.down { color: var(--down); }
+.flat { color: var(--text); }
+.sub { color: var(--sub); }
+.muted { color: var(--muted); }
+.small { font-size: 22rpx; }
+.bold { font-weight: 600; }
+.big { font-size: 56rpx; font-weight: 700; }
+
+/* 栅格 */
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16rpx; }
+.grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16rpx; }
+.cell { background: var(--card-2); border-radius: 14rpx; padding: 18rpx 20rpx; }
+.cell .k { font-size: 22rpx; color: var(--sub); }
+.cell .v { font-size: 36rpx; font-weight: 600; margin-top: 4rpx; }
+.cell .d { font-size: 20rpx; color: var(--muted); margin-top: 2rpx; }
+
+.row { display: flex; align-items: center; }
+.between { display: flex; align-items: center; justify-content: space-between; }
+.wrap { flex-wrap: wrap; }
+.flex1 { flex: 1; min-width: 0; }
+.ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mt8 { margin-top: 8rpx; }
+.mt16 { margin-top: 16rpx; }
+.mt24 { margin-top: 24rpx; }
+
+/* 标签 / 徽章 */
+.tag { display: inline-block; font-size: 20rpx; padding: 2rpx 12rpx; border-radius: 8rpx; background: rgba(76, 141, 255, 0.14); color: var(--blue); margin-right: 10rpx; margin-top: 8rpx; }
+.tag.red { background: rgba(242, 73, 92, 0.14); color: var(--up); }
+.tag.green { background: rgba(31, 191, 117, 0.14); color: var(--down); }
+.tag.gold { background: rgba(245, 184, 61, 0.14); color: var(--gold); }
+.tag.gray { background: rgba(139, 148, 167, 0.14); color: var(--sub); }
+.grade { display: inline-flex; align-items: center; justify-content: center; min-width: 44rpx; height: 40rpx; border-radius: 10rpx; font-size: 24rpx; font-weight: 700; padding: 0 8rpx; }
+.grade-S { background: rgba(242, 73, 92, 0.18); color: var(--up); }
+.grade-A { background: rgba(245, 184, 61, 0.18); color: var(--gold); }
+.grade-B { background: rgba(76, 141, 255, 0.18); color: var(--blue); }
+.grade-C, .grade-D { background: rgba(139, 148, 167, 0.18); color: var(--sub); }
+
+/* 提示条 */
+.notice { border-radius: 14rpx; padding: 18rpx 22rpx; font-size: 24rpx; margin-bottom: 20rpx; line-height: 1.5; }
+.notice.warn { background: rgba(245, 184, 61, 0.1); color: var(--gold); border: 1rpx solid rgba(245, 184, 61, 0.25); }
+.notice.danger { background: rgba(242, 73, 92, 0.1); color: var(--up); border: 1rpx solid rgba(242, 73, 92, 0.25); }
+.notice.info { background: rgba(76, 141, 255, 0.08); color: #9dbdff; border: 1rpx solid rgba(76, 141, 255, 0.2); }
+
+/* 进度条 */
+.bar { height: 12rpx; background: var(--card-2); border-radius: 6rpx; overflow: hidden; }
+.bar .fill { height: 100%; border-radius: 6rpx; background: var(--blue); }
+
+/* 分段切换 */
+.seg { display: flex; background: var(--card); border: 1rpx solid var(--line); border-radius: 14rpx; padding: 6rpx; margin-bottom: 20rpx; }
+.seg .it { flex: 1; text-align: center; padding: 12rpx 0; font-size: 26rpx; color: var(--sub); border-radius: 10rpx; }
+.seg .it.on { background: var(--card-2); color: var(--text); font-weight: 600; }
+
+/* 按钮 */
+.btn { background: var(--blue); color: #fff; border-radius: 14rpx; text-align: center; padding: 20rpx 0; font-size: 28rpx; font-weight: 600; }
+.btn.ghost { background: var(--card-2); color: var(--text); }
+.btn-hover { opacity: 0.75; }
+.link { color: var(--blue); font-size: 24rpx; }
+
+/* 列表项 */
+.item { padding: 22rpx 0; border-bottom: 1rpx solid var(--line); }
+.item:last-child { border-bottom: none; }
+
+/* 状态 */
+.state { text-align: center; color: var(--sub); padding: 80rpx 0; font-size: 26rpx; }
+.skeleton { background: linear-gradient(90deg, #161c28 25%, #1e2635 37%, #161c28 63%); background-size: 400% 100%; animation: sk 1.4s ease infinite; border-radius: 20rpx; height: 220rpx; margin-bottom: 20rpx; }
+@keyframes sk { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
+.footer-note { font-size: 20rpx; color: var(--muted); padding: 10rpx 6rpx 30rpx; line-height: 1.6; }
+.gold { color: var(--gold); }
+.blue { color: var(--blue); }

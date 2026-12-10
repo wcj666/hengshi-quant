@@ -1,0 +1,90 @@
+// 模板内格式化工具（WXS，只能用 ES5 语法）
+function isNum(v) {
+  return v !== null && v !== undefined && v !== '' && !isNaN(v) && isFinite(v)
+}
+
+// 普通数字，d 位小数
+function n(v, d) {
+  if (!isNum(v)) return '--'
+  return Number(v).toFixed(d === undefined ? 2 : d)
+}
+
+// 带正负号
+function s(v, d) {
+  if (!isNum(v)) return '--'
+  var x = +v
+  return (x > 0 ? '+' : '') + x.toFixed(d === undefined ? 2 : d)
+}
+
+// 百分比，带正负号
+function p(v, d) {
+  if (!isNum(v)) return '--'
+  return s(v, d === undefined ? 2 : d) + '%'
+}
+
+// 千分位金额
+function money(v, d, sign) {
+  if (!isNum(v)) return '--'
+  var x = +v
+  var neg = x < 0
+  var fixed = Math.abs(x).toFixed(d === undefined ? 0 : d)
+  var parts = fixed.split('.')
+  var ip = parts[0]
+  var out = ''
+  while (ip.length > 3) {
+    out = "," + ip.slice(ip.length - 3) + out
+    ip = ip.slice(0, ip.length - 3)
+  }
+  out = ip + out + (parts.length > 1 ? '.' + parts[1] : '')
+  if (neg) return '-' + out
+  return (sign && x > 0 ? '+' : '') + out
+}
+
+// 涨跌颜色类名
+function c(v) {
+  if (!isNum(v)) return 'flat'
+  var x = +v
+  return x > 0 ? 'up' : (x < 0 ? 'down' : 'flat')
+}
+
+// 成交量 -> 万手
+function vol(v) {
+  if (!isNum(v)) return '--'
+  var x = +v / 100
+  if (x >= 100000000) return (x / 100000000).toFixed(2) + '亿手'
+  if (x >= 10000) return (x / 10000).toFixed(1) + '万手'
+  return x.toFixed(0) + '手'
+}
+
+// 百分比宽度（0~100），用于进度条
+function w(score, max) {
+  if (!isNum(score) || !isNum(max)) return 0
+  var limit = +max
+  if (limit <= 0) return 0
+  var value = +score
+  var r = value / limit * 100
+  return r < 0 ? 0 : (r > 100 ? 100 : r)
+}
+
+// 得分颜色：>=80 红，>=60 金，>=40 蓝，其余灰
+function scoreCls(v) {
+  if (!isNum(v)) return 'sub'
+  var x = +v
+  if (x >= 80) return 'up'
+  if (x >= 60) return 'gold'
+  if (x >= 40) return 'blue'
+  return 'sub'
+}
+
+function time(iso) {
+  if (!iso) return ''
+  var str = '' + iso
+  var m = getRegExp('(\\d{2}:\\d{2}(:\\d{2})?)').exec(str)
+  return m ? m[1] : str
+}
+
+function has(v) {
+  return isNum(v)
+}
+
+module.exports = { n: n, s: s, p: p, money: money, c: c, vol: vol, w: w, scoreCls: scoreCls, time: time, has: has }

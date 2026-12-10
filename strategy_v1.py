@@ -7,7 +7,7 @@ from portfolio_risk_overlay import (
     combine_risk_scaling, cppi_drawdown_scale, drawdown_scale,
     dynamic_fee_reserve, progressive_exposure_scale, resolve_dynamic_limits,
 )
-from strategy_defaults import MAX_CONFIGURED_EXPOSURE_PCT, V1_DEFAULTS
+from strategy_defaults import MAX_CONFIGURED_EXPOSURE_PCT, V1_DEFAULTS, V2_RECOMMENDED, initial_stop_limits
 from v1_execution import entry_economics, execution_fee
 
 
@@ -88,9 +88,23 @@ def plan_blockers(cfg,code,asset_type='stock',name=''):
         if plan.get('equity_etf') is False or any(x in str(name) for x in ('债券','货币','原油','黄金ETF')):
             out.append('新开ETF须为非杠杆股票ETF')
     else:out.append('该品种不在V1新开仓范围')
-    if levels:
+    if levels and levels.get('valid_order') and levels.get('fixed'):
         entry=levels['reference'];stop=levels['stop_loss']
-        if (entry-stop)/entry>.060000001:out.append('初始止损距离超过6%')
+        raw = cfg.get('strategy_v1') or {}
+        adaptive = raw.get('adaptive_stop_cap') is True
+        evidence = plan.get('setup_evidence')
+        atr = num(evidence.get('atr14')) if isinstance(evidence, dict) and plan.get('setup_verified') is True else None
+        limits = initial_stop_limits(entry, atr, adaptive=adaptive)
+        if limits is None:
+            _, maximum = initial_stop_limits(entry)
+            if (entry-stop)/entry > maximum + 1e-9:
+                out.append('初始止损距离超过6%，缺少已核验ATR14，须重新生成计划')
+        else:
+            minimum, maximum = limits
+            if (entry-stop)/entry > maximum + 1e-9:
+                out.append(f'初始止损距离超过{maximum:.4%}' if adaptive else '初始止损距离超过6%')
+            if entry-stop + 1e-8 < minimum:
+                out.append('初始止损距离不足0.8×ATR14')
         if levels['take_profit_1']+0.0001<entry+2*(entry-stop):out.append('第一目标不足固定初始价差的2倍')
         if levels['take_profit_2']+0.0001<entry+3*(entry-stop):out.append('第二目标不足固定初始价差的3倍')
         if plan.get('resistance_price') not in (None,''):
@@ -114,6 +128,8 @@ def _account_state(context,settings):
     opens=account.get('opens_today')
     if isinstance(opens,(float,int)) and opens!=int(opens):blockers.append('当日新开数量须为整数')
     if account.get('needs_reconcile') is not False:blockers.append('账户与成交、资金流水待对账')
+    if account.get('unsynced_t_codes'):
+        blockers.append('做 T 成交待同步：' + '、'.join(account['unsynced_t_codes']))
     if account.get('paused') is not False or account.get('pause_until'):
         blockers.append('策略暂停中，须复盘确认恢复')
     if _finite(account.get('drawdown'),0) is not None and float(account['drawdown'])>=settings['pause_drawdown']:
@@ -240,7 +256,8 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                          'budget_occupancy':round(used+planned_stress,2) if used is not None and planned_stress is not None else None}}
     held={row['code']:row for row in rows}
     corr_guard=raw_v1.get('correlation_guard') is True
-    corr_action=raw_v1.get('correlation_action','halve')
+    corr_action=raw_v1.get('correlation_action',V2_RECOMMENDED['correlation_action'])
+    account_correlations=account.get('entry_correlations') or {}
     use_dynamic_fee=raw_v1.get('dynamic_fee_reserve') is True
     for item in watch_quotes or []:
         code=str(item['code']).zfill(6);price=num(item.get('price'));plan=config_plan(cfg,code)
@@ -255,9 +272,12 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
             if trigger is None:reasons.append('缺少固定触发下沿')
             elif trigger>levels['reference']:reasons.append('触发下沿高于Ecap，计划区间为空')
             elif price<trigger:reasons.append('现价尚未达到固定触发下沿')
+        corr_info = (item.get('correlation') or account_correlations.get(code)) if corr_guard else None
+        if corr_info is None and corr_guard and held:
+            corr_info = {'missing_codes': sorted(held)}
         item_overlay=combine_risk_scaling(
             settings, regime_info=account.get('market_regime'), dd_info=dd_info,
-            corr_info=item.get('correlation') if corr_guard else None,
+            corr_info=corr_info,
             vol_info=vol_info, progressive_info=prog_info, cppi_info=cppi_info,
             regime_sizing=raw_v1.get('regime_sizing') is True,
             correlation_action=corr_action,
@@ -270,8 +290,8 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         quantity=0;fee=_fees(plan,settings)
         if use_dynamic_fee and levels:
             fee=dynamic_fee_reserve(kind,levels['reference']*100,execution_costs)
-        economics={};notional=None;tested_quantity=None
-        if not reasons and levels and valid and equity and price:
+        economics={};notional=None;tested_quantity=None;one_lot=None
+        if levels and levels.get('valid_order') and valid and equity and price and levels['reference']>levels['stop_loss']:
             entry=levels['reference'];stop=levels['stop_loss'];distance=entry-stop
             sector_value=sector_values.get(_sector(plan),0)
             known_entry_fee=execution_fee(kind,'buy',entry*100,execution_costs) if execution_costs else None
@@ -285,6 +305,13 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
             }
             if eff_per_trade_risk is not None:
                 limits['单笔风险']=(eff_per_trade_risk-fee)/distance
+            first_lot = entry_economics(kind,100,entry,stop,levels['take_profit_1'],fee,execution_costs)
+            one_lot = {
+                'shares':100, 'entry_cap':entry, 'notional':round(entry*100,2),
+                'total_planned_risk':first_lot['total_planned_risk'],
+                'binding_constraint':min(limits,key=limits.get),
+            }
+        if one_lot is not None and not reasons:
             shares=min(limits.values())
             quantity=max(0,math.floor((shares+1e-10)/100)*100)
             reasons.extend(f'{label}额度不足一手（100股/份）' for label, limit in limits.items() if limit+1e-8<100)
@@ -321,7 +348,7 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
              'risk_overlay_notes':item_overlay['notes'],
              'price_risk':None,'total_planned_risk':None,**economics,
              'reward_risk':round(net_rr,4) if net_rr is not None else None,
-             'tested_quantity':tested_quantity,'max_notional':notional,
+             'tested_quantity':tested_quantity,'max_notional':notional,'one_lot':one_lot,
              'blockers':list(dict.fromkeys(reasons)),
              'reason':'；'.join(dict.fromkeys(reasons)) if reasons else '按Ecap、费用及账户全部上限估算；须在券商核验后手工执行'})
     return summary

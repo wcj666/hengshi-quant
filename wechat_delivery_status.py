@@ -105,3 +105,80 @@ def delivery_status(openclaw_dir=None, now=None):
     entries = sorted(filter(None, entries), key=lambda row: row["updated_at"], reverse=True)
     return {"date": now.date().isoformat(), "counts": dict(Counter(row["status"] for row in entries)),
             "total": len(entries), "recent": entries[:20]}
+
+
+_URGENT_CATEGORIES = frozenset({
+    "trade-stop", "trade-trailing", "trade-breakeven", "trade-tp", "trade-near",
+    "trade-alert", "trade-preopen", "trade-closeout", "opening-reduction",
+})
+_SESSION_FAIL_ERRORS = frozenset({
+    "wechat_prepare_failed", "expired_before_retry", "expired_before_send",
+})
+
+
+def channel_health(delivery):
+    """Evaluate whether the personal WeChat iLink bot session looks healthy or expired (ret=-2)."""
+    recent = (delivery or {}).get("recent") or []
+    if not recent:
+        return {
+            "healthy": True,
+            "state": "idle",
+            "needs_keepalive": False,
+            "consecutive_failures": 0,
+            "failed_urgent_count": 0,
+            "last_error": None,
+            "last_failed_at": None,
+            "last_accepted_at": None,
+            "headline": "",
+        }
+    last_accepted_at = next((r.get("updated_at") for r in recent if r.get("status") == "accepted"), None)
+    failed_urgent_count = sum(
+        1 for r in recent
+        if r.get("category") in _URGENT_CATEGORIES and r.get("status") in ("rejected", "expired")
+    )
+    consecutive_failures = 0
+    saw_session_err = False
+    for row in recent:
+        st = row.get("status")
+        if st == "accepted":
+            break
+        if st in ("rejected", "expired", "transport_unavailable"):
+            consecutive_failures += 1
+            if row.get("error") in _SESSION_FAIL_ERRORS:
+                saw_session_err = True
+        elif st in ("queued", "sending", "preparing"):
+            continue
+        else:
+            break
+
+    latest = recent[0]
+    if consecutive_failures == 0:
+        return {
+            "healthy": True,
+            "state": "ok",
+            "needs_keepalive": False,
+            "consecutive_failures": 0,
+            "failed_urgent_count": failed_urgent_count,
+            "last_error": None,
+            "last_failed_at": None,
+            "last_accepted_at": last_accepted_at,
+            "headline": "",
+        }
+
+    is_session = saw_session_err or latest.get("error") in _SESSION_FAIL_ERRORS
+    urgent_note = f"（含 {failed_urgent_count} 条高危止损/交易提醒未送达）" if failed_urgent_count else ""
+    headline = (
+        f"个人微信机器人会话可能已失效（连续 {consecutive_failures} 条未送达{urgent_note}）。"
+        f"请立刻在微信里给机器人发个“1”刷新会话凭证（context_token），再点测试确认恢复！"
+    )
+    return {
+        "healthy": False,
+        "state": "expired_session" if is_session else "degraded",
+        "needs_keepalive": True,
+        "consecutive_failures": consecutive_failures,
+        "failed_urgent_count": failed_urgent_count,
+        "last_error": latest.get("error"),
+        "last_failed_at": latest.get("updated_at"),
+        "last_accepted_at": last_accepted_at,
+        "headline": headline,
+    }

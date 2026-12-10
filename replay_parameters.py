@@ -2,7 +2,7 @@
 from pathlib import Path
 import json
 
-from strategy_defaults import initial_v1_rules
+from strategy_defaults import V2_RECOMMENDED, initial_v1_rules
 from strategy_v1 import enabled, strategy_prefs
 from t_costs import nonnegative
 from t_engine import _settings as t_parameters
@@ -31,7 +31,7 @@ def strategy_rules(cfg):
         trailing_mode = 'fixed'
     corr_action = raw_dict.get('correlation_action')
     if corr_action not in ('halve', 'block', 'warn'):
-        corr_action = 'halve'
+        corr_action = V2_RECOMMENDED['correlation_action']
     sizing_mode = raw_dict.get('sizing_mode')
     has_pct_keys = any(raw_dict.get(k) not in (None, '') for k in ('per_trade_risk_pct', 'loss_budget_pct'))
     sizing_mode = 'percent' if (sizing_mode == 'percent' or (sizing_mode != 'fixed_yuan' and has_pct_keys)) else 'fixed_yuan'
@@ -58,7 +58,7 @@ def strategy_rules(cfg):
         'drawdown_scaling': raw_dict.get('drawdown_scaling') is True,
         'regime_sizing': raw_dict.get('regime_sizing') is True,
         'correlation_guard': raw_dict.get('correlation_guard') is True,
-        'max_pair_correlation': _opt_float(raw_dict, 'max_pair_correlation', 0.5, 0.95, 0.75),
+        'max_pair_correlation': _opt_float(raw_dict, 'max_pair_correlation', 0.5, 0.95, V2_RECOMMENDED['max_pair_correlation']),
         'correlation_action': corr_action,
         'min_close_position': _opt_float(raw_dict, 'min_close_position', 0.0, 1.0, None),
         'require_positive_rs': raw_dict.get('require_positive_rs') is True,

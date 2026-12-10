@@ -5,6 +5,23 @@ from quote_health import parse_provider_time
 from t_costs import cash_impact, decimal, money
 
 
+def unsynced_cycle_codes(cycles, positions, day):
+    """Same-session T fills whose net share change is absent from the portfolio."""
+    holdings = {str(row['code']).zfill(6): int(row['quantity']) for row in positions}
+    mismatches = set()
+    for cycle in cycles:
+        if not isinstance(cycle, dict) or cycle.get('date') != str(day):
+            continue
+        code = str(cycle.get('code') or '').zfill(6)
+        try:
+            expected = int(cycle['base_quantity']) - int(cycle['quantity']) + int(cycle.get('buyback_quantity', 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if holdings.get(code, 0) != expected:
+            mismatches.add(code)
+    return mismatches
+
+
 def sell_lot(kind):
     return 10 if kind == 'convertible' else 100
 
@@ -64,7 +81,7 @@ def actionable_sell_quantity(requested, position, available, quote):
     return quantity, None
 
 
-def review_sell_signals(cfg, signals, quotes, availability, now):
+def review_sell_signals(cfg, signals, quotes, availability, now, *, inventory_blockers=None):
     """Attach executable quantity separately from the original exit target."""
     positions = {str(row['code']).zfill(6): row for row in cfg.get('positions', []) if row['quantity'] > 0}
     last_fills = latest_fill_times(cfg.get('reconciled_trades', []))
@@ -75,6 +92,9 @@ def review_sell_signals(cfg, signals, quotes, availability, now):
         sell = signal.get('category') == 'reduce' or signal.get('trigger') == 'sell_ready'
         if not sell or code not in positions or type(shares) is not int or shares <= 0 or signal.get('blockers'):
             reviewed.append(signal)
+            continue
+        if blocker := (inventory_blockers or {}).get(code):
+            reviewed.append({**signal, 'executable_shares': None, 'sell_execution_blocker': blocker})
             continue
         position = positions[code]
         evidence = current_sell_inventory(position, availability.get(code, {}), now, last_fill=last_fills.get(code))

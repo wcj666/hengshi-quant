@@ -1,0 +1,69 @@
+:root {
+  color-scheme: light;
+  font-family: Inter, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  color: #172120;
+  background: #eef2ef;
+  --muted: #4e615c;
+  --line: #dce5df;
+  --paper: #fff;
+  --accent: #16604c;
+  --up: #a72536;
+  --down: #176448;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font-size: 1rem; line-height: 1.52; }
+button { font: inherit; }
+button, .navigation a, summary { -webkit-tap-highlight-color: transparent; }
+button { cursor: pointer; }
+button[disabled] { opacity: .65; cursor: wait; }
+:focus-visible { outline: 3px solid #358d75; outline-offset: 3px; }
+p, h1, h2, h3 { margin: 0; }
+h1, h2, h3, strong { font-weight: 680; }
+.masthead { color: #f7fffb; background: #111e1e; }
+.masthead-inner { max-width: 960px; margin: auto; padding: 13px 20px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 680; }
+.brand-mark { display: grid; place-items: center; width: 33px; height: 33px; border-radius: 9px; background: #bee7d0; color: #174136; font-weight: 750; }
+.refresh { min-height: 39px; padding: 5px 10px; border: 1px solid #70857f; border-radius: 8px; background: transparent; color: inherit; }
+.shell { width: min(960px, 100%); margin: auto; padding: 18px 20px max(32px, env(safe-area-inset-bottom)); }
+.card { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 15px; }
+.notice { max-width: 960px; margin: 12px auto; padding: 10px 14px; background: #fff0db; border: 1px solid #eed2a6; border-radius: 10px; color: #70481b; }
+.navigation { display: flex; gap: 9px; flex-wrap: wrap; margin-bottom: 22px; }
+.navigation a { color: var(--accent); text-decoration: none; border: 1px solid #c7dbd1; background: #f7fdfa; border-radius: 30px; padding: 5px 13px; }
+.section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px 14px; flex-wrap: wrap; margin-bottom: 10px; }
+.section-head h1, .section-head h2 { font-size: 1.32rem; }
+.section-head p, .muted { color: var(--muted); font-size: .88rem; }
+.shell section + section { margin-top: 22px; }
+.indices, .stats, .groups { display: grid; gap: 9px; }
+.indices { grid-template-columns: repeat(auto-fit, minmax(142px, 1fr)); }
+.index-card { display: grid; gap: 2px; }
+.index-card .price { font-size: 1.3rem; font-weight: 700; }
+.figure { font-variant-numeric: tabular-nums; }
+.up { color: var(--up); }
+.down { color: var(--down); }
+.environment { margin-top: 9px; }
+.environment h3, .sector-card h3 { margin: 0 0 5px; font-size: 1.02rem; }
+.stats { grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); margin-top: 10px; }
+.stats div { padding: 8px; background: #f1f5f2; border-radius: 8px; }
+.stats span, .stats strong { display: block; }
+.groups { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.lines { list-style: none; padding: 0; margin: 0; }
+.pair { display: flex; justify-content: space-between; gap: 11px; align-items: baseline; padding: 8px 0; }
+.pair + .pair { border-top: 1px solid var(--line); }
+.pair strong { min-width: 0; }
+.values { display: flex; gap: 9px; white-space: nowrap; }
+.tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; border-radius: 11px; background: #dde8e1; padding: 3px; margin-bottom: 9px; }
+.tabs button { min-height: 43px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #344842; padding: 4px; }
+.tabs button[aria-selected="true"] { color: white; background: var(--accent); border-color: var(--accent); }
+.strategy p + p, .strategy h3 + p { margin-top: 6px; }
+.strategy-action { font-weight: 630; }
+.candidates { margin-top: 13px; }
+.candidate { display: grid; gap: 3px; padding: 9px 0; border-top: 1px solid var(--line); }
+.candidate .pair { padding: 0; }
+.candidate code { margin-left: 7px; color: var(--muted); font-size: .88rem; }
+.empty { color: var(--muted); }
+@media (max-width: 480px) {
+  .masthead-inner, .shell { padding-left: 13px; padding-right: 13px; }
+  .indices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { padding: 13px; }
+}

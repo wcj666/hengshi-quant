@@ -5,7 +5,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
 from pathlib import Path
@@ -19,10 +19,12 @@ from portfolio_risk_overlay import (
 from price_review import structure_levels
 from replay_parameters import ASSET_KINDS, broker_terms, load_account_profile, normalize_rules
 from risk_engine import compute
-from strategy_defaults import BACKTEST_ENGINE_FILES, SIMULATED_COSTS, SIM_PARTICIPATION
-from strategy_setup import CN, build_setup
+from strategy_defaults import BACKTEST_ENGINE_FILES, SIMULATED_COSTS, SIM_PARTICIPATION, V2_RECOMMENDED
+from strategy_setup import CN, TRAILING_MODES, build_setup, completed_atr14, first_target_quantity
 from strategy_v1 import strategy_prefs
-from v1_execution import entry_economics, execution_fee, execution_price, normalize_execution_costs
+from v1_execution import (
+    entry_economics, estimated_breakeven_stop, execution_fee, execution_price, normalize_execution_costs,
+)
 from v1_backtest_data import MINUTE_ENDS, audit_coverage, demo_bundle, load_bundle, validate_bundle
 from v1_backtest_report import save_report, summarize
 
@@ -121,12 +123,11 @@ class Position:
     exit_fees: float = 0.0
     tp1_sold: int = 0
     stop_signal_at: str | None = None
+    stop_signal_kind: str = 'stop_loss'
     sell_fills: list[int] = field(default_factory=list)
     highest_price: float = 0.0
-    atr14: float = 0.0
     tick_size: float = 0.01
     breakeven_price: float | None = None
-    trailing_stop: float | None = None
 
     @property
     def stop(self):
@@ -135,15 +136,11 @@ class Position:
             levels.append(self.entry_price)
         if self.breakeven_price is not None:
             levels.append(self.breakeven_price)
-        if self.tp1_sold and self.trailing_stop is not None:
-            levels.append(self.trailing_stop)
         return max(levels)
 
     @property
     def first_target_quantity(self):
-        if self.initial_quantity < 200:
-            return self.initial_quantity
-        return round_lot(self.initial_quantity / 2)
+        return first_target_quantity(self.initial_quantity)
 
 
 class Replay:
@@ -190,6 +187,7 @@ class Replay:
         self._vol_cache = {}
         self._ma10_cache = {}
         self._ema_cache = {}
+        self._atr_cache = {}
 
     def structure_for(self, code, index):
         if index <= 0:
@@ -232,6 +230,18 @@ class Replay:
             else:
                 self._ema_cache[key] = None
         return self._ema_cache[key]
+
+    def atr_for(self, code, index):
+        if index <= 0:
+            return None
+        prior_day = self.calendar[index - 1]
+        key = (code, prior_day)
+        if key not in self._atr_cache:
+            daily = self.histories[code]
+            prefix = daily.loc[(daily['date'] <= prior_day) & daily['complete']].tail(15)
+            self._atr_cache[key] = (completed_atr14(prefix)
+                                    if not prefix.empty and prefix.iloc[-1]['date'] == prior_day else None)
+        return self._atr_cache[key]
 
     def consecutive_losses(self):
         losses = 0
@@ -363,7 +373,7 @@ class Replay:
         self.high_water = max(self.high_water, equity)
         drawdown = money(self.high_water - equity)
         self.observed_intraday_drawdown = max(self.observed_intraday_drawdown, drawdown)
-        eff_budget = resolve_dynamic_limits(self.high_water, self.settings, self.rules)['loss_budget']
+        eff_budget = resolve_dynamic_limits(equity, self.settings, self.rules)['loss_budget']
         if drawdown >= eff_budget:
             self.budget_locked = True
         return equity
@@ -393,8 +403,9 @@ class Replay:
             bench_hist = self.benchmark.loc[self.benchmark['date'] <= signal_day]
             corr_info = correlation_check(
                 cand_hist, held_hists, benchmark_frame=bench_hist,
-                max_pair_corr=self.rules.get('max_pair_correlation', 0.75),
+                max_pair_corr=self.rules.get('max_pair_correlation', V2_RECOMMENDED['max_pair_correlation']),
             )
+            corr_info['missing_codes'] = sorted(set(held_hists) - corr_info['pairs'].keys())
         cfg = {
             'baseline_equity': self.initial_cash,
             'max_additional_loss': self.settings['loss_budget'],
@@ -461,6 +472,7 @@ class Replay:
             return False
         plan = {**levels, 'strategy_version': '1.0', 'setup_verified': True, 'name': review['name'],
                 'sector': review['sector'], 'signal_date': setup['signal_date'],
+                'setup_evidence': setup['evidence'],
                 'review': {key: review[key] for key in REVIEW_FIELDS}, 'equity_etf': review.get('equity_etf')}
         sized, available_risk = self.risk_quantity(code, kind, plan, prices, price, equity, index)
         if not sized['max_buy_shares']:
@@ -490,7 +502,6 @@ class Replay:
                 self.positions[code] = Position(
                     code, kind, plan, day, price, buy_fee, risk, qty, qty,
                     highest_price=price,
-                    atr14=float(setup['evidence'].get('atr14', 0.0)),
                     tick_size=float(levels.get('tick_size', 0.001 if kind == 'etf' else 0.01)),
                 )
                 return True
@@ -501,34 +512,28 @@ class Replay:
 
     def exit_candidate(self, position, bar, index):
         if position.stop_signal_at:
-            return 'stop_loss', position.quantity
-        if 'take_profit_2' not in self.disabled_profit_targets and bar['high'] >= position.plan['take_profit_2']:
+            return position.stop_signal_kind, position.quantity
+        trailing_mode = self.rules.get('trailing_mode')
+        if (trailing_mode not in TRAILING_MODES and 'take_profit_2' not in self.disabled_profit_targets
+                and bar['high'] >= position.plan['take_profit_2']):
             return 'take_profit_2', position.quantity
         remaining = position.first_target_quantity - position.tp1_sold
         if ('take_profit_1' not in self.disabled_profit_targets and remaining > 0
                 and bar['high'] >= position.plan['take_profit_1']):
             return 'take_profit_1', remaining
-        if position.tp1_sold > 0:
-            t_mode = self.rules.get('trailing_mode')
-            if t_mode == 'ma10':
+        if remaining == 0:
+            if trailing_mode == 'ma10':
                 ma10 = self.ma10_for(position.code, index)
-                if ma10 is not None and ma10 > position.entry_price and bar['close'] < ma10:
+                if ma10 is not None and ma10 > position.stop and bar['close'] <= ma10:
                     return 'trailing_ma10', position.quantity
-            elif t_mode in ('ema10', 'ema20'):
+            elif trailing_mode in ('ema10', 'ema20'):
                 # Qullamaggie close-confirmed EMA trail: evaluate near session close (>= 14:45) to avoid intraday shakeouts.
-                span = 10 if t_mode == 'ema10' else 20
+                span = 10 if trailing_mode == 'ema10' else 20
                 ema = self.ema_for(position.code, index, span)
-                if (ema is not None and ema > position.entry_price
-                        and bar.get('time', '15:00') >= '14:45' and bar['close'] < ema):
-                    return f'trailing_{t_mode}', position.quantity
-        if self.rules['exit_mode'] == 'price_first':
-            levels = self.structure_for(position.code, index)
-            if levels is not None:
-                if bar['close'] < levels['support']:
-                    return 'structure_support', position.quantity
-                if levels['weakness_armed'] and bar['close'] < levels['ma20']:
-                    return 'structure_weakness', position.quantity
-        elif self.rules['exit_mode'] == 'time_first':
+                if (ema is not None and ema > position.stop
+                        and bar.get('time', '15:00') >= '14:45' and bar['close'] <= ema):
+                    return f'trailing_{trailing_mode}', position.quantity
+        if self.rules['exit_mode'] == 'time_first':
             age = index - self.calendar.index(position.bought_on) + 1
             if age >= 10:
                 return 'time_10', position.quantity
@@ -677,23 +682,26 @@ class Replay:
                     position.stop_signal_at = stamp.isoformat()
                     if position.bought_on == day:
                         self.note(day, code, 't_plus_one', at=position.stop_signal_at, detail='止损已触发，等待可卖')
-                # Update peak price, breakeven lock and post-TP1 ATR trailing stop after checking the current bar's stop.
+                elif (not position.stop_signal_at and self.rules.get('trailing_mode') == 'atr'
+                      and position.tp1_sold >= position.first_target_quantity):
+                    atr = self.atr_for(code, index)
+                    if atr is not None:
+                        trail = round(position.highest_price - self.rules.get('trailing_atr_mult', 2.0) * atr, 4)
+                        if trail > position.stop and bar['low'] <= trail:
+                            position.stop_signal_at = stamp.isoformat()
+                            position.stop_signal_kind = 'trailing_atr'
+                # A bar's new high may only arm protection for subsequent bars.
                 position.highest_price = max(position.highest_price, bar['high'])
                 be_r = self.rules.get('breakeven_r')
                 if be_r is not None and position.breakeven_price is None:
                     r_share = position.entry_price - position.plan['stop_loss']
                     if r_share > 0 and position.highest_price >= position.entry_price + be_r * r_share:
-                        tick_dec = Decimal(str(position.tick_size))
-                        be_px = float(((Decimal(str(position.entry_price)) * Decimal('1.002')) / tick_dec)
-                                      .to_integral_value(rounding=ROUND_HALF_UP) * tick_dec)
-                        position.breakeven_price = max(position.entry_price, be_px)
-                if (position.tp1_sold > 0 and self.rules.get('trailing_mode') == 'atr'
-                        and position.atr14 > 0):
-                    tick_dec = Decimal(str(position.tick_size))
-                    raw_trail = position.highest_price - self.rules.get('trailing_atr_mult', 2.0) * position.atr14
-                    trail_px = float((Decimal(str(raw_trail)) / tick_dec).to_integral_value(rounding=ROUND_FLOOR) * tick_dec)
-                    if trail_px > position.entry_price:
-                        position.trailing_stop = max(position.trailing_stop or 0.0, trail_px)
+                        estimate = estimated_breakeven_stop(
+                            position.kind, position.entry_price, position.quantity, tick_size=position.tick_size,
+                            execution_costs=self.execution_costs,
+                            entry_fee=position.entry_fees * position.quantity / position.initial_quantity)
+                        if estimate and estimate['price'] < min(bar['close'], position.plan['take_profit_1']):
+                            position.breakeven_price = estimate['price']
                 candidate = self.exit_candidate(position, bar, index)
                 if candidate:
                     kind, quantity = candidate
@@ -702,6 +710,14 @@ class Replay:
                                              target_quantity=quantity)
                     if day <= position.bought_on:
                         self.block_reminder(reminder, 't_plus_one')
+                elif self.rules['exit_mode'] == 'price_first':
+                    levels = self.structure_for(code, index)
+                    if levels and bar['close'] < levels['support']:
+                        self.note(day, code, 'structure_support', at=stamp.isoformat(),
+                                  detail='跌破结构支撑，记录为复核观察')
+                    elif levels and levels['weakness_armed'] and bar['close'] < levels['ma20']:
+                        self.note(day, code, 'structure_weakness', at=stamp.isoformat(),
+                                  detail='量价结构走弱，记录为复核观察')
             if not opened_code and not (self.positions.keys() & (broken | suspended)):
                 self.observe_entries(day, label, setups, current, broken | cancelled.keys())
             closing_prices = {code: bar['close'] for code, bar in current.items()}

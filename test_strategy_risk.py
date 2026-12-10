@@ -4,7 +4,7 @@ import unittest
 from risk_engine import compute
 from risk_extensions import risk_level, tier_alerts, simulate_reduction
 from trade_levels import make_levels, validate_plan
-from strategy_v1 import strategy_prefs
+from strategy_v1 import plan_blockers, strategy_prefs
 from v1_execution import normalize_execution_costs
 
 
@@ -42,6 +42,43 @@ def add_position(cfg,code='600010',quantity=100,price=20,sector='其他'):
 
 
 class V1RiskTests(unittest.TestCase):
+    def test_adaptive_stop_uses_verified_atr_bounds(self):
+        cfg = configuration()
+        plan = fixed(100, 92.5, setup_evidence={'atr14': 3.4, 'max_stop_pct_applied': 8.0})
+        cfg['trade_plans']['600001'] = plan
+        self.assertIn('初始止损距离超过6%', plan_blockers(cfg, '600001'))
+        cfg['strategy_v1']['adaptive_stop_cap'] = True
+        self.assertEqual(plan_blockers(cfg, '600001'), [])
+        plan['setup_evidence']['atr14'] = 2.0
+        self.assertTrue(any('超过5.0000%' in reason for reason in plan_blockers(cfg, '600001')))
+        plan.pop('setup_evidence')
+        self.assertTrue(any('缺少已核验ATR14' in reason for reason in plan_blockers(cfg, '600001')))
+        cfg['trade_plans']['600001'] = fixed(100, 97, setup_evidence={'atr14': 5.0})
+        self.assertIn('初始止损距离不足0.8×ATR14', plan_blockers(cfg, '600001'))
+
+    def test_one_lot_diagnostic_does_not_expand_position_cap(self):
+        cfg = configuration()
+        cfg['cash'] = 42000
+        cfg['strategy_v1'].update(sizing_mode='percent', dynamic_fee_reserve=True)
+        cfg['trade_plans']['600001'] = fixed(86, 82.56)
+        sized = run(cfg, price=86)['sizing'][0]
+        self.assertEqual(sized['max_buy_shares'], 0)
+        self.assertEqual(sized['one_lot']['notional'], 8600.0)
+        self.assertEqual(sized['one_lot']['total_planned_risk'], 361.2)
+        self.assertEqual(sized['one_lot']['binding_constraint'], '单只仓位15%')
+
+    def test_entry_accepts_correlation_evidence_from_runtime(self):
+        cfg = configuration()
+        quotes = add_position(cfg)
+        cfg['strategy_v1'].update(correlation_guard=True, correlation_action='block')
+        proof = {'high_corr_codes':['600010'], 'warning':'高相关样例'}
+        ctx = account(entry_correlations={'600001':proof})
+        sized = run(cfg, ctx, quotes)['sizing'][0]
+        self.assertEqual(sized['max_buy_shares'], 0)
+        self.assertIn('高相关样例', sized['reason'])
+        waiting = run(cfg, account(), quotes)['sizing'][0]
+        self.assertIn('相关性日线待核验：600010', waiting['reason'])
+
     def test_total_risk_contains_fee_and_lot(self):
         risk=run();size=risk['sizing'][0]
         self.assertEqual(size['max_buy_shares'],100)

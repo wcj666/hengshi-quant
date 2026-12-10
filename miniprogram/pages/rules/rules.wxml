@@ -1,0 +1,119 @@
+<view class="container">
+  <!-- 顶部第一性原理总纲 -->
+  <view class="card hero-card">
+    <view class="hero-title">📜 A股黄金铁律 · 第一性原理</view>
+    <view class="hero-formula">核心本质：股价 = 资金合力 × 筹码结构 × 趋势方向</view>
+    <view class="grid2 mt16">
+      <view class="hero-box box-green">
+        <view class="bold small down">🚫 7 不买（买点排雷）</view>
+        <view class="small sub mt8">避开「供应压倒需求」与「流动性枯竭」，拒绝用亏损概率博小反弹。</view>
+      </view>
+      <view class="hero-box box-red">
+        <view class="bold small up">💎 3 不卖（拿住主升）</view>
+        <view class="small sub mt8">守住「筹码锁定 + 资金加速」的右侧主升浪，让利润自己奔跑。</view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 7 不买铁律 -->
+  <view class="section-title">
+    <text class="down">🚫 7 不买铁律</text>
+    <text class="s">点击标签或下方卡片切换形态图解</text>
+  </view>
+
+  <view class="card">
+    <view class="pill-wrap">
+      <view wx:for="{{buyRules}}" wx:key="id"
+        class="rule-pill {{buyIdx === index ? 'on-green' : ''}}"
+        data-i="{{index}}" bindtap="selectBuy">{{item.short}}</view>
+    </view>
+
+    <view class="between mt16">
+      <text class="bold">{{curBuy.title}}</text>
+      <text class="small blue">{{curBuy.subtitle}}</text>
+    </view>
+    <view class="chart-wrap mt12">
+      <canvas type="2d" id="buyChart" class="chart-canvas"></canvas>
+    </view>
+  </view>
+
+  <view wx:for="{{buyRules}}" wx:key="id"
+    class="card rule-card {{buyIdx === index ? 'active-green' : ''}}"
+    data-i="{{index}}" bindtap="selectBuy">
+    <view class="between">
+      <text class="bold rule-title">{{item.title}}</text>
+      <text class="tag green" style="margin-top:0">{{item.tag}}</text>
+    </view>
+    <view class="principle-box mt12">
+      <text class="blue bold">第一性原理：</text>
+      <text>{{item.principle}}</text>
+    </view>
+    <view class="grid3 mt12">
+      <view class="mini-box box-green">
+        <view class="k">周期级别</view>
+        <view class="v down">{{item.level}}</view>
+      </view>
+      <view class="mini-box box-green">
+        <view class="k">确认红线</view>
+        <view class="v down">{{item.redline}}</view>
+      </view>
+      <view class="mini-box box-green">
+        <view class="k">止损参考</view>
+        <view class="v down">{{item.stop}}</view>
+      </view>
+    </view>
+    <view class="small sub mt12">💡 识别要点：{{item.tip}}</view>
+  </view>
+
+  <!-- 3 不卖铁律 -->
+  <view class="section-title">
+    <text class="up">💎 3 不卖铁律</text>
+    <text class="s">点击标签或下方卡片切换形态图解</text>
+  </view>
+
+  <view class="card">
+    <view class="pill-wrap">
+      <view wx:for="{{sellRules}}" wx:key="id"
+        class="rule-pill {{sellIdx === index ? 'on-red' : ''}}"
+        data-i="{{index}}" bindtap="selectSell">{{item.short}}</view>
+    </view>
+
+    <view class="between mt16">
+      <text class="bold">{{curSell.title}}</text>
+      <text class="small blue">{{curSell.subtitle}}</text>
+    </view>
+    <view class="chart-wrap mt12">
+      <canvas type="2d" id="sellChart" class="chart-canvas"></canvas>
+    </view>
+  </view>
+
+  <view wx:for="{{sellRules}}" wx:key="id"
+    class="card rule-card {{sellIdx === index ? 'active-red' : ''}}"
+    data-i="{{index}}" bindtap="selectSell">
+    <view class="between">
+      <text class="bold rule-title">{{item.title}}</text>
+      <text class="tag red" style="margin-top:0">{{item.tag}}</text>
+    </view>
+    <view class="principle-box mt12">
+      <text class="blue bold">第一性原理：</text>
+      <text>{{item.principle}}</text>
+    </view>
+    <view class="grid3 mt12">
+      <view class="mini-box box-red">
+        <view class="k">周期级别</view>
+        <view class="v up">{{item.level}}</view>
+      </view>
+      <view class="mini-box box-red">
+        <view class="k">持有红线</view>
+        <view class="v up">{{item.redline}}</view>
+      </view>
+      <view class="mini-box box-red">
+        <view class="k">止盈跟踪</view>
+        <view class="v up">{{item.stop}}</view>
+      </view>
+    </view>
+    <view class="small sub mt12">💡 识别要点：{{item.tip}}</view>
+  </view>
+
+  <view class="footer-note">以上图解与第一性原理用于交易复盘和风险纪律对照，不构成个股投资建议。</view>
+</view>

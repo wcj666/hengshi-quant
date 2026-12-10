@@ -8,6 +8,7 @@ from sell_execution import actionable_sell_quantity, current_sell_inventory, est
 from strategy_v1 import strategy_prefs
 from t_engine import T_CUTOFF
 from t_costs import cash_impact
+from trade_levels import cost_reference_levels
 
 CN = ZoneInfo('Asia/Shanghai')
 EXIT_LEVELS = {
@@ -63,7 +64,7 @@ def fresh(value, now, seconds=90):
                 and 0 <= (now - stamp).total_seconds() < seconds)
 
 
-def market_status(state, now):
+def market_status(state, now, *, require_portfolio=True):
     clock = now.time()
     in_session = now.weekday() < 5 and (time(9, 30) <= clock < time(11, 30) or time(13) <= clock < time(15))
     health = state.get('quote_health') or {}
@@ -81,6 +82,8 @@ def market_status(state, now):
         return '交易日历尚未核验，暂停提醒'
     if not state.get('market_session'):
         return '尚未收到连续交易时段的行情'
+    if not require_portfolio:
+        return None
     if health.get('all_held_usable') is not True or health.get('block_trade_signals'):
         return '持仓报价或源时间未通过校验，暂停提醒'
     if not (state.get('risk') or {}).get('valid'):
@@ -91,7 +94,7 @@ def market_status(state, now):
 NEAR_THRESHOLD_PCT = 0.5
 
 
-def threshold(label, direction, level, price, cap=None, *, atr=None):
+def threshold(label, direction, level, price, cap=None, *, atr=None, basis=None, auto_cost=False, unconfirmed=False):
     """Positive distance is the move still needed to reach the threshold."""
     level = positive(level)
     if level is None:
@@ -104,24 +107,72 @@ def threshold(label, direction, level, price, cap=None, *, atr=None):
         (distance_pct is not None and distance_pct <= NEAR_THRESHOLD_PCT)
         or (atr_value is not None and distance <= 0.25 * atr_value)
     ))
-    return {'label': label, 'direction': direction, 'price': level, 'distance': distance,
-            'distance_pct': distance_pct, 'near': near, 'max_price': positive(cap)}
+    row = {'label': label, 'direction': direction, 'price': level, 'distance': distance,
+           'distance_pct': distance_pct, 'near': near, 'max_price': positive(cap)}
+    if basis:
+        row['basis'] = basis
+    if auto_cost:
+        row['auto_cost'] = True
+    if unconfirmed:
+        row['unconfirmed'] = True
+    return row
 
 
-def card_thresholds(plan, quote, signal, price):
+def card_thresholds(plan, quote, signal, price, *, cost_levels=None, trailing_mode=None):
     review = quote.get('strategy_exit') or {}
-    levels = {'stop': review.get('stop_loss') or plan.get('stop_loss'),
-              'take_profit_1': plan.get('take_profit_1'), 'take_profit_2': plan.get('take_profit_2')}
-    t_lv = positive(review.get('trailing_level'))
-    t_mode = review.get('trailing_mode')
-    if t_lv is not None and f'trailing_{t_mode}' in EXIT_LEVELS:
-        levels[f'trailing_{t_mode}'] = t_lv
+    plan = plan if isinstance(plan, dict) else {}
+    auto_cost_plan = bool(plan.get('auto_cost_plan') is True)
+    atr = (plan.get('setup_evidence') or {}).get('atr14')
+    rows = []
     trigger = (signal or {}).get('trigger')
-    if trigger in EXIT_LEVELS:
-        levels[trigger] = signal.get('level')
-    atr = (plan.get('setup_evidence') or {}).get('atr14') if isinstance(plan, dict) else None
-    return [row for kind, level in levels.items()
-            if (row := threshold(*EXIT_LEVELS[kind], level, price, atr=atr))]
+
+    def pct_tag(key, sign, fallback=None):
+        val = positive(plan.get(key)) or positive(fallback)
+        return f'按买入成本 {sign}{val:g}%' if val is not None else '按买入成本自动测算'
+
+    stop_lv = (signal.get('level') if trigger == 'stop' else None) or review.get('stop_loss') or plan.get('stop_loss')
+    if positive(stop_lv) is not None:
+        basis = pct_tag('stop_pct', '-', (cost_levels or {}).get('stop_pct')) if auto_cost_plan else None
+        rows.append(threshold(*EXIT_LEVELS['stop'], stop_lv, price, atr=atr,
+                              basis=basis, auto_cost=auto_cost_plan))
+    elif cost_levels and positive(cost_levels.get('stop_loss')) is not None:
+        rows.append(threshold('成本参考止损', 'at_or_below', cost_levels['stop_loss'], price, atr=atr,
+                              basis=f"买入成本 -{cost_levels['stop_pct']:g}%（待锁定）",
+                              auto_cost=True, unconfirmed=True))
+
+    tp1_lv = (signal.get('level') if trigger == 'take_profit_1' else None) or plan.get('take_profit_1')
+    if positive(tp1_lv) is not None:
+        basis = pct_tag('tp1_pct', '+', (cost_levels or {}).get('tp1_pct')) if auto_cost_plan else None
+        rows.append(threshold(*EXIT_LEVELS['take_profit_1'], tp1_lv, price, atr=atr,
+                              basis=basis, auto_cost=auto_cost_plan))
+    elif cost_levels and positive(cost_levels.get('take_profit_1')) is not None:
+        rows.append(threshold('成本参考一盈', 'at_or_above', cost_levels['take_profit_1'], price, atr=atr,
+                              basis=f"买入成本 +{cost_levels['tp1_pct']:g}%（待锁定）",
+                              auto_cost=True, unconfirmed=True))
+
+    t_mode = review.get('trailing_mode') or trailing_mode
+    if t_mode not in ('ema10', 'ema20', 'ma10', 'atr'):
+        tp2_lv = (signal.get('level') if trigger == 'take_profit_2' else None) or plan.get('take_profit_2')
+        if positive(tp2_lv) is not None:
+            basis = pct_tag('tp2_pct', '+', (cost_levels or {}).get('tp2_pct')) if auto_cost_plan else None
+            rows.append(threshold(*EXIT_LEVELS['take_profit_2'], tp2_lv, price, atr=atr,
+                                  basis=basis, auto_cost=auto_cost_plan))
+        elif cost_levels and positive(cost_levels.get('take_profit_2')) is not None:
+            rows.append(threshold('成本参考二盈', 'at_or_above', cost_levels['take_profit_2'], price, atr=atr,
+                                  basis=f"买入成本 +{cost_levels['tp2_pct']:g}%（待锁定）",
+                                  auto_cost=True, unconfirmed=True))
+
+    extra = {}
+    t_lv = positive(review.get('trailing_level'))
+    if t_lv is not None and f'trailing_{t_mode}' in EXIT_LEVELS:
+        extra[f'trailing_{t_mode}'] = t_lv
+    if trigger in EXIT_LEVELS and trigger not in ('stop', 'take_profit_1', 'take_profit_2'):
+        extra[trigger] = signal.get('level')
+    for kind, level in extra.items():
+        item = threshold(*EXIT_LEVELS[kind], level, price, atr=atr)
+        if item:
+            rows.append(item)
+    return [row for row in rows if row]
 
 
 def _market_context_brief(state, sector):
@@ -168,18 +219,27 @@ def _order_checklist(card):
 def _safety_distance_row(card):
     price = positive(card.get('price'))
     thresholds = {row['label']: row for row in (card.get('thresholds') or [])}
-    stop_row = thresholds.get('固定止损')
-    tp1_row = thresholds.get('第一止盈')
+    stop_row = thresholds.get('固定止损') or thresholds.get('成本参考止损')
+    tp1_row = thresholds.get('第一止盈') or thresholds.get('成本参考一盈')
+    tp2_row = thresholds.get('第二止盈') or thresholds.get('成本参考二盈')
     stop_pct = stop_row.get('distance_pct') if stop_row else None
     tp1_pct = tp1_row.get('distance_pct') if tp1_row else None
+    tp2_pct = tp2_row.get('distance_pct') if tp2_row else None
     return {
-        'code': card['code'], 'name': card['name'], 'price': price,
+        'code': card['code'], 'name': card['name'], 'cost': positive(card.get('cost')), 'price': price,
         'stop_loss': stop_row['price'] if stop_row else None,
         'stop_distance_pct': stop_pct,
+        'stop_is_auto': bool(stop_row and stop_row.get('auto_cost')),
+        'stop_unconfirmed': bool(stop_row and stop_row.get('unconfirmed')),
         'near_stop': bool(stop_row and (stop_row.get('near') or (stop_pct is not None and stop_pct <= 0))),
         'take_profit_1': tp1_row['price'] if tp1_row else None,
         'tp1_distance_pct': tp1_pct,
+        'tp1_is_auto': bool(tp1_row and tp1_row.get('auto_cost')),
         'near_tp1': bool(tp1_row and (tp1_row.get('near') or (tp1_pct is not None and tp1_pct <= 0))),
+        'take_profit_2': tp2_row['price'] if tp2_row else None,
+        'tp2_distance_pct': tp2_pct,
+        'tp2_is_auto': bool(tp2_row and tp2_row.get('auto_cost')),
+        'plan_source': card.get('plan_source'),
         'state': card['state'], 'label': card['label'],
     }
 
@@ -315,6 +375,7 @@ def build_actions(cfg, state, book, *, now=None, output=None):
     now = (now or datetime.now(CN)).astimezone(CN)
     pause = market_status(state, now)
     valid = pause is None
+    can_show_individual = market_status(state, now, require_portfolio=False) is None
     mode = 'exit_only' if exit_only(cfg) else 'normal'
     quotes = {str(q['code']): q for q in state.get('quotes', [])}
     plans = cfg.get('trade_plans') or {}
@@ -335,7 +396,12 @@ def build_actions(cfg, state, book, *, now=None, output=None):
         if cycle.get('status') == 'open' and cycle.get('unbought_quantity', 0) > 0:
             cycles_by_code.setdefault(str(cycle['code']), []).append(cycle)
     current_signals = holding_reminders(holdings, state.get('trade_signals') or [])
-    signals = allowed_signals(cfg, [s for s in current_signals if not s.get('ledger_notice')]) if valid else []
+    if valid:
+        signals = allowed_signals(cfg, [s for s in current_signals if not s.get('ledger_notice')])
+    elif can_show_individual:
+        signals = [s for s in current_signals if s.get('portfolio_quote_limited') is True and s.get('trigger') == 'stop']
+    else:
+        signals = []
     signals = [s for s in signals if (s.get('category') != 't' or s['code'] in t_deadlines)
                and signal_applicable(s, quotes.get(s['code'], {}), plans, now)]
     if output is not None:
@@ -351,13 +417,14 @@ def build_actions(cfg, state, book, *, now=None, output=None):
                         and fresh(state.get('fetch_finished_at'), now, 45))))
     cycle_selection = {code: rows[0] for code, rows in cycles_by_code.items() if len(rows) == 1}
     cycle_end = now.replace(hour=11, minute=30, second=0, microsecond=0) if now.hour < 12 else now.replace(hour=15, minute=0, second=0, microsecond=0)
-    expires = min(parse_provider_time(state['fetch_finished_at']) + timedelta(seconds=45), cycle_end) if valid else None
+    expires = min(parse_provider_time(state['fetch_finished_at']) + timedelta(seconds=45), cycle_end) if can_show_individual else None
+    partial_stops = {s['code'] for s in signals if s.get('portfolio_quote_limited')}
     cards = []
     rank = {'reduce': 0, 't': 1, 'add': 2}
     last_fills = latest_fill_times(cfg.get('reconciled_trades', []))
     for code, p in holdings.items():
         q = quotes.get(code, {})
-        usable = valid and fresh(q.get('source_timestamp'), now) and positive(q.get('price')) is not None
+        usable = (valid or code in partial_stops) and fresh(q.get('source_timestamp'), now) and positive(q.get('price')) is not None
         price = q['price'] if usable else None
         deadline = min(expires, parse_provider_time(q['source_timestamp']) + timedelta(seconds=90)) if usable else None
         options = sorted((s for s in signals if s['code'] == code and s.get('category') in rank
@@ -365,14 +432,16 @@ def build_actions(cfg, state, book, *, now=None, output=None):
         selected = options[0] if options else None
         plan = plans.get(code) or {}
         inventory = (book.get('availability') or {}).get(code, {})
-        checked = current_sell_inventory(p, inventory, now, last_fill=last_fills.get(code))
+        inventory_blocker = (book.get('sell_inventory_blockers') or {}).get(code)
+        checked = (current_sell_inventory(p, inventory, now, last_fill=last_fills.get(code))
+                   if valid and not inventory_blocker else None)
         available = checked[1] if checked else None
         reasons = list((q.get('strategy_exit') or {}).get('pending', [])) if usable else []
         if usable and not (q.get('strategy_exit') or {}).get('stop_loss') and not plan.get('stop_loss'):
             reasons.append('固定止损待补')
         guidance = '等待价格触发固定计划或出现已核验的结构条件。'
         if usable and not checked:
-            reasons.append('当日券商可卖数量未核验')
+            reasons.append(inventory_blocker or '当日券商可卖数量未核验')
         elif usable and available == 0:
             reasons.append('券商记录当日可卖数量为 0')
         t_row = t_rows.get(code)
@@ -387,19 +456,41 @@ def build_actions(cfg, state, book, *, now=None, output=None):
         t_cutoff = datetime.combine(now.date(), T_CUTOFF, CN)
         if t and t.get('buyback_cap') and t_expiry:
             t['expires_at'] = min(t_expiry, t_cutoff).isoformat()
-        thresholds = card_thresholds(plan, q if usable else {}, selected, price)
-        near_triggers = [row['label'] for row in thresholds if row.get('near')]
+        cost_levels = cost_reference_levels(cfg, p)
+        cost_price = positive(p.get('cost'))
+        cost_pnl_pct = round((price - cost_price) / cost_price * 100.0, 2) if (price is not None and cost_price) else None
+        plan_source = (
+            'auto_cost' if plan.get('auto_cost_plan') is True
+            else 'stop_only' if plan.get('stop_only') is True
+            else 'manual' if (positive(plan.get('stop_loss')) and positive(plan.get('take_profit_1')) and positive(plan.get('take_profit_2')))
+            else 'cost_preview' if cost_levels else 'none'
+        )
+        cost_plan_stale = bool(
+            plan.get('auto_cost_plan') is True and cost_levels and not plan.get('breakeven_stop_raised')
+            and (
+                abs(float(plan.get('stop_loss') or 0) - cost_levels['stop_loss']) > 1e-6
+                or abs(float(plan.get('take_profit_1') or 0) - cost_levels['take_profit_1']) > 1e-6
+                or abs(float(plan.get('take_profit_2') or 0) - cost_levels['take_profit_2']) > 1e-6
+            )
+        )
+        settings = cfg.get('strategy_v1') or {}
+        thresholds = card_thresholds(plan, q if usable else {}, selected, price, cost_levels=cost_levels,
+                                     trailing_mode=settings.get('trailing_mode') if settings.get('enabled') is True else None)
+        near_triggers = [row['label'] for row in thresholds if row.get('near') and not row.get('unconfirmed')]
         sector_name = plan.get('sector') or p.get('sector')
         card = {'code': code, 'name': p.get('name', code),
                 'state': 'wait' if usable else 'paused',
                 'label': ('待核条件' if reasons else '临近预警' if near_triggers else '条件未触发') if usable else '暂停实时判断',
-                'price': price, 'quote_at': q.get('source_timestamp'), 'quantity': None,
+                'price': price, 'cost': cost_price, 'cost_pnl_pct': cost_pnl_pct,
+                'cost_levels': cost_levels, 'plan_source': plan_source, 'cost_plan_stale': cost_plan_stale,
+                'quote_at': q.get('source_timestamp'), 'quantity': None,
                 'cash_after': None, 'fee': None, 'alert_id': None,
                 'available_quantity': available if checked else None,
                 'inventory_at': inventory.get('confirmed_at') if checked else None,
                 'reason': guidance if usable else pause or '个股报价缺失、过期或源时间未核验',
                 'plan': {k: plan.get(k) for k in ('trigger_price', 'entry_price', 'stop_loss',
-                                                 'take_profit_1', 'take_profit_2', 'signal_date', 'valid_on')},
+                                                 'take_profit_1', 'take_profit_2', 'signal_date', 'valid_on',
+                                                 'auto_cost_plan', 'stop_only', 'stop_pct', 'tp1_pct', 'tp2_pct')},
                 'thresholds': thresholds, 'near_triggers': near_triggers,
                 'raise_stop_to': positive((q.get('strategy_exit') or {}).get('raise_stop_to')) if usable else None,
                 'trailing_level': positive((q.get('strategy_exit') or {}).get('trailing_level')) if usable else None,
@@ -421,15 +512,19 @@ def build_actions(cfg, state, book, *, now=None, output=None):
                 'structure_support', 'structure_weakness', 'resistance_test', 'exit_review',
                 'breakeven_raise', 'near_stop', 'near_tp1',
             )
-            observation_only |= selected.get('validation_status') in ('pending', 'excluded') or selected.get('followup_status') == 'waiting_inventory'
+            observation_only |= (selected.get('validation_status') in ('pending', 'excluded')
+                                 or selected.get('followup_status') == 'waiting_inventory'
+                                 or selected.get('portfolio_quote_limited') is True)
             label = ('买入复核' if category == 'add' else '做 T 接回复核' if buy else
-                     '建议上移保本止损' if trigger == 'breakeven_raise' else
+                     '建议复核并上移止损' if trigger == 'breakeven_raise' else
                      '临近止损预警' if trigger == 'near_stop' else
                      '临近第一止盈' if trigger == 'near_tp1' else
                      '结构观察' if observation_only and category == 'reduce' else
                      '做 T 条件观察' if observation_only else '做 T 高抛复核' if category == 't' else '卖出复核')
             if selected.get('followup'):
                 label = '剩余数量待核' if observation_only else '剩余减仓复核'
+            elif selected.get('portfolio_quote_limited'):
+                label = '触及固定止损 · 个股复核'
             elif selected.get('validation_status') in ('pending', 'excluded'):
                 label = '待验证观察' if selected['validation_status'] == 'pending' else '已停用强提醒'
             card.update(state='wait' if observation_only else 'buy' if buy else 'reduce',
@@ -442,7 +537,7 @@ def build_actions(cfg, state, book, *, now=None, output=None):
                 if buy:
                     card['quantity'] = shares
                 else:
-                    card['quantity'], blocker = actionable_sell_quantity(shares, p, available, q)
+                    card['quantity'], blocker = (None, inventory_blocker) if inventory_blocker else actionable_sell_quantity(shares, p, available, q)
                     if blocker:
                         card['blockers'] = list(dict.fromkeys([*card['blockers'], blocker]))
             if not observation_only and not buy and card['quantity'] is None:
@@ -498,7 +593,7 @@ def build_actions(cfg, state, book, *, now=None, output=None):
     auction_rows = ((state.get('market_context') or {}).get('auction') or {}).get('rows') or []
     preopen_alerts = preopen_gap_alerts(cfg, auction_rows, now=now)
     return {'valid': valid, 'asof': now.isoformat(), 'mode': mode, 'pause_reason': pause,
-            'expires_at': expires.isoformat() if expires else None,
+            'expires_at': expires.isoformat() if valid and expires else None,
             'cards': cards, 'signals': signals + ledger_signals, 'closeouts': ledger_signals,
             'signal_expires_at': signal_expiries,
             'safety_distances': safety_distances,

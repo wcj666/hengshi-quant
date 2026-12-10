@@ -22,7 +22,7 @@ from tempfile import NamedTemporaryFile
 from flask import Flask, jsonify, render_template, request, send_file
 from app import code_str, load_config, stock_history, score_stock
 from risk_engine import compute, risk_prefs
-from trade_levels import breakeven_stop_price, make_levels, validate_plan
+from trade_levels import breakeven_stop_estimate, build_cost_auto_plan, make_levels, validate_plan
 from chan_history_engine import CHAN_WINDOW_LABEL, analyze_chan_history, chan_window, limit_daily_window
 from asset_history import history_by_asset
 from technical_engine import analyze_technical, combine_chan_technical
@@ -106,6 +106,8 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
     if market_activity_service is None:
         market_activity_service = MarketActivity(output)
     daily_observe_service = LiveDailyObserve()
+    from stock_recommendations import RecommendationContext, build_recommendations
+    recommendation_context = RecommendationContext(output)
     from paper_operations import PaperOperations
     paper_store = output/'paper_contest_20261113_20261119'
     paper_operations = PaperOperations(paper_store, secrets.token_hex(32))
@@ -581,6 +583,49 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         message = f'模拟成交 #{trade["sequence"]} 已记录' if repeated else f'已记录模拟成交 #{trade["sequence"]}'
         return jsonify(ok=True, trade=trade, snapshot=snapshot, message=warning or message, repeated=repeated)
 
+    @app.route('/api/paper-short-term')
+    def api_paper_short_term():
+        from paper_short_term import build_short_term_view
+        return jsonify(build_short_term_view(output))
+
+    @app.route('/api/paper-short-term/tick', methods=['POST'])
+    def tick_paper_short_term():
+        from paper_short_term import run_short_term_tick
+        result = run_short_term_tick(output, confpath, force=True)
+        return jsonify(result), (200 if result.get('ok') else 409)
+
+    @app.route('/api/paper-short-term/settings', methods=['PUT'])
+    def settings_paper_short_term():
+        from paper_short_term import update_short_term_settings
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError('请提供有效的短线模拟参数')
+        return jsonify(update_short_term_settings(output, body))
+
+    @app.route('/api/paper-short-term/trade', methods=['POST'])
+    def manual_trade_paper_short_term():
+        from paper_short_term import execute_manual_short_trade
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError('请提供有效的模拟交易参数')
+        qty = body.get('quantity')
+        if isinstance(qty, bool) or not isinstance(qty, int):
+            raise ValueError('模拟买卖数量须为 100 的正整数倍')
+        return jsonify(execute_manual_short_trade(
+            output,
+            str(body.get('code') or ''),
+            str(body.get('side') or ''),
+            qty,
+            str(body.get('reason') or ''),
+        ))
+
+    @app.route('/api/paper-short-term/reset', methods=['POST'])
+    def reset_paper_short_term():
+        from paper_short_term import reset_short_term_account
+        body = request.get_json(silent=True) or {}
+        initial_cash = body.get('initial_cash', 100000.0) if isinstance(body, dict) else 100000.0
+        return jsonify(reset_short_term_account(output, initial_cash=initial_cash))
+
     @app.route('/api/session')
     def session_token():
         # Same-origin JSON only. No CORS: third-party pages cannot read tokens.
@@ -690,6 +735,21 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         if not data:
             return jsonify(valid=False, label='尚未采集全市场宽度，运行一次联网盘后扫描后生成。')
         return jsonify(data)
+
+    @app.route('/api/market-pulse')
+    def market_pulse_api():
+        from market_pulse import build_market_pulse
+        with WRITE_LOCK:
+            cfg = config()
+        force = request.args.get('refresh') in ('1', 'true')
+        return jsonify(build_market_pulse(output, cfg, force=force))
+
+    @app.route('/api/event-calendar')
+    def event_calendar_api():
+        from event_calendar import build_event_calendar
+        month = request.args.get('month') or None
+        fetch_sh = request.args.get('offline') not in ('1', 'true')
+        return jsonify(build_event_calendar(output, month=month, fetch_sh=fetch_sh))
 
     @app.route('/api/sector-fund-flow')
     def sector_fund_flow_api():
@@ -818,11 +878,16 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                     state['risk']['sizing']=[]
                 for key in ('trade_signals','new_trade_signals'):
                     state[key]=[x for x in state.get(key,[]) if x.get('trigger')!='v1_entry']
-            if t_runtime.settings(current_cfg)['enabled']:
+            if t_runtime.settings(current_cfg)['enabled'] or (output/'t_ledger.json').is_file():
                 book=t_runtime.ledger(output,current_cfg)
                 if (state.get('t_observe') or {}).get('ledger_revision')!=book.get('revision'):
                     for key in ('trade_signals','new_trade_signals'):
                         state[key]=[x for x in state.get(key,[]) if x.get('category')!='t']
+                inventory_blockers = book.get('sell_inventory_blockers') or {}
+                for key in ('trade_signals', 'new_trade_signals'):
+                    for signal in state.get(key, []):
+                        if signal.get('category') == 'reduce' and (blocker := inventory_blockers.get(signal.get('code'))):
+                            signal.update(executable_shares=None, sell_execution_blocker=blocker)
             if state.get('config_hash')!=revision:
                 state['config_mismatch']=True
                 state['stale']=True
@@ -1043,13 +1108,20 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             return '仅显示条件观察'
         result = row.get('notification') or {}
         outcome = result.get('outcome')
+        wechat = row.get('wechat_notification') or {}
+        wechat_text = ('微信已入队，送达以回执为准' if wechat.get('submitted')
+                       else '微信入队失败' if wechat.get('outcome') == 'failed'
+                       else '微信入队状态待确认' if wechat.get('outcome') in ('unknown', 'sending')
+                       else '')
         if outcome == 'failed':
-            return '桌面通知提交失败，查看页面提醒'
-        if outcome in ('sending', 'unknown'):
-            return '桌面通知送达状态待确认'
-        if result.get('submitted'):
-            return '桌面提醒已提交给系统'
-        return '条件已触发，桌面通知尚未提交'
+            desktop_text = '桌面通知提交失败'
+        elif outcome in ('sending', 'unknown'):
+            desktop_text = '桌面通知送达状态待确认'
+        elif result.get('submitted'):
+            desktop_text = '桌面提醒已提交给系统'
+        else:
+            desktop_text = '条件已触发，桌面通知尚未提交'
+        return ' · '.join(part for part in (desktop_text, wechat_text) if part)
 
     @app.route('/api/reduction-preview', methods=['GET', 'POST'])
     def reduction_preview_api():
@@ -1108,7 +1180,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                        blockers=current.get('blockers') or [],
                        quantity=card.get('quantity') if card else None,
                        expires_at=(payload.get('signal_expires_at') or {}).get(ident) or (card or payload)['expires_at'])
-            for key in ('ledger_notice', 'cycle_id', 'closeout', 'validation_status', 'validation_reason',
+            for key in ('ledger_notice', 'portfolio_quote_limited', 'cycle_id', 'closeout', 'validation_status', 'validation_reason',
                         'followup', 'remaining_target', 'original_target', 'filled_before'):
                 if key in current:
                     row[key] = current[key]
@@ -1131,8 +1203,15 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         payload['validation_note']='软件运行测试不等于策略盈利验证；实际成交、样本外回测与费用证据不足时，策略保持待验证。'
         from reminder_policy import summary
         payload['validation_policy'] = summary(output, cfg)
-        from wechat_delivery_status import delivery_status
-        payload['wechat_queue'] = {**queue_status(output), 'delivery': delivery_status()}
+        from wechat_delivery_status import channel_health, delivery_status
+        from wechat_queue import wechat_preferences
+        deliv = delivery_status()
+        payload['wechat_queue'] = {
+            **queue_status(output),
+            'delivery': deliv,
+            'health': channel_health(deliv),
+            'preferences': wechat_preferences(cfg),
+        }
         return jsonify(payload)
 
     desktop_test_at = None
@@ -1140,9 +1219,31 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
 
     @app.route('/api/wechat-queue/status')
     def wechat_queue_status_api():
-        from wechat_queue import queue_status
-        from wechat_delivery_status import delivery_status
-        return jsonify(**queue_status(output), delivery=delivery_status())
+        from wechat_queue import queue_status, wechat_preferences
+        from wechat_delivery_status import channel_health, delivery_status
+        with WRITE_LOCK:
+            cfg = config()
+        deliv = delivery_status()
+        return jsonify(
+            **queue_status(output),
+            delivery=deliv,
+            health=channel_health(deliv),
+            preferences=wechat_preferences(cfg),
+        )
+
+    @app.route('/api/wechat-queue/preferences', methods=['PUT'])
+    def wechat_queue_preferences_api():
+        from wechat_queue import normalize_wechat_preferences
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise ValueError('请提供有效的微信推送偏好设置')
+        with WRITE_LOCK:
+            cfg = config()
+            merged = {**(cfg.get('wechat_preferences') or {}), **body}
+            normalized = normalize_wechat_preferences(merged)
+            cfg['wechat_preferences'] = normalized
+            save_config(cfg)
+        return jsonify(ok=True, preferences=normalized, message='微信推送降噪与防漏单设置已保存。')
 
     @app.route('/api/wechat-queue/test', methods=['POST'])
     def wechat_queue_test_api():
@@ -1171,7 +1272,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             raise ValueError('请输入6位证券代码')
         body = request.get_json(silent=True) or {}
         new_stop = clean_number(body.get('stop_loss'), 0.0001, 1e6)
-        reason = str(body.get('reason') or '1.2R 浮盈保本上移止损')[:120]
+        reason = str(body.get('reason') or '浮盈后复核并上移止损')[:120]
         with WRITE_LOCK:
             cfg = config()
             holding = next((p for p in cfg.get('positions', []) if code_str(p['code']) == code and int(p.get('quantity', 0)) > 0), None)
@@ -1193,14 +1294,18 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             updated = dict(prior)
             updated.setdefault('initial_stop_loss', old_stop)
             updated['stop_loss'] = round(new_stop, 4)
-            breakeven_price = breakeven_stop_price(cfg, holding, updated)
-            if breakeven_price is not None and abs(updated['stop_loss'] - breakeven_price) <= 1e-8:
+            from replay_parameters import read_broker_terms
+            from v1_execution import normalize_execution_costs
+            costs = normalize_execution_costs(read_broker_terms(output))
+            breakeven = breakeven_stop_estimate(cfg, holding, updated, execution_costs=costs)
+            if breakeven and abs(updated['stop_loss'] - breakeven['price']) <= 1e-8:
                 updated['breakeven_stop_raised'] = True
+                updated['breakeven_stop_adopted'] = breakeven['price']
             proposed_cfg = {**cfg, 'trade_plans': {**plans, code: updated}}
             proposed_levels = make_levels(proposed_cfg, code, position=holding,
                                           asset_type=holding.get('type', 'stock'))
             if not proposed_levels or not proposed_levels['fixed'] or not proposed_levels['valid_order']:
-                raise ValueError('上移后必须保留有效固定计划；TP1前仅支持已配置的精确保本价')
+                raise ValueError('上移后须保留有效固定计划，TP1 前请按最新估算保本价复核')
             with strategy.locked(output):
                 revisions = strategy.read(output / 'strategy_plan_revisions.json', [])
                 revisions.append({
@@ -1211,6 +1316,49 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             plans[code] = updated
             save_config(cfg)
         return jsonify(ok=True, plan=updated, message=f'已将 {holding.get("name", code)} 固定止损从 {old_stop:.3f} 安全上移至 {new_stop:.3f}。')
+
+    @app.route('/api/trade-plan/<code>/apply-cost-plan', methods=['POST'])
+    def apply_cost_trade_plan(code):
+        if not re.fullmatch(r'\d{6}', code):
+            raise ValueError('请输入6位证券代码')
+        body = request.get_json(silent=True) or {}
+        overwrite_manual = body.get('overwrite_manual') is True
+        with WRITE_LOCK:
+            cfg = config()
+            holding = next((p for p in cfg.get('positions', []) if code_str(p['code']) == code and int(p.get('quantity', 0)) > 0), None)
+            if not holding:
+                raise ValueError('仅可对当前持仓按买入成本生成止损止盈计划')
+            plans = cfg.setdefault('trade_plans', {})
+            prior = dict(plans.get(code) or {})
+            is_full_manual = bool(
+                prior and prior.get('auto_cost_plan') is not True and prior.get('stop_only') is not True
+            )
+            if is_full_manual and not overwrite_manual:
+                raise ValueError('该持仓已有手工锁定的固定计划；如需按买入成本覆盖，请确认后再提交')
+            new_plan = build_cost_auto_plan(cfg, holding, prior_plan=prior)
+            if not new_plan:
+                raise ValueError('当前持仓缺少有效买入成本价，无法自动测算止损止盈')
+            if strategy.enabled(cfg):
+                with strategy.locked(output):
+                    revisions = strategy.read(output / 'strategy_plan_revisions.json', [])
+                    revisions.append({
+                        'code': code,
+                        'at': datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(),
+                        'before': prior or None,
+                        'after': new_plan,
+                        'source': '按买入成本锁定止损止盈',
+                    })
+                    strategy.write(output / 'strategy_plan_revisions.json', revisions)
+            plans[code] = new_plan
+            save_config(cfg)
+        return jsonify(
+            ok=True,
+            plan=new_plan,
+            message=(
+                f"已按买入成本 {new_plan['entry_price']:g} 锁定 {holding.get('name', code)}："
+                f"止损 {new_plan['stop_loss']:g} / 一盈 {new_plan['take_profit_1']:g} / 二盈 {new_plan['take_profit_2']:g}。"
+            ),
+        )
 
     @app.route('/api/action-desktop-test', methods=['POST'])
     def action_desktop_test():
@@ -1224,10 +1372,10 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             sound = (config().get('execution_preferences') or {}).get('native_sound') is True
         submitted = native_notice({'name': '衡势', 'kind': '桌面提醒测试', 'sound': sound, 'test': True})
         if submitted is True:
-            return jsonify(message='测试通知已提交给系统，请确认是否弹出。')
+            return jsonify(message='测试通知已提交，点击通知可查看完整正文。')
         if submitted is None:
-            return jsonify(error='通知测试超时，请检查系统通知或稍后重试'), 503
-        return jsonify(error='本机未能提交桌面通知，请检查系统通知设置'), 503
+            return jsonify(error='通知尚未确认，请查看 Mac 是否出现通知授权提示'), 503
+        return jsonify(error='本机未能提交桌面通知，请在系统设置的「通知」中检查衡势通知权限'), 503
 
     @app.route('/api/action-feedback/<ident>',methods=['POST'])
     def action_feedback(ident):
@@ -1329,7 +1477,23 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         # Do not serve old auction reference quotes as actionable, even if local file was retained.
         if d['stale']:
             for r in d.get('auction',{}).get('rows',[]):r['usable']=False
+        from market_context import get_vix_cached, load_active_vix_alert
+        vix = get_vix_cached(output)
+        d['vix'] = {**vix, 'active_alert': load_active_vix_alert(output)} if isinstance(vix, dict) else vix
         return jsonify(d)
+
+    @app.route('/api/vix')
+    def vix_snapshot_api():
+        from market_context import dispatch_vix_alert, get_vix_cached, load_active_vix_alert
+        from maxim_notifications import submit_desktop_notification
+        force = request.args.get('refresh') in ('1', 'true')
+        vix = get_vix_cached(output, force=force)
+        if isinstance(vix, dict) and vix.get('usable') and not vix.get('stale'):
+            with WRITE_LOCK:
+                cfg = config()
+            dispatch_vix_alert(output, vix, cfg=cfg, send_desktop=submit_desktop_notification)
+        active_alert = load_active_vix_alert(output)
+        return jsonify({**vix, 'active_alert': active_alert} if isinstance(vix, dict) else vix)
 
     @app.route('/api/daily-observe')
     def daily_observe():
@@ -1337,6 +1501,25 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         with WRITE_LOCK:
             cfg = config()
         return jsonify(daily_observe_service.read(now, strategy.calendar_dates(output, now), cfg))
+
+    @app.route('/api/stock-recommendations')
+    def stock_recommendations():
+        now = datetime.now(strategy.CST)
+        with WRITE_LOCK:
+            cfg = config()
+        calendar = strategy.calendar_dates(output, now)
+        completed = strategy.latest_completed_day(output, now)
+        live = daily_observe_service.read(now, calendar, cfg, include_candidates=True)
+        meta_path = output/'run_meta.json'
+        meta = strategy.read(meta_path)
+        rows = []
+        if (live['phase'] == 'live' and completed and isinstance(meta, dict) and meta.get('mode') == 'live'
+                and meta.get('scan_ok') is True and meta.get('verified_asof') == completed):
+            rows = safe_csv(output/'verified_top.csv', 6500)
+            if strategy.read(meta_path) != meta:
+                meta, rows = {}, []
+        return jsonify(build_recommendations(cfg, meta if isinstance(meta, dict) else {}, rows, live,
+                                             recommendation_context, now=now, completed_day=completed))
 
     @app.route('/close-review')
     def close_review_page():
@@ -1460,10 +1643,14 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         data_verified = bool(snapshot and expected and not errors)
         known_stamps=[stamp for stamp in stamps if stamp is not None]
         asof = min(known_stamps).isoformat() if known_stamps else None
+        histories = {code: strategy.history_frame(strategy.evidence(output, code))
+                     for code in complete_codes} if data_verified else {}
         return jsonify(build_close_review(cfg, snapshot, quotes,
                                           asof=asof, data_verified=data_verified,
                                           quote_errors=errors, fee_model=fee_book.get('fee_model'),
-                                          fee_samples=fee_samples))
+                                          fee_samples=fee_samples, histories=histories,
+                                          trading_dates=strategy.calendar_dates(output, clock),
+                                          review_clock=clock))
 
     @app.route('/api/daily-excludes',methods=['POST','DELETE'])
     def daily_exclude():
@@ -1574,12 +1761,13 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                 if stop != round(stop, precision):
                     raise ValueError(f'{code} 止损价最多保留 {precision} 位小数')
                 prior = plans.get(code) or {}
-                if prior and prior.get('stop_only') is not True:
+                if prior and prior.get('stop_only') is not True and prior.get('auto_cost_plan') is not True:
                     raise ValueError(f'{code} 已有固定计划，请在原计划中管理止损')
-                if prior and stop < float(prior['stop_loss']):
+                if prior and prior.get('auto_cost_plan') is not True and stop < float(prior['stop_loss']):
                     raise ValueError(f'{code} 的固定止损只允许上移')
-                updates[code] = {**prior, 'stop_loss': stop,
-                                 'initial_stop_loss': prior.get('initial_stop_loss', stop),
+                base_prior = {} if prior.get('auto_cost_plan') is True else prior
+                updates[code] = {**base_prior, 'stop_loss': stop,
+                                 'initial_stop_loss': base_prior.get('initial_stop_loss', stop),
                                  'stop_only': True, 'legacy_exit_only': True,
                                  'setup_verified': False, 'strategy_version': '1.0'}
             changes = [code for code in updates if plans.get(code) != updates[code]]
@@ -1784,9 +1972,17 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
                             snapshot=snapshot,now=now_cn,mode=mode,
                             benchmark_hist=strategy.history_frame(strategy.evidence(output,'benchmark')),
                             trading_dates=strategy.calendar_dates(output))
+        from stock_diagnosis import build_ohlcv_series, build_stock_diagnosis, fetch_stock_fundamentals
+        ohlcv_daily, ohlcv_weekly = build_ohlcv_series(hist)
+        try:
+            fundamentals = fetch_stock_fundamentals(code, output, asset_type=asset_type, mode=mode)
+        except Exception:
+            fundamentals = {'available': False, 'reason': '基本面暂不可用'}
+        diagnosis = build_stock_diagnosis(ohlcv_daily, ohlcv_weekly, technical, chan, fundamentals)
         return jsonify({'name':name,'code':code,'asset_type':asset_type,'mode':mode,
                         'analysis_window':analysis_window,
-                        'score':score,'history':history,'levels':levels,'chan':chan,
+                        'score':score,'history':history,'ohlcv_daily':ohlcv_daily,'ohlcv_weekly':ohlcv_weekly,
+                        'diagnosis':diagnosis,'levels':levels,'chan':chan,
                         'technical':technical,'integrated':integrated,'swing':swing,'signal_review':inspect_signal(chan,technical,integrated),
                         'disclaimer':('演示合成数据，禁止交易' if mode=='demo' else
                                       ('真实历史日线；股票前复权、ETF/转债未复权；严格一二三类点仍需次级别确认；行情可能滞后。'))})
@@ -1809,12 +2005,18 @@ def main():
     if args.open:
         threading.Timer(1.2,lambda:webbrowser.open('http://127.0.0.1:8765')).start()
     print('A股量化网页： http://127.0.0.1:8765 （仅在本机访问；关闭终端会停止网页服务）')
+    from market_context import start_vix_monitor_worker
+    from paper_short_term import start_short_term_worker
     activity = MarketActivity(ROOT / 'output')
     app = create_app(market_activity_service=activity)
     stop_activity = start_market_activity_worker(activity, ROOT / 'config.json')
+    stop_vix = start_vix_monitor_worker(ROOT / 'output', ROOT / 'config.json')
+    stop_short_term = start_short_term_worker(ROOT / 'output', ROOT / 'config.json')
     try:
         app.run(host='127.0.0.1',port=8765,debug=False,use_reloader=False,threaded=True)
     finally:
+        stop_short_term.set()
+        stop_vix.set()
         stop_activity.set()
 
 if __name__=='__main__': main()

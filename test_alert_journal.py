@@ -77,6 +77,26 @@ class AlertJournalTests(TestCase):
         self.assertEqual(result['attempted'], 0)
         self.assertEqual(self.read()['notification']['outcome'], 'unknown')
 
+    def test_wechat_and_desktop_have_independent_receipts_and_retry_rounds(self):
+        calls = []
+
+        def desktop(row):
+            calls.append(('desktop', row['id']))
+            return None
+
+        def wechat(row):
+            calls.append(('wechat', row['delivery_round']))
+            return calls.count(('wechat', row['delivery_round'])) > 1
+
+        for seconds in (0, 30, 60, 90):
+            now = AT + timedelta(seconds=seconds)
+            persist_cycle(self.output, self.rows(now), now=now, notify=True, send=desktop, send_wechat=wechat)
+        self.assertEqual(calls, [('wechat', 1), ('desktop', ALERT_ID), ('wechat', 1), ('wechat', 2)])
+        row = self.read(now=AT + timedelta(seconds=90))
+        self.assertEqual(row['notification']['outcome'], 'unknown')
+        self.assertEqual(row['wechat_notification']['successful_count'], 1)
+        self.assertEqual(row['wechat_notification']['attempts'], 3)
+
     def test_linked_actual_fills_drive_partial_and_complete_states(self):
         persist_cycle(self.output, self.rows(), now=AT)
         fill = {'fill_id': '券商一', 'alert_id': ALERT_ID, 'code': CODE, 'side': 'buy', 'quantity': 100,

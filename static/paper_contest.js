@@ -3,6 +3,7 @@ const cash = value => value == null ? '—' : '¥' + Number(value).toLocaleStrin
   minimumFractionDigits: 2, maximumFractionDigits: 2,
 });
 const price = value => value == null ? '—' : Number(value).toFixed(3);
+const price2 = value => value == null ? '—' : Number(value).toFixed(2);
 const time = value => value ? new Date(value).toLocaleString('zh-CN', {
   timeZone: 'Asia/Shanghai', hour12: false,
 }) : '—';
@@ -11,11 +12,35 @@ const tone = value => value > 0 ? 'gain' : value < 0 ? 'loss' : 'neutral';
 const profit = value => value == null ? '—' : (value > 0 ? '+' : value < 0 ? '−' : '') + cash(Math.abs(value));
 const sideName = side => side === 'buy' ? '模拟买入' : '模拟卖出';
 const percent = value => value == null ? '—' : Number(value).toFixed(2) + '%';
+const signedPct = value => value == null ? '—' : (value > 0 ? '+' : '') + Number(value).toFixed(2) + '%';
 const exitLabels = {stop: '已触及固定止损', take_profit_1: '已触及第一目标', take_profit_2: '已触及第二目标'};
+const triggerLabels = {
+  short_momentum_buy: '自动短线动量买入',
+  stop_loss: '自动止损退出',
+  take_profit_1: '第一止盈·半仓落袋',
+  take_profit_2: '第二止盈·全清落袋',
+  trailing_stop: '移动止盈锁利',
+  time_stop: '超期尾盘换血',
+  weak_rotation: '滞涨破线轮换',
+  manual_buy: '手动模拟买入',
+  manual_sell: '手动模拟卖出',
+};
+const logActionBadges = {
+  trade: ['成交执行', 'danger-badge'],
+  settings: ['规则调整', 'info-badge'],
+  wait: ['盘中巡检', 'live-badge'],
+  idle: ['非交易时段', 'neutral-badge'],
+  init: ['账户初始化', 'info-badge'],
+};
+
 const form = $('paper-order-form');
 const fields = form.elements;
 let csrf = '';
 let snapshot = null;
+let stSnapshot = null;
+let stSettingsLoaded = false;
+let stTicking = false;
+let stResetArmed = false;
 let pending = null;
 let formVersion = 0;
 let snapshotVersion = 0;
@@ -28,7 +53,7 @@ const riskControls = Object.fromEntries([['exit-plan', 'exit'], ['resume', 'resu
     confirm: $('paper-' + id + '-confirm'), status: $('paper-' + id + '-status'),
     version: 0, busy: false, token: null}]));
 
-async function api(path, body) {
+async function api(path, body, method = 'POST') {
   for (let attempt = 0; attempt < 2; attempt++) {
     const options = {cache: 'no-store', credentials: 'same-origin'};
     if (body !== undefined) {
@@ -38,7 +63,7 @@ async function api(path, body) {
         csrf = (await session.json()).csrf_token;
         if (!csrf) throw Error('会话读取失败');
       }
-      options.method = 'POST';
+      options.method = method;
       options.headers = {'Content-Type': 'application/json', 'X-CSRF-Token': csrf};
       options.body = JSON.stringify(body);
     }
@@ -81,6 +106,415 @@ function table(id, rows, empty, columns = 6) {
   tr.append(td);
   body.replaceChildren(tr);
 }
+
+function setBoxStatus(id, message, type = '') {
+  const node = $(id);
+  if (!node) return;
+  node.textContent = message;
+  node.className = 'operation-status' + (type ? ' ' + type : '');
+  node.hidden = !message;
+}
+
+/* ==================== Short-Term Auto Paper Account ==================== */
+
+function populateShortTermSettings(settings, force = false) {
+  const sForm = $('st-settings-form');
+  if (!sForm || !settings) return;
+  if (stSettingsLoaded && !force) return;
+  const el = sForm.elements;
+  el.auto_enabled.checked = Boolean(settings.auto_enabled);
+  el.follow_market_pulse.checked = Boolean(settings.follow_market_pulse);
+  for (const key of [
+    'stop_loss_pct', 'tp1_pct', 'tp2_pct', 'trailing_arm_pct', 'trailing_drawdown_pct',
+    'max_hold_days', 'max_positions', 'max_single_pct', 'max_exposure_pct', 'max_daily_buys',
+    'min_intraday_pct', 'max_intraday_pct', 'min_buy_score',
+  ]) {
+    if (el[key] && settings[key] != null) el[key].value = settings[key];
+  }
+  el.custom_pool.value = (settings.custom_pool || []).join(', ');
+  stSettingsLoaded = true;
+}
+
+function jumpManualShortTrade(side, code, qty, reason) {
+  const details = $('st-controls');
+  if (details) details.open = true;
+  $('st-manual-side').value = side;
+  $('st-manual-code').value = code;
+  $('st-manual-qty').value = qty || 100;
+  $('st-manual-reason').value = reason || '';
+  setBoxStatus('st-manual-status', '');
+  $('st-manual-form').scrollIntoView({behavior: 'smooth', block: 'center'});
+  $('st-manual-qty').focus({preventScroll: true});
+}
+
+function renderShortTerm(d) {
+  stSnapshot = d;
+  const settings = d.settings || {};
+  const gate = d.market_gate || {};
+
+  // Session badge
+  const badge = $('st-session-badge');
+  if (!settings.auto_enabled) {
+    badge.className = 'badge warn-badge';
+    badge.textContent = '自动交易已暂停';
+  } else if (d.in_session) {
+    badge.className = 'badge live-badge';
+    badge.textContent = '盘中自动巡检中 · ' + (d.session_message || '交易时段');
+  } else {
+    badge.className = 'badge neutral-badge';
+    badge.textContent = d.session_message || '非交易时段';
+  }
+
+  // Status banner & market gate
+  const statusEl = $('st-status');
+  statusEl.className = 'status' + (d.last_tick_status === 'error' || d.valuation_complete === false ? ' warn' : d.in_session && settings.auto_enabled ? ' ok-live' : '');
+  statusEl.textContent = (d.last_tick_summary || '短线自动模拟账户已就绪') +
+    (d.valuation_complete === false ? ' · 部分持仓估值待刷新' : '') +
+    (d.last_tick_at ? ' · 最近巡检 ' + time(d.last_tick_at) : '');
+
+  const gatePill = $('st-gate-pill');
+  gatePill.textContent = gate.label || '大盘情绪控仓就绪';
+  if (gate.allow_new_buys === false) {
+    gatePill.className = 'badge danger-badge';
+  } else if (gate.pulse_score != null && gate.pulse_score < 45) {
+    gatePill.className = 'badge warn-badge';
+  } else if (gate.pulse_score != null && gate.pulse_score >= 60) {
+    gatePill.className = 'badge live-badge';
+  } else {
+    gatePill.className = 'badge info-badge';
+  }
+
+  $('st-rule-summary').textContent =
+    `纪律：止损 -${settings.stop_loss_pct}% · 一盈 +${settings.tp1_pct}%(半仓保本) · 二盈 +${settings.tp2_pct}% · 移动锁利 +${settings.trailing_arm_pct}%回撤${settings.trailing_drawdown_pct}% · 最长 ${settings.max_hold_days} 日`;
+
+  const toggleBtn = $('st-toggle-auto');
+  toggleBtn.textContent = settings.auto_enabled ? '自动短线：已开启（点此暂停）' : '自动短线：已暂停（点此开启）';
+  toggleBtn.className = 'toggle-btn ' + (settings.auto_enabled ? 'on' : 'off');
+
+  // KPI cards
+  $('st-equity').textContent = cash(d.equity);
+  $('st-updated').textContent = '持仓市值 ' + cash(d.market_value) + ' · 更新 ' + time(d.updated_at);
+  $('st-pnl').textContent = profit(d.net_pnl);
+  $('st-pnl').className = tone(d.net_pnl);
+  $('st-return').textContent = '累计收益率 ' + signedPct(d.return_pct) + ' · 本金 ' + cash(d.initial_cash);
+  $('st-cash').textContent = cash(d.cash);
+  $('st-exposure').textContent = `当前仓位 ${percent(d.exposure_pct)} · 情绪上限 ${gate.max_exposure_pct ?? settings.max_exposure_pct}%`;
+  $('st-winrate').textContent = d.win_rate_pct == null ? `${d.trade_count} 笔成交` : `${d.win_rate_pct}% (${d.closed_count}笔平仓)`;
+  $('st-realized').textContent = '已实现净盈亏 ' + profit(d.realized_pnl) + ' · 总成交 ' + d.trade_count + ' 笔';
+  $('st-drawdown').textContent = cash(d.max_drawdown);
+  $('st-fees').textContent = `最大回撤 ${percent(d.max_drawdown_pct)} · 累计费用 ${cash(d.fees_paid)}`;
+
+  // Holdings table
+  const positions = d.positions || [];
+  $('st-holding-count').textContent = `${positions.length} / ${gate.max_positions ?? settings.max_positions} 只持仓`;
+  const holdingRows = positions.map(pos => {
+    const tr = document.createElement('tr');
+    const t1Note = pos.sellable === 0 ? 'T+1 今日锁定' : `可卖 ${quantity(pos.sellable)}`;
+    const pnlTd = cell(profit(pos.unrealized_pnl), signedPct(pos.unrealized_pct));
+    pnlTd.className = tone(pos.unrealized_pnl);
+
+    const discTd = document.createElement('td');
+    discTd.className = 'discipline-pills';
+    const addPill = (txt, cls) => {
+      const span = document.createElement('span');
+      span.className = 'pill ' + cls;
+      span.textContent = txt;
+      discTd.append(span);
+    };
+    addPill((pos.breakeven_raised ? '保本止损 ' : '止损 ') + price2(pos.stop_loss), pos.breakeven_raised ? 'pill-be' : 'pill-sl');
+    if (pos.tp1_done) {
+      addPill('已一盈半仓', 'pill-be');
+    } else {
+      addPill('一盈 ' + price2(pos.tp1), 'pill-tp');
+    }
+    addPill('二盈 ' + price2(pos.tp2), 'pill-tp');
+    if (pos.peak_price) addPill('最高 ' + price2(pos.peak_price), '');
+
+    const actTd = document.createElement('td');
+    const sellBtn = document.createElement('button');
+    sellBtn.type = 'button';
+    sellBtn.className = 'holding-action';
+    sellBtn.textContent = pos.sellable > 0 ? '手动卖出' : 'T+1锁定';
+    sellBtn.disabled = !(pos.sellable > 0);
+    sellBtn.addEventListener('click', () => jumpManualShortTrade('sell', pos.code, pos.sellable, '手动短线止盈/减仓'));
+    actTd.append(sellBtn);
+
+    tr.append(
+      cell(pos.name, `${pos.code} · 买入日 ${pos.buy_date || '—'}`),
+      cell(`${quantity(pos.quantity)} / ${quantity(pos.sellable)}`, t1Note),
+      cell(`${price(pos.avg_cost)} / ${price2(pos.last_price)}`, pos.daily_pct != null ? '日内 ' + signedPct(pos.daily_pct) : null),
+      pnlTd,
+      cell(`${pos.hold_days ?? 0} / ${settings.max_hold_days} 日`, pos.buy_reason ? pos.buy_reason.slice(0, 26) : null),
+      discTd,
+      actTd,
+    );
+    return tr;
+  });
+  table('st-holdings', holdingRows, '当前空仓，交易时段满足高分短线信号将自动建仓', 7);
+
+  // Candidate pool table
+  const candidates = d.candidates || [];
+  const eligibleCount = candidates.filter(c => c.eligible).length;
+  $('st-candidate-count').textContent = `${candidates.length} 只观察 · ${eligibleCount} 只达标`;
+  const candRows = candidates.map(c => {
+    const tr = document.createElement('tr');
+    const pxTd = cell(price2(c.price), signedPct(c.pct));
+    pxTd.className = tone(c.pct);
+
+    const scoreTd = document.createElement('td');
+    const sp = document.createElement('span');
+    sp.className = 'score-pill ' + (c.score >= 70 ? 'score-high' : c.score >= 55 ? 'score-mid' : 'score-low');
+    sp.textContent = `${c.score} 分`;
+    scoreTd.append(sp);
+
+    const statusText = c.held ? '已持有' : c.eligible ? '达标待买（满足短线入选条件）' : (c.blockers || []).join('；') || '等待信号';
+    const reasonTd = cell(statusText);
+    reasonTd.className = 'reason' + (c.eligible ? ' gain' : '');
+
+    const actTd = document.createElement('td');
+    const buyBtn = document.createElement('button');
+    buyBtn.type = 'button';
+    buyBtn.className = 'holding-action';
+    buyBtn.textContent = c.held ? '已持仓' : '模拟买1手';
+    buyBtn.addEventListener('click', () => jumpManualShortTrade('buy', c.code, 100, `候选池观察(${c.score}分)手动试仓`));
+    actTd.append(buyBtn);
+
+    tr.append(
+      cell(c.name, `${c.code} · ${c.source}`),
+      pxTd,
+      cell(c.turnover != null ? c.turnover.toFixed(2) + '%' : '—'),
+      cell(c.vwap != null ? price2(c.vwap) : '—', c.ma5 != null ? 'MA5 ' + price2(c.ma5) : 'MA5 —'),
+      scoreTd,
+      reasonTd,
+      actTd,
+    );
+    return tr;
+  });
+  table('st-candidates', candRows, '点击右上角「立即巡检」立刻拉取今日实时短线候选池与评分', 7);
+
+  // Trades table
+  const trades = d.trades || [];
+  $('st-trade-count').textContent = `${d.trade_count} 笔成交`;
+  const tradeRows = trades.map(t => {
+    const tr = document.createElement('tr');
+    const modePrefix = t.auto ? '[自动] ' : '[手动] ';
+    const sideTd = cell(modePrefix + sideName(t.side) + ' / ' + quantity(t.quantity), triggerLabels[t.trigger] || t.trigger);
+    sideTd.className = t.side === 'buy' ? 'gain' : 'loss';
+
+    const pnlText = t.realized_pnl == null ? '建仓中' : `${profit(t.realized_pnl)} (${signedPct(t.realized_pct)})`;
+    const pnlTd = cell(pnlText, '费用 ' + cash(t.fee?.total));
+    if (t.realized_pnl != null) pnlTd.className = tone(t.realized_pnl);
+
+    const reasonTd = cell(t.reason || '—');
+    reasonTd.className = 'reason';
+
+    tr.append(
+      cell(time(t.at)),
+      cell(t.name, t.code),
+      sideTd,
+      cell(price(t.price), '金额 ' + cash(t.gross)),
+      pnlTd,
+      reasonTd,
+    );
+    return tr;
+  });
+  table('st-trades', tradeRows, '尚未产生短线虚拟成交；交易时段符合条件会自动买入并在止损/止盈/周期到期时自动卖出', 6);
+
+  // Decision log
+  const logs = d.decision_log || [];
+  $('st-log-count').textContent = `${logs.length} 条记录`;
+  const logList = $('st-logs');
+  if (!logs.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无巡检日志';
+    logList.replaceChildren(li);
+  } else {
+    logList.replaceChildren(...logs.slice(0, 20).map(item => {
+      const li = document.createElement('li');
+      const head = document.createElement('div');
+      head.className = 'log-head';
+      const [label, cls] = logActionBadges[item.action] || [item.action || '记录', 'neutral-badge'];
+      const b = document.createElement('span');
+      b.className = 'badge ' + cls;
+      b.textContent = label;
+      const ts = document.createElement('span');
+      ts.className = 'log-time';
+      ts.textContent = time(item.at);
+      head.append(b, ts);
+      const sum = document.createElement('div');
+      sum.className = 'log-summary';
+      sum.textContent = item.summary || '';
+      li.append(head, sum);
+      if (Array.isArray(item.details) && item.details.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'log-details';
+        for (const line of item.details) {
+          const sub = document.createElement('li');
+          sub.textContent = line;
+          ul.append(sub);
+        }
+        li.append(ul);
+      }
+      return li;
+    }));
+  }
+
+  populateShortTermSettings(settings, false);
+}
+
+async function refreshShortTerm() {
+  try {
+    const data = await api('/api/paper-short-term');
+    renderShortTerm(data);
+  } catch (error) {
+    $('st-status').className = 'status warn';
+    $('st-status').textContent = `短线模拟账本读取失败：${error.message}`;
+  }
+}
+
+async function triggerShortTermTick() {
+  if (stTicking) return;
+  stTicking = true;
+  const btn = $('st-tick');
+  btn.disabled = true;
+  btn.textContent = '巡检中…';
+  try {
+    const res = await api('/api/paper-short-term/tick', {}, 'POST');
+    if (res.snapshot) renderShortTerm(res.snapshot);
+    else await refreshShortTerm();
+  } catch (error) {
+    $('st-status').className = 'status warn';
+    $('st-status').textContent = `立即巡检失败：${error.message}`;
+  } finally {
+    stTicking = false;
+    btn.disabled = false;
+    btn.textContent = '立即巡检';
+  }
+}
+
+$('st-tick').addEventListener('click', triggerShortTermTick);
+
+$('st-toggle-auto').addEventListener('click', async () => {
+  if (!stSnapshot) return;
+  const nextVal = !stSnapshot.settings?.auto_enabled;
+  const btn = $('st-toggle-auto');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/paper-short-term/settings', {auto_enabled: nextVal}, 'PUT');
+    if (res.snapshot) {
+      renderShortTerm(res.snapshot);
+      populateShortTermSettings(res.snapshot.settings, true);
+    }
+  } catch (error) {
+    $('st-status').className = 'status warn';
+    $('st-status').textContent = `切换自动交易失败：${error.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('st-settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = $('st-settings-save');
+  const el = event.target.elements;
+  const payload = {
+    auto_enabled: el.auto_enabled.checked,
+    follow_market_pulse: el.follow_market_pulse.checked,
+    stop_loss_pct: Number(el.stop_loss_pct.value),
+    tp1_pct: Number(el.tp1_pct.value),
+    tp2_pct: Number(el.tp2_pct.value),
+    trailing_arm_pct: Number(el.trailing_arm_pct.value),
+    trailing_drawdown_pct: Number(el.trailing_drawdown_pct.value),
+    max_hold_days: parseInt(el.max_hold_days.value, 10),
+    max_positions: parseInt(el.max_positions.value, 10),
+    max_single_pct: Number(el.max_single_pct.value),
+    max_exposure_pct: Number(el.max_exposure_pct.value),
+    max_daily_buys: parseInt(el.max_daily_buys.value, 10),
+    min_intraday_pct: Number(el.min_intraday_pct.value),
+    max_intraday_pct: Number(el.max_intraday_pct.value),
+    min_buy_score: parseInt(el.min_buy_score.value, 10),
+    custom_pool: el.custom_pool.value,
+  };
+  btn.disabled = true;
+  setBoxStatus('st-settings-status', '正在保存短线参数…');
+  try {
+    const res = await api('/api/paper-short-term/settings', payload, 'PUT');
+    if (res.snapshot) {
+      renderShortTerm(res.snapshot);
+      populateShortTermSettings(res.snapshot.settings, true);
+    }
+    setBoxStatus('st-settings-status', '短线策略参数已保存，下一轮巡检（或点击立即巡检）生效。', 'success');
+  } catch (error) {
+    setBoxStatus('st-settings-status', error.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('st-manual-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = $('st-manual-submit');
+  const payload = {
+    side: $('st-manual-side').value,
+    code: $('st-manual-code').value.trim(),
+    quantity: parseInt($('st-manual-qty').value, 10),
+    reason: $('st-manual-reason').value.trim(),
+  };
+  btn.disabled = true;
+  setBoxStatus('st-manual-status', '正在按实时盘口执行模拟成交…');
+  try {
+    const res = await api('/api/paper-short-term/trade', payload, 'POST');
+    if (res.snapshot) renderShortTerm(res.snapshot);
+    const t = res.trade;
+    setBoxStatus(
+      'st-manual-status',
+      `成交已记入短线模拟账本：${t.name}(${t.code}) ${sideName(t.side)} ${quantity(t.quantity)} 股 @ ${price(t.price)}，费用 ${cash(t.fee?.total)}。`,
+      'success',
+    );
+    $('st-manual-reason').value = '';
+  } catch (error) {
+    setBoxStatus('st-manual-status', error.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('st-reset-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const btn = $('st-reset-btn');
+  const cashVal = Number($('st-reset-cash').value);
+  if (!stResetArmed) {
+    stResetArmed = true;
+    btn.classList.add('armed');
+    btn.textContent = '再次点击确认清空并重置';
+    setBoxStatus('st-reset-status', `确认将清空短线模拟持仓与成交记录，并重置为 ¥${cashVal.toLocaleString('zh-CN')} 虚拟现金？请再次点击按钮确认。`, 'error');
+    setTimeout(() => {
+      if (stResetArmed) {
+        stResetArmed = false;
+        btn.classList.remove('armed');
+        btn.textContent = '重置短线账户';
+      }
+    }, 8000);
+    return;
+  }
+  stResetArmed = false;
+  btn.classList.remove('armed');
+  btn.textContent = '重置中…';
+  btn.disabled = true;
+  try {
+    const res = await api('/api/paper-short-term/reset', {initial_cash: cashVal}, 'POST');
+    if (res.snapshot) renderShortTerm(res.snapshot);
+    setBoxStatus('st-reset-status', res.message || '短线模拟账户已重置。', 'success');
+  } catch (error) {
+    setBoxStatus('st-reset-status', error.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '重置短线账户';
+  }
+});
+
+/* ==================== Archived Legacy 11-13 Paper Ledger ==================== */
 
 function selectedPosition() {
   return snapshot?.positions.find(position => position.code === fields.code.value.trim());
@@ -427,18 +861,23 @@ async function refresh(pullQuotes = false, afterTrade = false) {
   const version = snapshotVersion;
   $('refresh').disabled = true;
   refreshing = (async () => {
-    try {
-      const path = '/api/paper-contest' + (pullQuotes ? '/refresh' : '');
-      const data = await api(path, pullQuotes ? {} : undefined);
-      if (version === snapshotVersion) render(data.snapshot || data);
-    } catch (error) {
-      if (version !== snapshotVersion) return;
-      $('status').className = 'status warn';
-      $('status').textContent = `模拟数据读取失败：${error.message}。页面上的金额为上次记录。`;
-      snapshot = null;
-      clearPreview();
-      updateOrderState();
-    }
+    await Promise.allSettled([
+      refreshShortTerm(),
+      (async () => {
+        try {
+          const path = '/api/paper-contest' + (pullQuotes ? '/refresh' : '');
+          const data = await api(path, pullQuotes ? {} : undefined);
+          if (version === snapshotVersion) render(data.snapshot || data);
+        } catch (error) {
+          if (version !== snapshotVersion) return;
+          $('status').className = 'status warn';
+          $('status').textContent = `历史模拟账本读取失败：${error.message}。`;
+          snapshot = null;
+          clearPreview();
+          updateOrderState();
+        }
+      })(),
+    ]);
   })();
   try {
     await refreshing;

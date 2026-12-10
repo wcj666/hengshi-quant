@@ -9,12 +9,12 @@ import os
 from pathlib import Path
 import platform
 import sqlite3
-import subprocess
 from tempfile import NamedTemporaryFile
 from threading import Event, Thread
 from uuid import uuid4
 
 from app import load_config
+from desktop_notice import submit_desktop_notification
 from market_maxims import SHANGHAI
 from opening_reduction_runtime import check_opening_reduction
 from quote_health import parse_provider_time
@@ -23,30 +23,6 @@ from strategy_runtime import calendar_dates
 
 INTERVAL = 15
 _LOGGER = logging.getLogger(__name__)
-_SCRIPT = '''on run argv
-    if (item 4 of argv) is "sound" then
-        display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv) sound name "Glass"
-    else
-        display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)
-    end if
-end run'''
-
-
-def submit_desktop_notification(title, subtitle, body, *, sound=False):
-    """True if submitted, False if rejected, None if delivery is uncertain."""
-    if platform.system() != 'Darwin':
-        return False
-    try:
-        subprocess.run(['/usr/bin/osascript', '-e', _SCRIPT, body, title, subtitle, 'sound' if sound else 'silent'],
-                       check=True, timeout=8, capture_output=True)
-        return True
-    except subprocess.TimeoutExpired:
-        _LOGGER.warning('Desktop notification submission timed out: %s', title)
-        return None
-    except (OSError, subprocess.CalledProcessError) as exc:
-        _LOGGER.warning('Desktop notification submission failed: %s (%s)', title, type(exc).__name__)
-        return False
-
 
 def notification_event_id(category, *identity):
     """Give a logical notice the same identifier across producer retries."""
@@ -203,7 +179,9 @@ def notification_tick(folder, maxims, now, *, send=None, send_reduction=_send_op
     report = maxims.read(now, dates, cfg)
     if report['date'] != now.date().isoformat() or (report['phase'] == '收盘') != (phase == 'closing'):
         return submitted
-    sender = partial(send_desktop, queue_output=output) if send is None else send
+    from wechat_queue import wechat_preferences
+    maxim_queue = output if wechat_preferences(cfg)['include_maxims'] else None
+    sender = partial(send_desktop, queue_output=maxim_queue) if send is None else send
     return submitted + notify_matches(output / 'maxim_notifications.sqlite3', report, sound=sound, send=sender)
 
 

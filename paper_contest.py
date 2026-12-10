@@ -263,6 +263,17 @@ def _source(quote,now,*,closing=False):
     return stamp
 
 
+def remaining_book_depth(trades, code, side, stamp, depth_cap):
+    """Consume the recorded capacity of a provider snapshot across fills."""
+    from quote_health import parse_provider_time
+    used = sum(
+        fill['quantity'] for fill in trades
+        if fill.get('code') == code and fill.get('side') == side
+        and parse_provider_time(fill.get('source_timestamp')) == stamp
+    )
+    return max(0, depth_cap - used)
+
+
 def valuation(state,quotes,now,*,closing=False):
     total=state['cash'];clocks=[]
     for code,p in state['positions'].items():
@@ -340,9 +351,11 @@ def execute(state,code,side,quantity,quotes,now,reason):
     if q.get('bid1') and q.get('ask1') and q['bid1']>q['ask1']:raise ValueError('盘口倒挂')
     if not lower <= reference <= upper:
         raise ValueError('盘口价格超出已核验涨跌停范围')
-    depth_cap = math.floor(book * state['fees']['book_fraction'])
+    snapshot_cap = math.floor(book * state['fees']['book_fraction'])
+    depth_cap = remaining_book_depth(state['trades'], code, side, stamp, snapshot_cap)
     if qty > depth_cap:
-        raise ValueError(f'超过最优档10%可见数量，本次盘口上限 {depth_cap:,} 股/份')
+        fraction = state['fees']['book_fraction']
+        raise ValueError(f'超过最优档{fraction:.0%}可见数量的剩余额度，本盘口快照还可成交 {depth_cap:,} 股/份')
     tick=Decimal('.001') if item['type']=='etf' else Decimal('.01')
     raw=Decimal(str(reference))*(Decimal(1)+Decimal(str(state['fees']['slippage_rate']))*(1 if side=='buy' else -1))
     price=float((raw/tick).to_integral_value(rounding=ROUND_CEILING if side=='buy' else ROUND_FLOOR)*tick)
@@ -524,7 +537,7 @@ def report(state):
            f"初始净值：{state['initial_equity']:,.2f}；最近估值：{state['last_equity']:,.2f}；比赛净盈亏：{net:+,.2f}。",
            f"估值源时间：{state['last_valuation_asof']}；开赛前历史总盈亏另存，不计入比赛。",
            f"现金：{state['cash']:,.2f}；虚拟成交：{len(state['trades'])}笔；最大观察回撤：{state['maximum_drawdown']:,.2f}。",
-           '新增模拟仓位按预设结构止损、交易成本和组合剩余风险核算。',
+           '历史模拟账本采用组合风险模式，新增仓位按结构止损、费用和组合剩余风险核算。实盘 V2 的单笔风险限额另行计算。',
            '', '|证券|代码|数量|开赛/虚拟成本|当前可卖上限|','|---|---|---:|---:|---:|']
     for c,p in state['positions'].items():lines.append(f"|{p['name']}|{c}|{p['quantity']}|{p['cost']:.3f}|{sellable(p,clock_now())}|")
     lines+=['','## 成本模型',state['fees']['note'],'','## 固定约定',*['- '+s for s in state['notes']]]

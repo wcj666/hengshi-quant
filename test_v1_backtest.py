@@ -208,7 +208,7 @@ class ReplayTests(TestCase):
             path.write_text('{')
             self.assertEqual(client.get('/api/backtest/validation').status_code, 409)
 
-    def test_price_first_triggers_structure_support_exit_when_stop_is_lower(self):
+    def test_price_first_records_structure_support_without_filling_an_exit(self):
         bundle = demo_bundle()
         daily = bundle['securities'][INDEX]['daily']
         # Lift pre-pullback lows in the 20-day window so 20-day support (11.23) sits strictly above S0 (11.21).
@@ -222,7 +222,8 @@ class ReplayTests(TestCase):
             if bar['time'] >= '09:45':
                 bar.update(open=11.22, high=11.22, low=11.22, close=11.22)
         result = run_backtest(bundle, START, SECOND, disabled_profit_targets=('take_profit_1', 'take_profit_2'))
-        self.assertEqual([f['reason'] for f in result['fills']], ['breakout', 'structure_support'])
+        self.assertEqual([f['reason'] for f in result['fills']], ['breakout'])
+        self.assertIn('structure_support', [row['reason'] for row in result['decisions']])
 
     def test_slippage_above_lower_limit_clamps_instead_of_false_limit_down_block(self):
         bundle = demo_bundle()

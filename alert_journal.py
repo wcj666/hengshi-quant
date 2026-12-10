@@ -121,6 +121,8 @@ def notification_policy(signal):
         return {'native': True, 'repeatable': False}
     if signal.get('validation_status') == 'pending':
         return {'native': signal.get('held') is True, 'repeatable': False}
+    if signal.get('portfolio_quote_limited'):
+        return {'native': True, 'repeatable': False}
     if signal.get('sell_execution_blocker'):
         return {'native': True, 'repeatable': False}
     if signal.get('followup') is True and signal.get('shares') is None:
@@ -161,7 +163,7 @@ def capture_rows(events, signals, quotes, plans, *, now, source, config_hash):
         for key in ('followup', 'root_alert_id', 'parent_alert_id', 'remaining_target',
                     'original_target', 'filled_before', 'followup_status', 'ledger_notice', 'source_kind',
                     'cycle_id', 'closeout', 'expires_at', 'validation_status', 'validation_reason', 'validation_base_id',
-                    'executable_shares', 'sell_execution_blocker'):
+                    'executable_shares', 'sell_execution_blocker', 'portfolio_quote_limited'):
             if key in event:
                 row[key] = event[key]
         result.append(row)
@@ -234,7 +236,13 @@ def set_feedback(output, ident, action, *, day=None, now=None):
         return row['feedback']
 
 
-def persist_cycle(output, rows, *, now, notify=False, send=None, clock=None, trades=(), inactive_reason=None):
+def _notification_state():
+    return {'attempts': 0, 'round_attempts': 0, 'submitted': False,
+            'successful_count': 0, 'last_success_at': None, 'last_at': None, 'outcome': None}
+
+
+def persist_cycle(output, rows, *, now, notify=False, send=None, send_wechat=None, clock=None,
+                  trades=(), inactive_reason=None):
     """Persist current eligibility; repeat fresh unacknowledged actions at most 3 times.
 
     Each transmission is claimed under the file lock. Failed transmissions get
@@ -261,10 +269,7 @@ def persist_cycle(output, rows, *, now, notify=False, send=None, clock=None, tra
         for row in rows:
             ident = row['id']
             if ident not in journal:
-                journal[ident] = {**row, 'notification': {
-                    'attempts': 0, 'round_attempts': 0, 'submitted': False,
-                    'successful_count': 0, 'last_success_at': None, 'last_at': None, 'outcome': None,
-                }}
+                journal[ident] = {**row, 'notification': _notification_state()}
             saved = journal[ident]
             saved.update(active=_can_notify(now), last_seen_at=now.isoformat(timespec='seconds'),
                          latest_quote_at=row.get('quote_at'), latest_price=row.get('price'),
@@ -273,12 +278,24 @@ def persist_cycle(output, rows, *, now, notify=False, send=None, clock=None, tra
                 saved['inactive_at'] = None
                 saved.pop('inactive_reason', None)
             changed = True
-            if row['native'] and notify and send is not None:
+            if row['native'] and notify and (send is not None or send_wechat is not None):
                 candidates.append(ident)
         if changed:
             write(path, journal)
-    # An in-flight entry is durably claimed before sending. Release the journal
-    # lock around the system call so review/other processes can keep reading.
+    # Queue WeChat before waiting for any desktop permission prompt or OS reply.
+    if send_wechat is not None:
+        wechat = _deliver_channel(folder, path, day, candidates, current_by_id, 'wechat_notification',
+                                  send_wechat, now, clock, trades)
+        result.update(wechat_attempted=wechat['attempted'], wechat_submitted=wechat['submitted'])
+    if send is not None:
+        result.update(_deliver_channel(folder, path, day, candidates, current_by_id, 'notification',
+                                       send, now, clock, trades))
+    return result
+
+
+def _deliver_channel(folder, path, day, candidates, current_by_id, field, send, now, clock, trades):
+    """Claim attempts per channel under lock, then release it before I/O."""
+    result = {'attempted': 0, 'submitted': 0}
     for ident in dict.fromkeys(candidates):
         attempt_at = _clock(clock() if clock else now)
         if attempt_at.date().isoformat() != day or not _can_notify(attempt_at):
@@ -289,7 +306,7 @@ def persist_cycle(output, rows, *, now, notify=False, send=None, clock=None, tra
         with _locked(folder):
             journal = _day_rows(folder, day)
             saved = journal[ident]
-            state = saved['notification']
+            state = saved.setdefault(field, _notification_state())
             # Migrate older journals without changing their original evidence.
             successes = state.setdefault('successful_count', int(bool(state['submitted'])))
             rounds = state.setdefault('round_attempts', 0 if successes else state['attempts'])
@@ -315,12 +332,16 @@ def persist_cycle(output, rows, *, now, notify=False, send=None, clock=None, tra
             attempt = state['attempts']
             write(path, journal)
         try:
-            submitted = send(current)
+            if field == 'wechat_notification':
+                # Retry the same queue event; later reminders get a separate round.
+                submitted = send({**current, 'delivery_round': successes + 1})
+            else:
+                submitted = send(current)
         except (OSError, ValueError):
             submitted = False
         with _locked(folder):
             journal = _day_rows(folder, day)
-            state = journal[ident]['notification']
+            state = journal[ident][field]
             if state['attempts'] == attempt and state.get('outcome') == 'sending':
                 state['submitted'] = bool(submitted) or state['submitted']
                 state['outcome'] = 'submitted' if submitted else 'failed' if submitted is False else 'unknown'

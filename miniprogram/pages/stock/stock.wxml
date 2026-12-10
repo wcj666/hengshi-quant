@@ -1,0 +1,104 @@
+<page-meta root-background-color="#0b0f17" />
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <!-- 搜索框 -->
+  <view class="search-box">
+    <text class="search-icon">🔍</text>
+    <input class="search-input" value="{{query}}" placeholder="输入代码 / 名称 / 拼音首字母（如 002690 或 mygd）"
+      placeholder-style="color:#5d6578" confirm-type="search"
+      bindinput="onInput" bindconfirm="onConfirm" />
+    <text wx:if="{{query}}" class="clear-btn" bindtap="clearQuery">✕</text>
+  </view>
+
+  <view wx:if="{{needSetup}}" class="card setup">
+    <view class="bold">还没有连接衡势网关</view>
+    <view class="sub small mt8">配置完成后即可搜索全市场 A 股与 ETF 并做双周期体检</view>
+    <view class="btn mt24" hover-class="btn-hover" bindtap="goSettings">去设置</view>
+  </view>
+
+  <!-- 搜索结果 -->
+  <view wx:if="{{query}}" class="card">
+    <view class="card-title">
+      <text class="t">搜索结果</text>
+      <text class="s">{{searching ? '查询中...' : (results.length + ' 条')}}</text>
+    </view>
+    <view wx:if="{{searchErr}}" class="notice danger">{{searchErr}}</view>
+    <view wx:for="{{results}}" wx:key="code" class="item between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="onPick" hover-class="btn-hover">
+      <view class="row">
+        <text class="bold">{{item.name}}</text>
+        <text class="sub small num ml10">{{item.code}}</text>
+        <text class="tag {{item.kind === 'etf' ? 'gold' : (item.kind === 'index' ? 'gray' : '')}} ml10">{{item.kind === 'etf' ? 'ETF' : (item.kind === 'index' ? '指数' : 'A股')}}</text>
+      </view>
+      <text class="link">诊断 ›</text>
+    </view>
+    <view wx:if="{{!searching && !searchErr && !results.length}}" class="state small">未找到匹配标的，可直接输入 6 位代码回车</view>
+  </view>
+
+  <block wx:if="{{!query}}">
+    <!-- 最近查看 -->
+    <view wx:if="{{recent.length}}" class="card">
+      <view class="card-title">
+        <text class="t">最近查看</text>
+        <text class="sub small" bindtap="clearRecent">清空</text>
+      </view>
+      <view class="chips">
+        <view wx:for="{{recent}}" wx:key="code" class="chip" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="onPick" hover-class="btn-hover">
+          <text class="bold">{{item.name || item.code}}</text>
+          <text class="sub small num ml8">{{item.code}}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 小程序收藏的自选 -->
+    <view wx:if="{{favs.length}}" class="card">
+      <view class="card-title">
+        <text class="t">我的收藏</text>
+        <text class="s">{{favs.length}} 只</text>
+      </view>
+      <view wx:for="{{favs}}" wx:key="code" class="item between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="onPick" hover-class="btn-hover">
+        <view>
+          <text class="bold">{{item.name || item.code}}</text>
+          <text class="sub small num ml10">{{item.code}}</text>
+        </view>
+        <text class="link">全面诊断 ›</text>
+      </view>
+    </view>
+
+    <!-- 当前持仓快捷诊断 -->
+    <view wx:if="{{holdings.length}}" class="card">
+      <view class="card-title">
+        <text class="t">持仓速查</text>
+        <text class="s">点击直接诊断</text>
+      </view>
+      <view wx:for="{{holdings}}" wx:key="code" class="item between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="onPick" hover-class="btn-hover">
+        <view>
+          <text class="bold">{{item.name}}</text>
+          <text class="sub small num ml10">{{item.code}}</text>
+          <text wx:if="{{item.stop_breached}}" class="tag red ml10">破止损</text>
+        </view>
+        <view class="right">
+          <text class="num bold {{f.c(item.daily_pct)}}">{{f.n(item.price, 2)}}</text>
+          <text class="num small ml10 {{f.c(item.daily_pct)}}">{{f.p(item.daily_pct)}}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 电脑端衡势自选股 -->
+    <view wx:if="{{watchlist.length}}" class="card">
+      <view class="card-title">
+        <text class="t">衡势观察池</text>
+        <text class="s">同步自电脑端</text>
+      </view>
+      <view wx:for="{{watchlist}}" wx:key="code" class="item between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="onPick" hover-class="btn-hover">
+        <view>
+          <text class="bold">{{item.name}}</text>
+          <text class="sub small num ml10">{{item.code}}</text>
+        </view>
+        <view class="right">
+          <text class="num bold {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</text>
+          <text class="num small ml10 {{f.c(item.pct)}}">{{f.p(item.pct)}}</text>
+        </view>
+      </view>
+    </view>
+  </block>
+</view>

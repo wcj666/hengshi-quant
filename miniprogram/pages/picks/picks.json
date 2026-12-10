@@ -1,0 +1,6 @@
+{
+  "navigationBarTitleText": "推荐股",
+  "backgroundColorContent": "#0b0f17ff",
+  "initialRenderingCache": "static",
+  "enablePullDownRefresh": true
+}

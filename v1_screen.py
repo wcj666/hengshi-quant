@@ -88,6 +88,7 @@ def build_screen(cfg, meta, records, snapshot, *, expected_day, now=None, runnin
         code = item['code']
         plan = (cfg.get('trade_plans') or {}).get(code) or {}
         quote = quotes.get(code) or {}
+        one_lot = None
         if code in held:
             status, reasons, size = '已持有', ['V1 不在已有仓位上加仓'], None
         elif plan.get('setup_verified') is not True or plan.get('signal_date') != asof:
@@ -95,6 +96,7 @@ def build_screen(cfg, meta, records, snapshot, *, expected_day, now=None, runnin
         else:
             eval_quote = {'asset_type': item['asset_type'], **quote} if quote else {'asset_type': item['asset_type']}
             check = evaluate_entry(cfg, code, eval_quote, snapshot, setup=setup, now=clock)
+            one_lot = (check.get('entry_economics') or {}).get('one_lot')
             size = check.get('max_buy_shares')
             ready = check['allowed'] and type(size) is int and size >= 100
             status = '可入场复核' if ready else '入场待核'
@@ -111,7 +113,7 @@ def build_screen(cfg, meta, records, snapshot, *, expected_day, now=None, runnin
             if deadline <= clock:
                 status, reasons, size, deadline = '入场待核', ['当前报价或交易时段已结束'], None, None
         item.update(entry_status=status, entry_reason='；'.join(reasons) or '价格和账户约束通过，请核对券商委托信息',
-                    can_buy_now=size is not None, max_buy_shares=size,
+                    can_buy_now=size is not None, max_buy_shares=size, one_lot=one_lot,
                     expires_at=deadline.isoformat() if deadline else None)
         result['rows'].append(item)
     result['rows'].sort(key=lambda row: (not row['can_buy_now'], row['code']))

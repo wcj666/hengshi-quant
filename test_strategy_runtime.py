@@ -77,6 +77,61 @@ class RuntimeTests(unittest.TestCase):
         runtime.observe(self.out,self.cfg,60000,verified=True)
         a=runtime.observe(self.out,self.cfg,59000,verified=True);self.assertTrue(a['paused'])
         self.assertTrue(runtime.observe(self.out,self.cfg,61000,verified=True)['paused'])
+    def test_percent_budget_latch_uses_same_equity_as_sizing(self):
+        from portfolio_risk_overlay import resolve_dynamic_limits
+        from strategy_defaults import V2_RECOMMENDED
+        raw = self.cfg['strategy_v1']
+        raw.update(sizing_mode='percent')
+        validated, _ = runtime.validate_v2_settings({'sizing_mode':'percent'})
+        displayed = runtime.v2_settings_view(self.cfg)
+        effective = resolve_dynamic_limits(41000, runtime.settings(self.cfg), raw)
+        keys = ('per_trade_risk_pct','loss_budget_pct','pause_drawdown_pct','reduce_drawdown_pct')
+        for key in keys:
+            self.assertEqual(validated[key], V2_RECOMMENDED[key])
+            self.assertEqual(displayed[key], V2_RECOMMENDED[key])
+            self.assertEqual(effective[key], V2_RECOMMENDED[key])
+        runtime.observe(self.out, self.cfg, 42000, verified=True)
+        early = runtime.observe(self.out, self.cfg, 41000, verified=True)
+        self.assertFalse(early.get('budget_exhausted', False))
+        exhausted = runtime.observe(self.out, self.cfg, 39900, verified=True)
+        self.assertTrue(exhausted['budget_exhausted'])
+        self.assertEqual(exhausted['budget_exhausted_limit'], 1995.0)
+
+    def test_today_unsynced_t_fill_does_not_change_high_water(self):
+        position = self.cfg['positions'][0]
+        code = str(position['code']).zfill(6)
+        runtime.observe(self.out, self.cfg, 60000, verified=True, at=self.now)
+        runtime.write(self.out / 't_ledger.json', {'cycles':[{
+            'code':code, 'date':self.now.date().isoformat(), 'base_quantity':position['quantity'],
+            'quantity':100, 'buyback_quantity':0,
+        }]})
+        status = runtime.observe(self.out, self.cfg, 70000, verified=True, at=self.now)
+        self.assertEqual(status['high_water'], 60000)
+        self.assertEqual(status['unsynced_t_codes'], [code])
+        self.assertFalse(status['verified'])
+        with self.assertRaisesRegex(ValueError, '先完成成交对账'):
+            runtime.observe(self.out, self.cfg, 70000, verified=True, reconcile=True, at=self.now)
+
+    def test_entry_correlation_uses_completed_session_and_retains_missing_pairs(self):
+        import pandas as pd
+        clock = datetime(2026, 12, 10, 10, tzinfo=runtime.CST)
+        held, missing, candidate = '600001', '600002', '600003'
+        self.cfg['positions'] = [{'code':code,'quantity':100} for code in (held, missing)]
+        self.cfg['trade_plans'] = {candidate:{'valid_on':'2026-12-10','setup_verified':True}}
+        self.cfg['strategy_v1']['correlation_guard'] = True
+        dates = [str(day.date()) for day in pd.bdate_range(end='2026-12-10', periods=70)]
+        runtime.write(self.out/'strategy_calendar.json', {'verified':True,'dates':dates})
+        history = []
+        close = 12
+        for idx, day in enumerate(dates[:-1]):
+            close *= 1 + (idx % 7 - 3)/1000
+            history.append(dict(date=day, open=close, close=close, high=close*1.01, low=close*.99, volume=100))
+        for code, rows in ((held,history),(candidate,history),(missing,history[:-1])):
+            runtime.write(self.out/'strategy_evidence'/f'{code}.json', {'history':rows})
+        corr = runtime.get_account(self.out, self.cfg, clock)['entry_correlations'][candidate]
+        self.assertEqual(corr['asof'], '2026-12-09')
+        self.assertEqual(corr['high_corr_codes'], [held])
+        self.assertEqual(corr['missing_codes'], [missing])
     def test_forged_setup_flag_rejected(self):
         fixed={'entry_price':10,'stop_loss':9.5,'take_profit_1':11,'take_profit_2':11.5}
         with self.assertRaises(ValueError):runtime.validate_metadata(self.out,self.cfg,'600000',{'sector':'银行','setup_verified':True},fixed)

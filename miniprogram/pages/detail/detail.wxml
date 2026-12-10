@@ -1,0 +1,261 @@
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <view wx:if="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+
+  <block wx:if="{{loading && !d}}">
+    <view class="card state">
+      <view class="bold">正在拉取历史日/周K线与财报体检...</view>
+      <view class="small sub mt8">首次诊断单只标的约需 3~8 秒</view>
+    </view>
+    <view class="skeleton"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{d}}">
+    <view wx:if="{{error}}" class="notice warn">{{error}}，当前显示上次数据</view>
+
+    <!-- 顶部行情与视图切换 -->
+    <view class="card head-card">
+      <view class="between">
+        <view class="flex1">
+          <view class="row">
+            <text class="bold stock-name">{{d.name}}</text>
+            <text class="sub small num ml10">{{d.code}}</text>
+            <text class="fav-btn {{isFav ? 'on' : ''}}" bindtap="toggleFav">{{isFav ? '★ 已收藏' : '☆ 收藏'}}</text>
+          </view>
+          <view class="sub small mt8">
+            <text wx:if="{{d.boards && d.boards.industry}}">{{d.boards.industry}} · </text>
+            <text wx:if="{{d.fundamentals.available}}">PE {{f.n(d.fundamentals.pe_ttm, 1)}} · 市值 {{f.n(d.fundamentals.market_cap_yi, 0)}}亿</text>
+            <text wx:else>{{d.asset_type === 'etf' ? 'ETF' : 'A股'}} · 数据日 {{d.asof || '--'}}</text>
+          </view>
+        </view>
+        <view class="right-col">
+          <view class="num bold price {{f.c(d.quote.pct)}}">{{f.n(d.quote.price, 2)}}</view>
+          <view class="num small {{f.c(d.quote.pct)}}">{{f.p(d.quote.pct)}}</view>
+          <view wx:if="{{d.quote.source}}" class="small muted">{{d.quote.source}}</view>
+        </view>
+      </view>
+      <view wx:if="{{d.boards && d.boards.concepts && d.boards.concepts.length}}" class="row wrap mt12">
+        <text wx:for="{{d.boards.concepts}}" wx:key="*this" class="tag">{{item}}</text>
+      </view>
+
+      <view class="seg mt16" style="margin-bottom: 0">
+        <view class="it {{view === 'diag' ? 'on' : ''}}" data-v="diag" bindtap="switchView">全面诊断</view>
+        <view class="it {{view === 'kline' ? 'on' : ''}}" data-v="kline" bindtap="switchView">日K / 周K</view>
+      </view>
+    </view>
+
+    <!-- 视图 1：全面诊断 -->
+    <block wx:if="{{view === 'diag'}}">
+      <!-- 中线 / 短线双评分卡 -->
+      <view class="grid2 mb20">
+        <view class="card score-card">
+          <view class="small sub">{{d.medium_term.horizon || '中线 · 3~12个月'}}</view>
+          <view class="row mt8">
+            <text class="num big {{f.scoreCls(d.medium_term.score)}}">{{f.n(d.medium_term.score, 0)}}</text>
+            <text class="sub small ml6">/100</text>
+            <text class="grade grade-{{d.medium_term.grade}} ml10">{{d.medium_term.grade || '-'}}</text>
+          </view>
+          <view class="small sub mt8">{{d.medium_term.verdict}}</view>
+        </view>
+
+        <view class="card score-card">
+          <view class="small sub">{{d.short_term.horizon || '短线 · 3~20交易日'}}</view>
+          <view class="row mt8">
+            <text class="num big {{f.scoreCls(d.short_term.score)}}">{{f.n(d.short_term.score, 0)}}</text>
+            <text class="sub small ml6">/100</text>
+            <text class="grade grade-{{d.short_term.grade}} ml10">{{d.short_term.grade || '-'}}</text>
+          </view>
+          <view class="small sub mt8">{{d.short_term.verdict}}</view>
+        </view>
+      </view>
+
+      <!-- 操作参考 / 策略计划卡 -->
+      <view class="card plan-card">
+        <view class="between" data-k="openPlan" bindtap="toggleSection">
+          <view class="flex1">
+            <view class="row">
+              <text class="bold">⚡ 操作参考</text>
+              <text class="tag {{d.plan.action === 'buy' ? 'red' : (d.plan.action === 'exit' ? 'green' : 'gold')}} ml10">{{d.plan.label || '观察'}}</text>
+            </view>
+            <view class="small sub mt8">{{d.plan.summary}}</view>
+          </view>
+          <text class="link ml10">{{openPlan ? '收起' : '展开详情'}}</text>
+        </view>
+
+        <view wx:if="{{f.has(d.plan.trigger) || f.has(d.plan.stop)}}" class="grid2 mt16">
+          <view class="cell">
+            <view class="k">观察触发 / 上限</view>
+            <view class="v num sm-v">{{f.n(d.plan.trigger, 2)}} / {{f.n(d.plan.entry_cap, 2)}}</view>
+          </view>
+          <view class="cell">
+            <view class="k">止损参考 / 第一止盈</view>
+            <view class="v num sm-v"><text class="down">{{f.n(d.plan.stop, 2)}}</text> / <text class="up">{{f.n(d.plan.target1, 2)}}</text></view>
+          </view>
+        </view>
+
+        <block wx:if="{{openPlan}}">
+          <view wx:if="{{d.plan.blockers && d.plan.blockers.length}}" class="sub-box mt16">
+            <view class="small gold bold">当前阻断条件</view>
+            <view wx:for="{{d.plan.blockers}}" wx:key="*this" class="small sub mt6">· {{item}}</view>
+          </view>
+          <view wx:if="{{d.plan.checks && d.plan.checks.length}}" class="mt16">
+            <view wx:for="{{d.plan.checks}}" wx:key="name" class="chk-row small">
+              <text class="{{item.passed ? 'up' : 'muted'}}">{{item.passed ? '✓' : '✕'}}</text>
+              <text class="bold ml8">{{item.name}}</text>
+              <text class="sub ml8 flex1">{{item.detail}}</text>
+            </view>
+          </view>
+          <view wx:if="{{d.plan.note}}" class="small muted mt12">{{d.plan.note}}</view>
+        </block>
+      </view>
+
+      <!-- 1. 基本面体检 -->
+      <view class="card">
+        <view class="card-title" data-k="openFund" bindtap="toggleSection">
+          <view>
+            <text class="t">① 基本面与估值</text>
+            <text wx:if="{{d.fundamentals.report_period}}" class="s ml10">{{d.fundamentals.report_period}}</text>
+          </view>
+          <text class="link">{{openFund ? '收起' : '展开'}}</text>
+        </view>
+        <block wx:if="{{openFund}}">
+          <block wx:if="{{d.fundamentals.available}}">
+            <view class="grid2">
+              <view class="cell">
+                <view class="k">ROE</view>
+                <view class="v num">{{f.n(d.fundamentals.roe, 1)}}%</view>
+                <view class="d">净资产收益率</view>
+              </view>
+              <view class="cell">
+                <view class="k">毛利率</view>
+                <view class="v num">{{f.n(d.fundamentals.gross_margin, 1)}}%</view>
+                <view class="d">营收 {{d.fundamentals.revenue_text || '--'}}</view>
+              </view>
+              <view class="cell">
+                <view class="k">净利增速</view>
+                <view class="v num {{f.c(d.fundamentals.profit_yoy)}}">{{f.p(d.fundamentals.profit_yoy, 1)}}</view>
+                <view class="d">净利 {{d.fundamentals.net_profit_text || '--'}}</view>
+              </view>
+              <view class="cell">
+                <view class="k">营收增速</view>
+                <view class="v num {{f.c(d.fundamentals.revenue_yoy)}}">{{f.p(d.fundamentals.revenue_yoy, 1)}}</view>
+                <view class="d">上期净利增速 {{f.p(d.fundamentals.prev_profit_yoy, 1)}}</view>
+              </view>
+              <view class="cell">
+                <view class="k">现金流 / 净利</view>
+                <view class="v num">{{f.n(d.fundamentals.cashflow_to_profit, 2)}}</view>
+                <view class="d">利润含金量</view>
+              </view>
+              <view class="cell">
+                <view class="k">资产负债率</view>
+                <view class="v num">{{f.n(d.fundamentals.debt_ratio, 1)}}%</view>
+                <view class="d">PE {{f.n(d.fundamentals.pe_ttm, 1)}} · PB {{f.n(d.fundamentals.pb, 2)}}</view>
+              </view>
+            </view>
+          </block>
+          <view wx:else class="small sub">{{d.fundamentals.reason || '无股票财报数据（ETF 或转债仅按周线趋势评估）'}}</view>
+
+          <!-- 中线分项条 -->
+          <view wx:if="{{d.medium_term.parts && d.medium_term.parts.length}}" class="mt16">
+            <view wx:for="{{d.medium_term.parts}}" wx:key="label" class="part-row">
+              <view class="between small">
+                <text>{{item.label}} <text class="muted">{{item.detail}}</text></text>
+                <text class="num">{{f.n(item.score, 1)}}/{{item.max}}</text>
+              </view>
+              <view class="bar mt6"><view class="fill" style="width: {{f.w(item.score, item.max)}}%"></view></view>
+            </view>
+          </view>
+        </block>
+      </view>
+
+      <!-- 2. 技术面与短线分项 -->
+      <view class="card">
+        <view class="card-title" data-k="openTech" bindtap="toggleSection">
+          <text class="t">② 技术面与量价</text>
+          <text class="link">{{openTech ? '收起' : '展开'}}</text>
+        </view>
+        <block wx:if="{{openTech}}">
+          <view class="row wrap mb12">
+            <text wx:if="{{d.technical.bias}}" class="tag">{{d.technical.bias}}</text>
+            <text wx:if="{{d.technical.trend}}" class="tag gold">{{d.technical.trend}}</text>
+            <text wx:if="{{f.has(d.technical.rsi14)}}" class="tag gray">RSI14 {{f.n(d.technical.rsi14, 1)}}</text>
+            <text wx:if="{{f.has(d.technical.atr_pct)}}" class="tag gray">ATR {{f.n(d.technical.atr_pct, 2)}}%</text>
+            <text wx:if="{{f.has(d.quote.volume_ratio)}}" class="tag gray">5日量比 {{f.n(d.quote.volume_ratio, 2)}}</text>
+          </view>
+          <view wx:if="{{d.technical.rsi_status}}" class="small gold mb12">RSI 提示：{{d.technical.rsi_status}}</view>
+
+          <view wx:for="{{d.short_term.parts}}" wx:key="label" class="part-row">
+            <view class="between small">
+              <text>{{item.label}} <text class="muted">{{item.detail}}</text></text>
+              <text class="num">{{f.n(item.score, 1)}}/{{item.max}}</text>
+            </view>
+            <view class="bar mt6"><view class="fill" style="width: {{f.w(item.score, item.max)}}%"></view></view>
+          </view>
+
+          <view wx:if="{{d.technical.reasons && d.technical.reasons.length}}" class="sub-box mt16">
+            <view wx:for="{{d.technical.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
+          </view>
+        </block>
+      </view>
+
+      <!-- 3. 缠论结构与综合研判 -->
+      <view class="card">
+        <view class="card-title" data-k="openChan" bindtap="toggleSection">
+          <view>
+            <text class="t">③ 缠论结构与综合研判</text>
+            <text wx:if="{{d.integrated.alignment}}" class="s ml10">{{d.integrated.alignment}}</text>
+          </view>
+          <text class="link">{{openChan ? '收起' : '展开'}}</text>
+        </view>
+        <view class="small">{{d.chan.phase || '--'}}</view>
+        <view wx:if="{{d.integrated.decision}}" class="small blue mt8">综合结论：{{d.integrated.decision}}</view>
+        <block wx:if="{{openChan}}">
+          <view class="grid2 mt16">
+            <view class="cell">
+              <view class="k">结构支撑位</view>
+              <view class="v num down sm-v">{{f.n(d.chan.support, 2)}}</view>
+            </view>
+            <view class="cell">
+              <view class="k">结构压力位</view>
+              <view class="v num up sm-v">{{f.n(d.chan.resistance, 2)}}</view>
+            </view>
+          </view>
+          <view wx:if="{{d.chan.trigger}}" class="small sub mt12">触发条件：{{d.chan.trigger}}</view>
+          <view wx:if="{{d.chan.invalidation}}" class="small gold mt8">失效条件：{{d.chan.invalidation}}</view>
+          <view wx:if="{{d.chan.reasons && d.chan.reasons.length}}" class="sub-box mt12">
+            <view wx:for="{{d.chan.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
+          </view>
+        </block>
+      </view>
+    </block>
+
+    <!-- 视图 2：日K / 周K -->
+    <block wx:else>
+      <view class="card">
+        <kline title="日K线（前复权）" bars="{{d.daily}}" mas="{{['ma5', 'ma10', 'ma20']}}" height="440" />
+      </view>
+      <view class="card">
+        <kline title="周K线（中线趋势）" bars="{{d.weekly}}" mas="{{['ma5', 'ma20']}}" height="420" />
+      </view>
+      <view class="card">
+        <view class="grid3">
+          <view class="cell">
+            <view class="k">今开 / 最高</view>
+            <view class="v num xs-v">{{f.n(d.quote.open, 2)}} / {{f.n(d.quote.high, 2)}}</view>
+          </view>
+          <view class="cell">
+            <view class="k">最低 / 收盘</view>
+            <view class="v num xs-v">{{f.n(d.quote.low, 2)}} / {{f.n(d.quote.price, 2)}}</view>
+          </view>
+          <view class="cell">
+            <view class="k">成交量</view>
+            <view class="v num xs-v">{{f.vol(d.quote.volume)}}</view>
+          </view>
+        </view>
+      </view>
+    </block>
+
+    <view class="footer-note">{{d.disclaimer}}</view>
+  </block>
+</view>

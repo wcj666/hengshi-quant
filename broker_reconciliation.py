@@ -12,6 +12,7 @@ from decimal import Decimal
 from flask import jsonify, request
 
 from broker_snapshot import adopted_broker_snapshot, latest_broker_snapshot
+from trade_levels import build_cost_auto_plan, cost_reference_levels
 from trade_reconciliation import (CN, CODE, cents, decimal, digest, integer, ledger_anchor,
                                   matches_receipt, position_signature, prepare_archive, timestamp)
 
@@ -117,6 +118,89 @@ def _normalize_position(row, existing, watched):
     return snapshot, position, market_value
 
 
+def _auto_cost_plans_enabled(cfg, body):
+    if isinstance(body, dict) and 'auto_cost_plans' in body:
+        return body.get('auto_cost_plans') is True
+    prefs = cfg.get('broker_sync_preferences')
+    return isinstance(prefs, dict) and prefs.get('auto_cost_plans') is True
+
+
+def _sync_cost_plans(cfg, existing, positions, *, stamp, apply_plans):
+    """Compute cost-based stop/TP levels for every synced holding and optionally apply auto plans."""
+    next_plans = deepcopy(cfg.get('trade_plans') or {})
+    cost_levels = {}
+    plan_changes = []
+    for code in sorted(positions):
+        pos = positions[code]
+        levels = cost_reference_levels(cfg, pos)
+        if not levels:
+            continue
+        prior = next_plans.get(code) if isinstance(next_plans.get(code), dict) else None
+        was_held = code in existing
+        is_auto = bool(prior and prior.get('auto_cost_plan') is True)
+        is_stale_rebuy = bool(
+            not was_held and prior and (
+                prior.get('legacy_exit_only') is True
+                or prior.get('stop_only') is True
+                or is_auto
+            )
+        )
+        if not prior:
+            action, label = 'created', '按成本自动生成'
+        elif is_stale_rebuy:
+            action, label = 'rebuilt_rebuy', '重新买入·按新成本重算'
+        elif is_auto:
+            prior_cost = prior.get('cost_basis', prior.get('entry_price'))
+            same_cost = (isinstance(prior_cost, (int, float))
+                         and abs(float(prior_cost) - levels['cost']) < 1e-8)
+            same_levels = (
+                isinstance(prior.get('stop_loss'), (int, float))
+                and isinstance(prior.get('take_profit_1'), (int, float))
+                and isinstance(prior.get('take_profit_2'), (int, float))
+                and abs(float(prior['stop_loss']) - levels['stop_loss']) < 1e-8
+                and abs(float(prior['take_profit_1']) - levels['take_profit_1']) < 1e-8
+                and abs(float(prior['take_profit_2']) - levels['take_profit_2']) < 1e-8
+            )
+            if same_cost and (same_levels or prior.get('breakeven_stop_raised') is True):
+                action, label = 'unchanged', '沿用成本计划'
+            else:
+                action, label = 'updated', '成本变动·已重算'
+        else:
+            action, label = 'preserved_manual', '保留手工计划'
+        cost_levels[code] = {
+            **levels,
+            'name': pos['name'],
+            'action': action,
+            'action_label': (label if apply_plans or action in ('preserved_manual', 'unchanged') else '仅参考预览'),
+        }
+        if apply_plans and action in ('created', 'rebuilt_rebuy', 'updated'):
+            new_plan = build_cost_auto_plan(cfg, pos, synced_asof=stamp.isoformat(), prior_plan=prior)
+            if new_plan:
+                next_plans[code] = new_plan
+                plan_changes.append({
+                    'code': code,
+                    'name': pos['name'],
+                    'action': action,
+                    'label': label,
+                    'cost': levels['cost'],
+                    'stop_loss': new_plan['stop_loss'],
+                    'take_profit_1': new_plan['take_profit_1'],
+                    'take_profit_2': new_plan['take_profit_2'],
+                })
+    if apply_plans:
+        for code in sorted(set(existing) - set(positions)):
+            prior = next_plans.get(code)
+            if isinstance(prior, dict) and prior.get('auto_cost_plan') is True:
+                next_plans.pop(code, None)
+                plan_changes.append({
+                    'code': code,
+                    'name': existing[code].get('name', code),
+                    'action': 'removed_auto',
+                    'label': '已清仓·移除成本计划',
+                })
+    return cost_levels, next_plans, plan_changes
+
+
 def _position_changes(existing, updated):
     fields = ('quantity', 'cost', 'name', 'type')
     changes = []
@@ -183,10 +267,14 @@ def prepare_snapshot(cfg, body, *, now=None, previous_snapshot=None):
     snapshot['positions'].sort(key=lambda row: row['code'])
 
     changes = _position_changes(existing, positions)
+    apply_cost_plans = _auto_cost_plans_enabled(cfg, body)
+    cost_levels, next_plans, cost_plan_changes = _sync_cost_plans(
+        cfg, existing, positions, stamp=stamp, apply_plans=apply_cost_plans
+    )
     fingerprint = digest(snapshot)
     adoption = cfg.get('broker_snapshot_adoption') or {}
     same_account = not changes and cfg['cash'] == float(available) and cfg.get('frozen_cash', 0) == float(frozen)
-    repeated = fingerprint == adoption.get('digest') and same_account
+    repeated = fingerprint == adoption.get('digest') and same_account and not cost_plan_changes
     prior = adopted_broker_snapshot(cfg)
     if prior.get('asof') == snapshot['asof'] and (
             not same_account or snapshot['available_cash'] != prior['available_cash']
@@ -195,14 +283,20 @@ def prepare_snapshot(cfg, body, *, now=None, previous_snapshot=None):
         raise ValueError('这个券商时间已同步持仓与现金。调整台账请使用更新的券商页面')
     balances = {'cash_before': cfg['cash'], 'cash_after': float(available),
                 'frozen_before': cfg.get('frozen_cash', 0), 'frozen_after': float(frozen)}
-    preview = dict(snapshot=snapshot, changes=changes, duplicate=repeated, **balances)
+    preview = dict(snapshot=snapshot, changes=changes, duplicate=repeated,
+                   cost_levels=cost_levels, cost_plan_changes=cost_plan_changes,
+                   auto_cost_plans_enabled=apply_cost_plans, **balances)
     updated = deepcopy(cfg)
     if not repeated:
         updated.update(cash=float(available), frozen_cash=float(frozen), positions=list(positions.values()),
                        broker_snapshot_adoption={'snapshot': snapshot, 'digest': fingerprint, 'adopted_at': now.isoformat()})
-        updated.setdefault('broker_snapshot_history', []).append(
-            {'adopted_at': now.isoformat(), 'snapshot_asof': stamp.isoformat(), 'digest': fingerprint,
-             'changes': changes, **balances})
+        if cost_plan_changes:
+            updated['trade_plans'] = next_plans
+        history_entry = {'adopted_at': now.isoformat(), 'snapshot_asof': stamp.isoformat(), 'digest': fingerprint,
+                         'changes': changes, **balances}
+        if cost_plan_changes:
+            history_entry['cost_plan_changes'] = cost_plan_changes
+        updated.setdefault('broker_snapshot_history', []).append(history_entry)
     return updated, preview
 
 
@@ -257,12 +351,22 @@ def register_broker_reconciliation(app, *, output, config, save_config, trade_si
                 if not hmac.compare_digest(body['token'].encode(), signed.encode()):
                     return jsonify(error='本地台账或预览数据发生变化，请重新预览。'), 409
                 save_config(updated)
-            return jsonify(ok=True, message=message)
+            reply = message(result) if callable(message) else message
+            return jsonify(ok=True, message=reply)
 
         app.add_url_rule(f'/api/{name}/preview', f'{name}_preview', preview, methods=['POST'])
         app.add_url_rule(f'/api/{name}/confirm', f'{name}_confirm', confirm, methods=['POST'])
 
-    register('broker-snapshot', prepare_snapshot, lambda result: not result['duplicate'],
-             '已同步券商持仓与现金。实际成交可在历史成交中归档。', '这份券商截图已同步。')
+    register(
+        'broker-snapshot',
+        prepare_snapshot,
+        lambda result: not result['duplicate'],
+        lambda result: (
+            '已同步券商持仓与现金，并按买入成本自动更新止损/止盈位置；可返回主页「当前持仓行动」查看。'
+            if result.get('cost_plan_changes')
+            else '已同步券商持仓与现金。实际成交可在历史成交中归档。'
+        ),
+        '这份券商截图已同步。',
+    )
     register('trade-archive', prepare_archive, lambda result: bool(result['events']),
              '实际成交已归档，当前持仓和现金保持原账。', '这些成交已记录。')

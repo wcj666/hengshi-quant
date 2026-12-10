@@ -133,6 +133,89 @@ class BrokerReconciliationTests(TestCase):
             view = client.get('/api/trade-reconcile').json
             self.assertEqual((len(view['archived_trades']), view['trades'], view['flows']), (1, [], []))
 
+    def test_snapshot_auto_cost_plans_creates_updates_preserves_manual_and_rebuilds_rebuy(self):
+        cfg = deepcopy(START)
+        cfg['risk_settings'] = {'stop_stock': 5.0, 'stop_etf': 4.0, 'stop_convertible': 10.0, 'tp1_pct': 10.0, 'tp2_pct': 15.0}
+        cfg['strategy_v1'] = {'enabled': True, 'exit_mode': 'price_first'}
+        # Stale stop_only plan left over from a previously closed position (not in START['positions'])
+        cfg['trade_plans']['002080'] = {
+            'stop_loss': 35.6, 'initial_stop_loss': 35.6, 'stop_only': True,
+            'legacy_exit_only': True, 'setup_verified': False, 'strategy_version': '1.0',
+        }
+        data = {
+            'asof': ACCOUNT_AT, 'available_cash': '800', 'frozen_cash': 100, 'withdrawable_cash': 260,
+            'total_assets': 5700, 'total_market_value': 4800, 'complete': True, 'auto_cost_plans': True,
+            'holdings_table': (
+                '代码\t名称\t类型\t持仓\t可卖\t成本\t现价\t市值\n'
+                '600000\t\t股票\t100\t0\t10.5\t11\t1,100.00\n'
+                '588170\t\t\t200\t\t1.40\t1.50\t300.00\n'
+                '002080\t中材科技\t股票\t100\t0\t34.00\t34.00\t3,400.00'
+            ),
+        }
+        updated, preview = prepare_snapshot(cfg, data, now=NOW)
+        self.assertTrue(preview['auto_cost_plans_enabled'])
+        # Manual plan on existing holding 600000 is preserved untouched
+        self.assertEqual(updated['trade_plans']['600000'], START['trade_plans']['600000'])
+        self.assertEqual(preview['cost_levels']['600000']['action'], 'preserved_manual')
+        # Newly added ETF 588170 gets tick-aligned 0.001 auto cost plan (-4% / +10% / +15%)
+        etf_plan = updated['trade_plans']['588170']
+        self.assertTrue(etf_plan['auto_cost_plan'])
+        self.assertFalse(etf_plan['setup_verified'])
+        self.assertTrue(etf_plan['legacy_exit_only'])
+        self.assertEqual((etf_plan['entry_price'], etf_plan['stop_loss'], etf_plan['take_profit_1'], etf_plan['take_profit_2']),
+                         (1.4, 1.344, 1.54, 1.61))
+        # Re-bought stock 002080 replaces stale 35.6 stop_only plan with new cost-based stop/TP
+        rebuy_plan = updated['trade_plans']['002080']
+        self.assertTrue(rebuy_plan['auto_cost_plan'])
+        self.assertEqual(preview['cost_levels']['002080']['action'], 'rebuilt_rebuy')
+        self.assertEqual((rebuy_plan['entry_price'], rebuy_plan['stop_loss'], rebuy_plan['take_profit_1'], rebuy_plan['take_profit_2']),
+                         (34.0, 32.3, 37.4, 39.1))
+        # Idempotent on repeat
+        again, repeated = prepare_snapshot(updated, data, now=NOW)
+        self.assertTrue(repeated['duplicate'])
+        self.assertEqual(repeated['cost_plan_changes'], [])
+        self.assertEqual(again, updated)
+
+        # Next sync via config preference (without explicit body flag): cost changes on 002080 & 588170 is sold out
+        updated['broker_sync_preferences'] = {'auto_cost_plans': True}
+        later = datetime.fromisoformat('2024-06-18T15:00:00+08:00')
+        data2 = {
+            'asof': '2024-06-18T14:55:00', 'available_cash': '1100', 'frozen_cash': 100, 'withdrawable_cash': 260,
+            'total_assets': 8500, 'total_market_value': 7300, 'complete': True,
+            'holdings_table': (
+                '代码\t名称\t类型\t持仓\t可卖\t成本\t现价\t市值\n'
+                '600000\t\t股票\t100\t100\t10.5\t11\t1,100.00\n'
+                '002080\t中材科技\t股票\t200\t100\t31.00\t31.00\t6,200.00'
+            ),
+        }
+        updated2, preview2 = prepare_snapshot(updated, data2, now=later)
+        self.assertNotIn('588170', updated2['trade_plans'])
+        self.assertEqual(preview2['cost_levels']['002080']['action'], 'updated')
+        self.assertEqual(updated2['trade_plans']['002080']['stop_loss'], 29.45)
+        self.assertEqual(updated2['trade_plans']['002080']['take_profit_1'], 34.1)
+        self.assertEqual(updated2['trade_plans']['002080']['take_profit_2'], 35.65)
+
+        # Confirm route + manual override of auto_cost_plan via PUT /api/trade-plan
+        with TemporaryDirectory() as folder:
+            config_file = Path(folder) / 'config.json'
+            config_file.write_text(json.dumps(cfg))
+            client = create_app(Path(folder)).test_client()
+            headers = {'X-CSRF-Token': CSRF}
+            prev = client.post('/api/broker-snapshot/preview', json=data, headers=headers)
+            self.assertEqual(prev.status_code, 200, prev.json)
+            conf = client.post('/api/broker-snapshot/confirm', json={'token': prev.json['token'], 'data': data}, headers=headers)
+            self.assertEqual(conf.status_code, 200, conf.json)
+            self.assertIn('按买入成本自动更新止损/止盈位置', conf.json['message'])
+            # User can manually override auto_cost_plan in PUT /api/trade-plan
+            manual = client.put('/api/trade-plan', headers=headers, json={
+                'code': '002080', 'entry_price': 34.0, 'stop_loss': 31.8, 'take_profit_1': 38.0,
+                'take_profit_2': 40.0, 'legacy_exit_only': True, 'sector': '玻璃玻纤',
+            })
+            self.assertEqual(manual.status_code, 200, manual.json)
+            saved = json.loads(config_file.read_text())
+            self.assertNotIn('auto_cost_plan', saved['trade_plans']['002080'])
+            self.assertEqual(saved['trade_plans']['002080']['stop_loss'], 31.8)
+
 
 if __name__ == '__main__':
     main()

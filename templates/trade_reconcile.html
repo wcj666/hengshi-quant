@@ -8,7 +8,7 @@
   <link rel="icon" href="/static/hengshi-logo.svg">
   <link rel="stylesheet" href="/static/v1_backtest.css">
   <link rel="stylesheet" href="/static/trade_reconcile.css">
-  <script src="/static/trade_reconcile.js?v=3" defer></script>
+  <script src="/static/trade_reconcile.js?v=4" defer></script>
   {% include '_live_reminder_assets.html' %}
 </head>
 <body>
@@ -94,6 +94,7 @@
           <p id="holdings-help" class="subtle">表头至少包含代码、持仓、成本、现价和市值。新证券填写名称与类型（股票、ETF 或可转债）。券商未显示可卖量时留空。</p>
         </div>
         <label><input name="empty_positions" type="checkbox">券商当前确认为零持仓</label>
+        <label><input name="auto_cost_plans" type="checkbox" checked>同步时按买入成本自动测算并更新止损/止盈位置（未手工锁定的持仓立即生效，不覆盖已有手工固定计划；清仓后重新买入自动按新成本重算）。</label>
         <label><input name="snapshot_complete" type="checkbox" required>确认全部现有持仓、截图时间及现金已逐项核对。清单外的证券会从本地持仓移除。</label>
       </fieldset>
     </section>

@@ -163,7 +163,7 @@ def snapshot_selected_tencent(cfg, *, include_watch=True, deadline_seconds=7.5):
         return {}, errors + [f'腾讯批量行情失败：{type(exc).__name__}: {exc}']
 
 
-def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None):
+def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None, include_order_book=False):
     """Fetch Shanghai and Shenzhen A-share quote batches for scan fallback.
 
     Tencent does not publish industry labels or a reliable volume-ratio field
@@ -215,11 +215,17 @@ def tencent_full_snapshot(*, deadline_seconds=45.0, expected_day=None):
                         if len(pieces)>=3:amount=_price(pieces[2])
                     market_cap=_price(fields[72]) if len(fields)>72 else None
                     turnover=_price(fields[38]) if len(fields)>38 else None
-                    rows.append({'code':fields[2],'name':fields[1],'price':current,
+                    row={'code':fields[2],'name':fields[1],'price':current,
                         'pct':round((current/previous-1)*100,4),'amount':amount,
                         'turnover':0.0 if fields[38] in ('0','0.00') else turnover,
                         'volume_ratio':None,'market_cap':market_cap,
-                        'source_timestamp':stamp.isoformat()})
+                        'source_timestamp':stamp.isoformat()}
+                    if include_order_book:
+                        # Keep Tencent's size unit here. The watchlist only needs
+                        # evidence that a sell order exists at the best ask.
+                        row.update(ask_price=_price(fields[19]), ask_size=_price(fields[20]),
+                                   upper_limit=_price(fields[47]) if len(fields)>47 else None)
+                    rows.append(row)
             except Exception as exc:errors.append(f'腾讯批次失败：{type(exc).__name__}: {exc}')
     finally:
         pool.shutdown(wait=False,cancel_futures=True)

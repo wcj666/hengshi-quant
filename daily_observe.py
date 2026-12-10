@@ -7,7 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
-def select_research(verified_rows, cfg, *, expected_day):
+def select_research(verified_rows, cfg, *, expected_day, limit=5, trend_only=False):
     """Rank completed stock bars for observation, independently of V1 entry eligibility."""
     if not expected_day:
         return []
@@ -38,7 +38,7 @@ def select_research(verified_rows, cfg, *, expected_day):
                 continue
             trend = evidence.get('research_uptrend', '趋势' in checks)
             breakout = evidence.get('research_breakout', '信号日重新转强' in checks)
-            if not (trend or breakout):
+            if not (trend or breakout) or (trend_only and not trend):
                 continue
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
@@ -62,7 +62,7 @@ def select_research(verified_rows, cfg, *, expected_day):
                      'total_score': score, 'reasons': reasons,
                      'research_only': True, 'can_buy_now': False})
     rows.sort(key=lambda row: (-row['total_score'], -row['amount20'], row['code']))
-    shortlist = rows[:5]
+    shortlist = rows[:limit]
     for rank, row in enumerate(shortlist, 1):
         row['rank'] = rank
     return shortlist

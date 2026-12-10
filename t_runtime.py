@@ -8,6 +8,7 @@ import threading
 import strategy_runtime as storage
 from strategy_defaults import T_DEFAULTS
 from quote_health import parse_provider_time
+from sell_execution import unsynced_cycle_codes
 from t_costs import money, nonnegative, summarize_cycle_costs
 from t_engine import T_CUTOFF, _settings as signal_settings
 
@@ -74,27 +75,49 @@ def ledger(output,cfg,now=None):
             data['availability'][code] = {'date': str(checked_at.astimezone(CST).date()),
                 'available_quantity': available, 'base_quantity': p['quantity'],
                 'confirmed_at': checked_at.isoformat(), 'name': p['name'], 'source': 'broker_balance'}
-    # Evidence changes must invalidate previously computed T observations even
-    # when quantities/cost/cash happen to be unchanged.
-    data['revision']=hashlib.sha256(json.dumps([data.get('revision'),data['availability']],
-        sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    inventory_blockers = dict.fromkeys(
+        unsynced_cycle_codes(data['cycles'], cfg.get('positions', []), now.date()),
+        '做 T 实际成交尚未同步持仓，券商可卖数量待重新核对',
+    )
+    inventory_since = {}
     for cycle in data['cycles']:
         code=cycle['code'];p=positions.get(code,{})
         expected=int(cycle['base_quantity'])-int(cycle['quantity'])+int(cycle.get('buyback_quantity',0))
         cycle['expected_quantity']=expected
         cycle['ledger_sync_required']=int(p.get('quantity',0))!=expected
         cycle['expired']=cycle['date']!=str(now.date())
+        if not cycle['expired']:
+            # Use broker fill time when linked. An isolated manual fill is known
+            # no later than its recording time, so request newer inventory.
+            stamps = [parse_provider_time(cycle.get('sold_at') or cycle.get('recorded_at'))]
+            stamps.extend(parse_provider_time(fill.get('filled_at') or fill.get('at'))
+                          for fill in cycle.get('fills') or ())
+            latest = max((stamp for stamp in stamps if stamp is not None), default=None)
+            if latest is not None:
+                inventory_since[code] = latest.isoformat()
         paired=int(cycle.get('buyback_quantity',0))
         cycle['unbought_quantity']=int(cycle['quantity'])-paired
         cycle.update(summarize_cycle_costs(cycle))
         from t_engine import closeout_summary
         cycle['closeout'] = closeout_summary(cycle, data.get('fee_model'), fee_samples(cfg, data))
+    for code, inventory in list(data['availability'].items()):
+        since = parse_provider_time(inventory_since.get(code))
+        confirmed = parse_provider_time(inventory.get('confirmed_at'))
+        if code in inventory_blockers or (since and (not confirmed or confirmed < since)):
+            del data['availability'][code]
+    data['sell_inventory_blockers'] = inventory_blockers
+    data['sell_inventory_since'] = inventory_since
+    # Evidence changes must invalidate previously computed T observations even
+    # when quantities/cost/cash happen to be unchanged.
+    data['revision']=hashlib.sha256(json.dumps([data.get('revision'), data['availability'], inventory_blockers],
+        sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     return data
 
 
 def _save(output,data):
     data['revision']=secrets.token_hex(12)
-    storage.write(Path(output)/'t_ledger.json',data)
+    storage.write(Path(output)/'t_ledger.json', {key: value for key, value in data.items()
+                  if key not in ('sell_inventory_blockers', 'sell_inventory_since')})
 
 
 def save_fee_model(output, cfg, body):
@@ -204,6 +227,8 @@ def confirm_available(output,cfg,body,now=None):
     if available!=int(available):raise ValueError('可卖数量需为整数，以券商今日显示为准')
     with storage.locked(output):
         data=ledger(output,cfg,now)
+        if blocker := data['sell_inventory_blockers'].get(code):
+            raise ValueError(blocker)
         if any(x['code']==code and x['date']==str(now.date()) and x['status']=='open' for x in data['cycles']):
             raise ValueError('本轮T尚未结束，保留原底仓基准；请先核对持仓与成交日志')
         row={'date':str(now.date()),'available_quantity':int(available),'base_quantity':int(p['quantity']),

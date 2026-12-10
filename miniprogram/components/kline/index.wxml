@@ -1,0 +1,21 @@
+<view class="kl">
+  <view class="kl-head">
+    <text class="kl-title">{{title}}</text>
+    <view class="kl-ma">
+      <text wx:for="{{maItems}}" wx:key="k" style="color: {{item.color}}">{{item.k}} {{item.v}}</text>
+    </view>
+  </view>
+  <view class="kl-info">
+    <block wx:if="{{info}}">
+      <text>{{info.d}}</text>
+      <text>开 {{info.o}}</text>
+      <text>高 {{info.h}}</text>
+      <text>低 {{info.l}}</text>
+      <text class="{{info.cls}}">收 {{info.c}} {{info.pct}}</text>
+    </block>
+    <text wx:else class="kl-hint">按住图表左右滑动查看单日数据</text>
+  </view>
+  <canvas type="2d" id="k" class="kl-canvas" style="height: {{height}}rpx"
+    disable-scroll="{{true}}"
+    bindtouchstart="onTouch" bindtouchmove="onTouch" bindtouchend="onTouchEnd" bindtouchcancel="onTouchEnd"></canvas>
+</view>

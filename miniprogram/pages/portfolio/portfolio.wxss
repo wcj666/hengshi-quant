@@ -1,0 +1,37 @@
+.top-bar { margin-bottom: 18rpx; }
+.quick-entries { margin-bottom: 20rpx; }
+.q-card {
+  background: var(--card);
+  border: 1rpx solid var(--line);
+  border-radius: 18rpx;
+  padding: 20rpx 22rpx;
+  border-left: 6rpx solid var(--line);
+}
+.q-gold { border-left-color: var(--gold); background: linear-gradient(90deg, rgba(245, 184, 61, 0.08), var(--card) 55%); }
+.q-blue { border-left-color: #38bdf8; background: linear-gradient(90deg, rgba(56, 189, 248, 0.08), var(--card) 55%); }
+.q-title { font-size: 28rpx; font-weight: 700; color: var(--text); }
+.q-sub { font-size: 22rpx; color: var(--sub); margin-top: 8rpx; }
+.q-badge {
+  font-size: 20rpx;
+  font-weight: 700;
+  color: #fff;
+  background: var(--up);
+  padding: 2rpx 10rpx;
+  border-radius: 999rpx;
+}
+.pill-badge { font-size: 22rpx; color: var(--blue); background: rgba(76, 141, 255, 0.14); border: 1rpx solid rgba(76, 141, 255, 0.3); padding: 8rpx 18rpx; border-radius: 999rpx; }
+.pill-btn { font-size: 24rpx; color: var(--text); background: var(--card); border: 1rpx solid var(--line); padding: 8rpx 22rpx; border-radius: 999rpx; }
+.setup { text-align: center; padding: 50rpx 30rpx; }
+.ml10 { margin-left: 10rpx; }
+.ml12 { margin-left: 12rpx; }
+.mt4 { margin-top: 4rpx; }
+.mt12 { margin-top: 12rpx; }
+.right-col { text-align: right; }
+.mv { font-size: 38rpx; }
+.pos-card { border-left: 6rpx solid var(--blue); }
+.pos-card.breach { border-left-color: var(--up); }
+.pos-card .tag { margin-top: 0; }
+.pos-name { font-size: 32rpx; }
+.pos-price { font-size: 32rpx; }
+.pos-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12rpx 24rpx; background: var(--card-2); border-radius: 14rpx; padding: 18rpx 20rpx; }
+.pos-foot { border-top: 1rpx solid var(--line); padding-top: 14rpx; }

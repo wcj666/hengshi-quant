@@ -1,0 +1,58 @@
+{
+  "pages": [
+    "pages/market/market",
+    "pages/picks/picks",
+    "pages/picks/archive",
+    "pages/stock/stock",
+    "pages/portfolio/portfolio",
+    "pages/detail/detail",
+    "pages/events/events",
+    "pages/rules/rules",
+    "pages/maxims/maxims",
+    "pages/settings/settings"
+  ],
+  "window": {
+    "navigationBarBackgroundColor": "#0b0f17",
+    "navigationBarTextStyle": "white",
+    "navigationBarTitleText": "衡势发财",
+    "backgroundColor": "#0b0f17",
+    "backgroundTextStyle": "light",
+    "backgroundColorTop": "#0b0f17",
+    "backgroundColorBottom": "#0b0f17"
+  },
+  "tabBar": {
+    "color": "#7d8699",
+    "selectedColor": "#4c8dff",
+    "backgroundColor": "#10151f",
+    "borderStyle": "black",
+    "list": [
+      {
+        "pagePath": "pages/market/market",
+        "text": "大盘",
+        "iconPath": "assets/tab-market.png",
+        "selectedIconPath": "assets/tab-market-on.png"
+      },
+      {
+        "pagePath": "pages/picks/picks",
+        "text": "推荐股",
+        "iconPath": "assets/tab-picks.png",
+        "selectedIconPath": "assets/tab-picks-on.png"
+      },
+      {
+        "pagePath": "pages/stock/stock",
+        "text": "诊股",
+        "iconPath": "assets/tab-stock.png",
+        "selectedIconPath": "assets/tab-stock-on.png"
+      },
+      {
+        "pagePath": "pages/portfolio/portfolio",
+        "text": "持仓",
+        "iconPath": "assets/tab-portfolio.png",
+        "selectedIconPath": "assets/tab-portfolio-on.png"
+      }
+    ]
+  },
+  "style": "v2",
+  "lazyCodeLoading": "requiredComponents",
+  "sitemapLocation": "sitemap.json"
+}

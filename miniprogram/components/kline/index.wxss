@@ -1,0 +1,9 @@
+.kl { width: 100%; }
+.kl-head { display: flex; align-items: center; justify-content: space-between; }
+.kl-title { font-size: 28rpx; font-weight: 600; color: #e8ebf2; }
+.kl-ma text { font-size: 20rpx; margin-left: 14rpx; }
+.kl-info { display: flex; justify-content: space-between; font-size: 20rpx; color: #8b94a7; margin: 10rpx 0 8rpx; min-height: 30rpx; }
+.kl-hint { color: #5d6578; }
+.kl-canvas { width: 100%; display: block; }
+.up { color: #f2495c; }
+.down { color: #1fbf75; }

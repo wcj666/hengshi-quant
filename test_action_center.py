@@ -150,4 +150,63 @@ class ActionTests(unittest.TestCase):
    self.assertEqual(client.get('/api/t-performance').status_code,200)
    self.assertEqual(client.post('/api/action-feedback/'+'a'*20,json={'action':'filled'},headers={'X-CSRF-Token':CSRF}).status_code,400)
 
+ def test_cost_based_stop_and_take_profit_in_action_center_and_apply_route(self):
+  self.cfg['risk_settings']={'stop_stock':5.0,'stop_etf':4.0,'stop_convertible':10.0,'tp1_pct':10.0,'tp2_pct':15.0}
+  self.cfg['positions']=[
+   {'code':'600410','type':'stock','name':'华胜天成','quantity':200,'cost':27.388,'baseline_price':27.5},
+   {'code':'002080','type':'stock','name':'中材科技','quantity':100,'cost':34.0,'baseline_price':34.0},
+  ]
+  self.cfg['trade_plans']={
+   '002080':{'entry_price':34.0,'stop_loss':32.3,'take_profit_1':37.4,'take_profit_2':39.1,
+             'initial_stop_loss':32.3,'auto_cost_plan':True,'stop_pct':5.0,'tp1_pct':10.0,'tp2_pct':15.0,
+             'legacy_exit_only':True,'setup_verified':False,'strategy_version':'1.0'},
+  }
+  self.state['trade_signals']=[]
+  self.state['quotes']=[
+   {'code':'600410','price':27.5,'source_timestamp':self.now.isoformat(),'limit_status_verified':True},
+   {'code':'002080','price':34.68,'source_timestamp':self.now.isoformat(),'limit_status_verified':True},
+  ]
+  data=self.run_action()
+  cards={c['code']:c for c in data['cards']}
+  # Unplanned holding 600410 still displays cost-calculated stop/TP1/TP2 as preview in action center
+  c1=cards['600410']
+  self.assertEqual(c1['plan_source'],'cost_preview')
+  self.assertEqual(c1['cost'],27.388)
+  self.assertEqual((c1['cost_levels']['stop_loss'],c1['cost_levels']['take_profit_1'],c1['cost_levels']['take_profit_2']),
+                   (26.02,30.13,31.5))
+  t1={row['label']:row for row in c1['thresholds']}
+  self.assertEqual(t1['成本参考止损']['price'],26.02)
+  self.assertEqual(t1['成本参考一盈']['price'],30.13)
+  self.assertEqual(t1['成本参考二盈']['price'],31.5)
+  self.assertTrue(t1['成本参考止损']['unconfirmed'])
+  # Auto-synced holding 002080 displays canonical thresholds tagged with auto_cost
+  c2=cards['002080']
+  self.assertEqual(c2['plan_source'],'auto_cost')
+  self.assertEqual(c2['cost_pnl_pct'],2.0)
+  t2={row['label']:row for row in c2['thresholds']}
+  self.assertEqual((t2['固定止损']['price'],t2['第一止盈']['price'],t2['第二止盈']['price']),(32.3,37.4,39.1))
+  self.assertTrue(t2['固定止损']['auto_cost'])
+  # Safety distance table exposes cost + stop + TP1 + TP2 even during off-session
+  off_session=build_actions(self.cfg,{**self.state,'market_session':False},self.book,now=self.now)
+  sd={row['code']:row for row in off_session['safety_distances']}
+  self.assertEqual((sd['600410']['cost'],sd['600410']['stop_loss'],sd['600410']['take_profit_1'],sd['600410']['take_profit_2']),
+                   (27.388,26.02,30.13,31.5))
+  self.assertEqual((sd['002080']['stop_loss'],sd['002080']['take_profit_2']),(32.3,39.1))
+  # One-click apply-cost-plan route locks cost plan and protects full manual plans
+  with TemporaryDirectory() as t:
+   root=Path(t);(root/'config.json').write_text(json.dumps(self.cfg));client=create_app(root).test_client()
+   self.assertEqual(client.post('/api/trade-plan/600410/apply-cost-plan').status_code,403)
+   r=client.post('/api/trade-plan/600410/apply-cost-plan',headers={'X-CSRF-Token':CSRF},json={})
+   self.assertEqual(r.status_code,200,r.json)
+   saved=json.loads((root/'config.json').read_text())
+   self.assertTrue(saved['trade_plans']['600410']['auto_cost_plan'])
+   self.assertEqual(saved['trade_plans']['600410']['stop_loss'],26.02)
+   # Full manual plan cannot be overwritten without explicit overwrite_manual=True
+   saved['trade_plans']['600410']={'entry_price':27.0,'stop_loss':25.0,'take_profit_1':31.0,'take_profit_2':33.0,'legacy_exit_only':True}
+   (root/'config.json').write_text(json.dumps(saved))
+   blocked=client.post('/api/trade-plan/600410/apply-cost-plan',headers={'X-CSRF-Token':CSRF},json={})
+   self.assertEqual(blocked.status_code,400)
+   forced=client.post('/api/trade-plan/600410/apply-cost-plan',headers={'X-CSRF-Token':CSRF},json={'overwrite_manual':True})
+   self.assertEqual(forced.status_code,200,forced.json)
+
 if __name__=='__main__':unittest.main()

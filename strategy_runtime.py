@@ -12,7 +12,12 @@ import math
 import os
 import secrets
 import threading
-from strategy_defaults import MAX_CONFIGURED_EXPOSURE_PCT, T_V2_RECOMMENDED, V1_DEFAULTS, V2_RECOMMENDED, v2_setup_kwargs
+from portfolio_risk_overlay import resolve_dynamic_limits
+from sell_execution import unsynced_cycle_codes
+from strategy_defaults import (
+    MAX_CONFIGURED_EXPOSURE_PCT, T_V2_RECOMMENDED, V1_DEFAULTS, V2_RECOMMENDED,
+    default_risk_percentages, v2_setup_kwargs,
+)
 from strategy_v1 import enabled, strategy_prefs
 
 CST=ZoneInfo('Asia/Shanghai')
@@ -113,12 +118,13 @@ def v2_settings_view(cfg):
     from replay_parameters import strategy_rules
     rules = strategy_rules(cfg)
     t_raw = cfg.get('t_settings') if isinstance(cfg.get('t_settings'), dict) else {}
+    percentages = {
+        key: value if (value := rules[key]) is not None else default
+        for key, default in default_risk_percentages(rules['loss_budget_pct']).items()
+    }
     return {
         'sizing_mode': rules['sizing_mode'],
-        'per_trade_risk_pct': rules['per_trade_risk_pct'] if rules['per_trade_risk_pct'] is not None else 0.5,
-        'loss_budget_pct': rules['loss_budget_pct'] if rules['loss_budget_pct'] is not None else 4.0,
-        'pause_drawdown_pct': rules['pause_drawdown_pct'] if rules['pause_drawdown_pct'] is not None else 2.0,
-        'reduce_drawdown_pct': rules['reduce_drawdown_pct'] if rules['reduce_drawdown_pct'] is not None else 3.2,
+        **percentages,
         'max_per_trade_risk_yuan': rules['max_per_trade_risk_yuan'],
         'vol_target_pct': rules['vol_target_pct'],
         'min_close_position': rules['min_close_position'],
@@ -154,7 +160,7 @@ def validate_v2_settings(body):
     trailing_mode = body.get('trailing_mode', 'fixed')
     if trailing_mode not in ('fixed', 'atr', 'ma10', 'ema10', 'ema20'):
         raise ValueError('跟踪止盈模式无效')
-    corr_action = body.get('correlation_action', 'halve')
+    corr_action = body.get('correlation_action', V2_RECOMMENDED['correlation_action'])
     if corr_action not in ('halve', 'block', 'warn'):
         raise ValueError('高相关处理方式须为 halve、block 或 warn')
 
@@ -172,10 +178,11 @@ def validate_v2_settings(body):
     pause_pct = opt_num('pause_drawdown_pct', 0.25, 10.0, '暂停新增回撤占比')
     reduce_pct = opt_num('reduce_drawdown_pct', 0.25, 10.0, '减风险复核回撤占比')
     if sizing_mode == 'percent':
-        risk_pct = 0.5 if risk_pct is None else risk_pct
-        budget_pct = 4.0 if budget_pct is None else budget_pct
-        pause_pct = round(budget_pct * 0.5, 4) if pause_pct is None else pause_pct
-        reduce_pct = round(budget_pct * 0.8, 4) if reduce_pct is None else reduce_pct
+        defaults = default_risk_percentages(budget_pct)
+        risk_pct = defaults['per_trade_risk_pct'] if risk_pct is None else risk_pct
+        budget_pct = defaults['loss_budget_pct']
+        pause_pct = defaults['pause_drawdown_pct'] if pause_pct is None else pause_pct
+        reduce_pct = defaults['reduce_drawdown_pct'] if reduce_pct is None else reduce_pct
         if not pause_pct <= reduce_pct <= budget_pct:
             raise ValueError('暂停线 ≤ 减风险线 ≤ 总回撤预算占比')
     v1_patch = {
@@ -188,7 +195,8 @@ def validate_v2_settings(body):
         'vol_target_pct': opt_num('vol_target_pct', 5.0, 40.0, '市场年化波动率目标（5%~40%）'),
         'min_close_position': opt_num('min_close_position', 0.0, 1.0, '强收盘位置门槛（0~1）'),
         'breakeven_r': opt_num('breakeven_r', 0.5, 5.0, '浮盈保本倍数（0.5~5R）'),
-        'max_pair_correlation': opt_num('max_pair_correlation', 0.5, 0.95, '最大两两相关系数（0.5~0.95）') or 0.75,
+        'max_pair_correlation': (opt_num('max_pair_correlation', 0.5, 0.95, '最大两两相关系数（0.5~0.95）')
+                                 or V2_RECOMMENDED['max_pair_correlation']),
         'correlation_action': corr_action,
         'pullback_mode': pullback_mode,
         'trailing_mode': trailing_mode,
@@ -224,6 +232,43 @@ def latest_completed_day(output, now=None):
                  if day < today or (day == today and include_today)), None)
 
 
+def entry_correlations(output, cfg, now):
+    """Use verified local daily caches for plans that can be considered today."""
+    from portfolio_risk_overlay import correlation_check
+    from strategy_setup import completed_history
+
+    held = {str(row['code']).zfill(6) for row in cfg.get('positions', []) if int(row.get('quantity', 0)) > 0}
+    today = now.date().isoformat()
+    candidates = {
+        str(code).zfill(6) for code, plan in (cfg.get('trade_plans') or {}).items()
+        if (plan.get('setup_verified') is True and not plan.get('legacy_exit_only')
+            and plan.get('valid_on') == today)
+    } - held
+    expected = latest_completed_day(output, now)
+    if not held or not candidates or expected is None:
+        return {}
+
+    def recent(code):
+        saved = evidence(output, code)
+        rows = saved.get('history') or []
+        frame, error = completed_history(rows[-61:], now)
+        return frame if not error and not frame.empty and frame.date.iloc[-1].isoformat() == expected else None
+
+    raw = cfg['strategy_v1']
+    threshold = raw.get('max_pair_correlation', V2_RECOMMENDED['max_pair_correlation'])
+    try:
+        threshold = number(threshold, 0.5, 0.95)
+    except ValueError:
+        threshold = V2_RECOMMENDED['max_pair_correlation']
+    holdings = {code: recent(code) for code in sorted(held)}
+    result = {}
+    for code in sorted(candidates):
+        report = correlation_check(recent(code), holdings, max_pair_corr=threshold)
+        report.update(asof=expected, missing_codes=sorted(held - report['pairs'].keys()))
+        result[code] = report
+    return result
+
+
 def _account_view(output,cfg,account,now):
     account=dict(account)
     account['example_unconfirmed'] = cfg.get('account_profile') == 'example' and not account.get('initialized')
@@ -234,6 +279,9 @@ def _account_view(output,cfg,account,now):
     today_str=str(now.date())
     t_book=read(Path(output)/'t_ledger.json',{})
     t_cycles=t_book.get('cycles',[]) if isinstance(t_book,dict) else []
+    pending_t = unsynced_cycle_codes(t_cycles, cfg.get('positions', []), today_str)
+    if pending_t:
+        account.update(verified=False, needs_reconcile=True, unsynced_t_codes=sorted(pending_t))
     t_buyback_ids={str(leg.get('broker_fill_id')) for c in t_cycles if isinstance(c,dict)
                    for leg in (c.get('fills') or []) if isinstance(leg,dict) and leg.get('broker_fill_id')}
     t_buyback_keys=set()
@@ -275,6 +323,8 @@ def _account_view(output,cfg,account,now):
                             if isinstance(r,dict) and isinstance(r.get('net_pnl'),(int,float))
                             and not isinstance(r.get('net_pnl'),bool) and math.isfinite(float(r['net_pnl']))]
     raw_v1=cfg.get('strategy_v1') if isinstance(cfg.get('strategy_v1'),dict) else {}
+    if raw_v1.get('correlation_guard') is True:
+        account['entry_correlations'] = entry_correlations(output, cfg, now)
     if raw_v1.get('regime_sizing') is True or raw_v1.get('vol_target_pct'):
         try:
             bench=history_frame(evidence(output,'benchmark'))
@@ -348,6 +398,12 @@ def observe(output,cfg,equity,*,verified=False,at=None,reconcile=False):
         except (OSError, ValueError) as error:
             raise ValueError('V1账户记录不可读，禁止重置高水位') from error
         if not isinstance(a,dict):raise ValueError('V1账户记录损坏，禁止重置高水位')
+        book = read(Path(output) / 't_ledger.json', {})
+        cycles = book.get('cycles', []) if isinstance(book, dict) else []
+        if unsynced_cycle_codes(cycles, cfg.get('positions', []), now.date().isoformat()):
+            if reconcile:
+                raise ValueError('做 T 成交尚未同步持仓，请先完成成交对账')
+            return _account_view(output, cfg, a, now)
         if cfg.get('account_profile') == 'example' and not a.get('initialized') and not reconcile:
             return _account_view(output, cfg, {'initialized': False, 'verified': False}, now)
         if a.get('initialized'):
@@ -371,8 +427,11 @@ def observe(output,cfg,equity,*,verified=False,at=None,reconcile=False):
         a.update(verified=True,equity=round(equity,2),adjusted_equity=round(adjusted,2),
                  high_water=round(high,2),drawdown=round(dd,2),net_external_flow=round(flow,2),
                  ledger_hash=fingerprint,needs_reconcile=False,observed_at=now.isoformat())
-        if dd>=settings(cfg)['loss_budget']:
-            if not a.get('budget_exhausted'):a['budget_exhausted_at']=now.isoformat()
+        loss_budget = resolve_dynamic_limits(equity, settings(cfg), cfg.get('strategy_v1'))['loss_budget']
+        if a['drawdown'] >= loss_budget:
+            if not a.get('budget_exhausted'):
+                a['budget_exhausted_at'] = now.isoformat()
+                a['budget_exhausted_limit'] = loss_budget
             a['budget_exhausted']=True
         write(path,a)
     return _account_view(output,cfg,a,now)
@@ -445,6 +504,8 @@ def status(output,cfg):
     elif not account.get('initialized'):
         blockers.append('等待完整、源时间已核验的实时持仓行情初始化 V1')
     if account.get('needs_reconcile'):blockers.append('持仓或现金、外部转账发生变动，需核对台账')
+    if account.get('unsynced_t_codes'):
+        blockers.append('做 T 成交待同步：' + '、'.join(account['unsynced_t_codes']))
     if account.get('paused'):blockers.append(account.get('pause_reason') or '连续亏损/违规冷静期')
     blockers.extend(f"{p['name']}待补：{'、'.join(p['missing'])}" for p in legacy if p['missing'])
     return {'enabled':enabled(cfg),'settings':settings(cfg),'v2_settings':v2_settings_view(cfg),
@@ -589,15 +650,19 @@ def validate_metadata(output,cfg,code,body,fixed):
     """Server evidence, never a client setup_verified checkbox, grants entry eligibility."""
     holding=next((p for p in cfg.get('positions',[]) if str(p['code'])==code and int(p.get('quantity',0))>0),None)
     prior=cfg.get('trade_plans',{}).get(code,{})
+    manual_override_auto=bool(prior.get('auto_cost_plan') is True)
     plan={**(prior if holding else {}),**fixed,'strategy_version':'1.0'}
     plan.pop('stop_only',None)
+    if manual_override_auto:
+        for key in ('auto_cost_plan','cost_basis','stop_pct','tp1_pct','tp2_pct','synced_asof'):
+            plan.pop(key,None)
     plan['legacy_exit_only']=bool(holding and body.get('legacy_exit_only',prior.get('legacy_exit_only',True)))
     sector=str(body.get('sector',prior.get('sector',(holding or {}).get('sector','')))).strip()
     # Exit protection for an existing holding must not wait for industry entry
     # qualifications. Unknown sectors remain unknown and still block NEW risk.
     if len(sector)>40 or (not sector and not plan['legacy_exit_only']):raise ValueError('请填写行业/主题分类（同类ETF与股票使用同一分类）')
     plan['sector']=sector
-    locked_plan=bool(holding or prior.get('valid_on','')>=str(datetime.now(CST).date()))
+    locked_plan=bool((holding and not manual_override_auto) or prior.get('valid_on','')>=str(datetime.now(CST).date()))
     if locked_plan and prior.get('stop_loss') and plan['stop_loss']<float(prior['stop_loss']):raise ValueError('固定止损只允许上移')
     plan['initial_stop_loss']=prior.get('initial_stop_loss',prior.get('stop_loss',plan['stop_loss'])) if locked_plan else plan['stop_loss']
     if prior and locked_plan:

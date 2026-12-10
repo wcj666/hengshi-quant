@@ -10,13 +10,15 @@ from datetime import datetime
 from math import isfinite
 
 from sell_execution import apply_sell_costs, estimate_sell, sell_quantity
-from strategy_setup import exit_review
+from strategy_setup import TRAILING_MODES, exit_review
 from strategy_v1 import strategy_prefs
 from trade_levels import config_plan, make_levels
 from t_costs import money
 
 
-EXIT_LABELS = {"stop": "固定止损", "take_profit_2": "固定第二止盈", "take_profit_1": "固定第一止盈"}
+EXIT_LABELS = {"stop": "固定止损", "trailing_ema10": "EMA10 跟踪止盈",
+               "trailing_ema20": "EMA20 跟踪止盈", "trailing_ma10": "MA10 跟踪止盈",
+               "trailing_atr": "ATR 跟踪止盈", "take_profit_2": "固定第二止盈", "take_profit_1": "固定第一止盈"}
 
 def _number(value, default=None):
     if isinstance(value, bool):
@@ -83,7 +85,7 @@ def _position_rows(config, snapshot, quotes):
     return rows
 
 
-def _fixed_exit(config, row, can_plan, clock):
+def _fixed_exit(config, row, can_plan, clock, history=None, trading_dates=None):
     code = row["code"]
     plan = config_plan(config, code)
     levels = make_levels(config, code, price=row["price"], position=row, asset_type=row["type"])
@@ -95,10 +97,17 @@ def _fixed_exit(config, row, can_plan, clock):
               "take_profit_2": levels["take_profit_2"]}
     if can_plan:
         try:
-            review = exit_review(config, row, plan, row["price"], now=clock)
+            review = exit_review(config, row, plan, row["price"], history=history,
+                                 trading_dates=trading_dates, now=clock)
         except (ValueError, TypeError, OverflowError):
             return {"status": "固定退出计划需复核"}
         result["stop_loss"] = review["stop_loss"]
+        result["trailing_mode"] = review["trailing_mode"]
+        result["trailing_level"] = review["trailing_level"]
+        if review["trailing_active"] and review["trailing_level"] is None:
+            result["status"] = "跟踪止盈依据待核验"
+        if review["trailing_mode"] in TRAILING_MODES:
+            result["take_profit_2"] = None
         if review["trigger"] in EXIT_LABELS:
             result.update(status=EXIT_LABELS[review["trigger"]] + "已触发", trigger=review["trigger"],
                           quantity=review["quantity"], reason=review["reason"])
@@ -240,7 +249,8 @@ def draft_after_costs(rows, equity, settings, fee_model, fee_samples):
 
 
 def build_close_review(config, snapshot, quotes, candidates=None, *, asof=None,
-                       data_verified=False, quote_errors=None, fee_model=None, fee_samples=None):
+                       data_verified=False, quote_errors=None, fee_model=None, fee_samples=None,
+                       histories=None, trading_dates=None, review_clock=None):
     """Plan fixed exits first, then reduce concentrated and excess exposure."""
     settings = strategy_prefs(config)
     max_exposure_pct = settings["max_exposure_pct"]
@@ -278,7 +288,8 @@ def build_close_review(config, snapshot, quotes, candidates=None, *, asof=None,
     sell_plan = []
     positions = {}
     for row in rows:
-        row["fixed_exit"] = _fixed_exit(config, row, can_plan, clock)
+        row["fixed_exit"] = _fixed_exit(config, row, can_plan, review_clock or clock,
+                                       (histories or {}).get(row["code"]), trading_dates)
         row["next_session_sellable"] = row["quantity"] if can_plan else None
         # The closing snapshot's same-day availability is only a historical
         # reference. The next-session plan assumes regular settlement.

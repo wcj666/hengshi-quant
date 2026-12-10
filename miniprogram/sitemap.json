@@ -1,0 +1,4 @@
+{
+  "desc": "自用研究工具，不允许微信搜索索引",
+  "rules": [{ "action": "disallow", "page": "*" }]
+}

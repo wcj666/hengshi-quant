@@ -1,0 +1,6 @@
+{
+  "navigationBarTitleText": "大盘情绪",
+  "backgroundColorContent": "#0b0f17ff",
+  "initialRenderingCache": "static",
+  "enablePullDownRefresh": true
+}

@@ -30,7 +30,7 @@ def analyze_swing(hist, technical, chan, cfg, code, *, position=None, quote=None
 
 def _analyze_swing_v1(hist, cfg, code, *, position=None, quote=None, snapshot=None,
                       now=None, mode='live', benchmark_hist=None, trading_dates=None):
-    from strategy_setup import build_setup, evaluate_entry, exit_review, _now
+    from strategy_setup import TRAILING_MODES, build_setup, evaluate_entry, exit_review, _now
     now = _now(now)
     snapshot, quote = snapshot or {}, quote or {}
     held = bool(position and int(position.get('quantity', 0)) > 0)
@@ -69,7 +69,10 @@ def _analyze_swing_v1(hist, cfg, code, *, position=None, quote=None, snapshot=No
         review = exit_review(cfg, position, plan, quote.get('price') if fresh else None,
                              history=hist,
                              trading_dates=trading_dates if trading_dates is not None else snapshot.get('trading_dates', snapshot.get('calendar_dates')),
-                             now=now)
+                             now=now, execution_costs=snapshot.get('entry_execution_costs'),
+                             observed_peak=(quote.get('strategy_exit') or {}).get('observed_peak'))
+        if review['trailing_mode'] in TRAILING_MODES:
+            result['levels']['target2'] = None
         result['strategy_exit'] = review
         result['blockers_title']='持仓退出管理待核验'
         if cfg.get('strategy_v1',{}).get('exit_mode')=='price_first':

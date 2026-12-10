@@ -4,7 +4,13 @@ import datetime as dt
 import pandas as pd
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
-from market_context import current_auction_phase, parse_auction, parse_global, match_index
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from market_context import (
+    classify_vix_regime, current_auction_phase, dispatch_vix_alert,
+    evaluate_vix_alert, load_active_vix_alert, parse_auction,
+    parse_cboe_vix_csv, parse_global, parse_yahoo_vix, match_index,
+)
 from intraday_monitor import single_cycle
 from portfolio_test_fixture import account_fixture
 
@@ -47,4 +53,49 @@ assert match_index('韩国KOSPI200','KOSPI200') is None
 with patch('intraday_monitor.load_config',side_effect=lambda _: account_fixture()), patch('intraday_monitor.store_json'):
     state=single_cycle(mode='demo',interval=180)
 assert state['mode']=='demo' and not state.get('notifications_attempted')
-print('PASS: auction schedule, date/stale exclusion, global timezone, missing indices, demo safety')
+
+# VIX parser & water-level classification checks (Yahoo + CBOE failover)
+assert classify_vix_regime(15.2)['level']=='calm'
+assert classify_vix_regime(20.5)['level']=='elevated'
+assert classify_vix_regime(26.1)['level']=='caution'
+assert classify_vix_regime(30.4)['level']=='panic'
+assert classify_vix_regime(36.8)['level']=='extreme'
+vix_yahoo=parse_yahoo_vix({
+    'chart':{'result':[{
+        'meta':{'regularMarketPrice':31.2,'regularMarketTime':1796332501},
+        'timestamp':[1796159700,1796246100,1796332501],
+        'indicators':{'quote':[{'open':[20.0,27.0,29.5],'high':[22.0,30.5,36.2],'low':[19.0,26.0,29.0],'close':[21.0,28.5,31.2]}]}
+    }]}
+}, now)
+assert vix_yahoo['usable'] and vix_yahoo['price']==31.2 and vix_yahoo['prev_close']==28.5
+assert vix_yahoo['high_30d']==36.2 and vix_yahoo['days_over_28']==2 and vix_yahoo['days_over_35']==1
+assert vix_yahoo['regime']['level']=='panic'
+vix_cboe=parse_cboe_vix_csv("DATE,OPEN,HIGH,LOW,CLOSE\n12/02/2026,19.86,19.93,18.19,18.38\n12/03/2026,18.61,21.87,18.06,18.46\n", now)
+assert vix_cboe['usable'] and vix_cboe['price']==18.46 and vix_cboe['prev_close']==18.38 and vix_cboe['regime']['level']=='elevated'
+
+# VIX >= 28 / 30 / 35 3-channel alert (bottom popup + Mac desktop + WeChat queue) & dedup/escalation
+alert_now=dt.datetime(2026,12,4,23,15,tzinfo=CST)  # US Friday 10:15 AM
+src_fresh='2026-12-04T10:14:00-05:00'
+assert evaluate_vix_alert({'usable':True,'price':27.9,'source_time':src_fresh}, now=alert_now) is None
+assert evaluate_vix_alert({'usable':True,'price':30.5,'source_time':'2026-12-01T16:00:00-05:00'}, now=alert_now) is None
+with TemporaryDirectory() as tmp:
+    out=Path(tmp)
+    (out/'wechat_notification_queue').mkdir()
+    desktop_calls=[]
+    fake_desktop=lambda t,s,b,sound=False: (desktop_calls.append((t,s,sound)) or True)
+    v28={'usable':True,'price':28.6,'pct':12.5,'day_high':28.9,'day_low':25.1,'source':'Yahoo','source_time':src_fresh,'regime':classify_vix_regime(28.6)}
+    res1=dispatch_vix_alert(out, v28, cfg={'execution_preferences':{'native_sound':True}}, now=alert_now, send_desktop=fake_desktop)
+    assert res1['tier']==28 and res1['wechat_enqueued'] is True and res1['desktop_submitted'] is True
+    assert load_active_vix_alert(out, now=alert_now)['id']=='vix-2026-12-04-28'
+    # Duplicate at same tier must NOT re-send WeChat or desktop
+    res2=dispatch_vix_alert(out, v28, cfg={}, now=alert_now+dt.timedelta(minutes=5), send_desktop=fake_desktop)
+    assert res2['wechat_enqueued'] is False and res2['desktop_submitted'] is False
+    # Escalating to >= 30 triggers new tier alert on all 3 channels
+    v30={**v28,'price':30.4,'regime':classify_vix_regime(30.4)}
+    res3=dispatch_vix_alert(out, v30, cfg={}, now=alert_now+dt.timedelta(minutes=10), send_desktop=fake_desktop)
+    assert res3['tier']==30 and res3['wechat_enqueued'] is True and res3['desktop_submitted'] is True
+    assert load_active_vix_alert(out, now=alert_now+dt.timedelta(minutes=10))['id']=='vix-2026-12-04-30'
+    assert len(list((out/'wechat_notification_queue').glob('*.json')))==2
+    assert len(desktop_calls)==2
+
+print('PASS: auction schedule, date/stale exclusion, global timezone, missing indices, demo safety, VIX 3-channel alerts')

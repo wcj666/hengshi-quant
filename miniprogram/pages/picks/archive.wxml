@@ -1,0 +1,122 @@
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <view wx:if="{{needSetup}}" class="card setup">
+    <view class="bold">还没有连接衡势网关</view>
+    <view class="sub small mt8">{{error}}</view>
+    <view class="btn mt24" hover-class="btn-hover" bindtap="goSettings">去设置</view>
+  </view>
+  <view wx:elif="{{error && !raw}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+
+  <block wx:if="{{loading && !raw}}">
+    <view class="skeleton" style="height: 120rpx"></view>
+    <view class="skeleton"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{raw}}">
+    <view wx:if="{{error}}" class="notice warn">{{error}}，当前显示上次数据</view>
+
+    <!-- 策略切换 -->
+    <view class="seg">
+      <view wx:for="{{tabs}}" wx:key="key" class="it {{tab === index ? 'on' : ''}}" data-i="{{index}}" bindtap="switchTab">
+        {{item.label}}
+      </view>
+    </view>
+
+    <!-- 状态与市场闸门提示 -->
+    <view wx:if="{{section}}" class="card meta-card">
+      <view class="between">
+        <view class="row">
+          <text class="tag {{section.status === 'ready' || section.market_gate === 'pass' ? 'green' : 'gold'}}">
+            {{section.status === 'market_blocked' ? '市场闸门拦截' : (section.status || '观察')}}
+          </text>
+          <text class="small sub">数据日 {{section.asof || '--'}}</text>
+        </view>
+        <text class="small muted">扫描 {{section.scanned_count || 0}} / {{section.universe_count || 0}}</text>
+      </view>
+      <view wx:if="{{section.message}}" class="small mt8">{{section.message}}</view>
+      <view wx:if="{{section.market_reason}}" class="small sub mt8">{{section.market_reason}}</view>
+      <view wx:if="{{section.account_message}}" class="small gold mt8">{{section.account_message}}</view>
+    </view>
+
+    <!-- 排序条（盘后精选支持多维排序） -->
+    <view wx:if="{{tab === 0 && rows.length > 1}}" class="sort-bar">
+      <text class="small muted">排序：</text>
+      <text wx:for="{{sorts}}" wx:key="key"
+        class="sort-pill {{sortIdx === index ? 'on' : ''}}"
+        data-i="{{index}}" bindtap="switchSort">{{item.label}}</text>
+    </view>
+
+    <!-- 盘后精选卡片 -->
+    <block wx:if="{{tab === 0}}">
+      <view wx:for="{{rows}}" wx:key="code" class="card pick-card" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="between">
+          <view class="row flex1">
+            <text class="rank-badge num">{{item.rank || (index + 1)}}</text>
+            <view class="ml12 flex1">
+              <view class="row">
+                <text class="bold name">{{item.name}}</text>
+                <text class="sub small num ml10">{{item.code}}</text>
+              </view>
+              <view class="row mt4">
+                <text class="tag {{item.can_buy_now ? 'red' : 'gray'}}">{{item.kind_label || '观察'}}</text>
+                <text wx:if="{{f.has(item.score)}}" class="tag gold">分 {{f.n(item.score, 1)}}</text>
+              </view>
+            </view>
+          </view>
+          <view class="price-box">
+            <view class="num bold price {{f.c(item.pct)}}">{{f.n(item.close, 2)}}</view>
+            <view class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+          </view>
+        </view>
+
+        <view class="metrics small sub mt16">
+          <text>量比 <text class="num text">{{f.n(item.volume_ratio, 2)}}</text></text>
+          <text>20日均额 <text class="num text">{{f.has(item.amount20_yi) ? (f.n(item.amount20_yi, 1) + '亿') : '--'}}</text></text>
+          <text class="link">诊股 ›</text>
+        </view>
+
+        <view wx:if="{{item.reasons && item.reasons.length}}" class="reasons mt12">
+          <view wx:for="{{item.reasons}}" wx:for-item="r" wx:key="*this" class="reason-line small">· {{r}}</view>
+        </view>
+      </view>
+    </block>
+
+    <!-- V1 策略卡片 -->
+    <block wx:else>
+      <view wx:for="{{rows}}" wx:key="code" class="card pick-card" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="between">
+          <view class="row flex1">
+            <text class="bold name">{{item.name}}</text>
+            <text class="sub small num ml10">{{item.code}}</text>
+            <text wx:if="{{item.label}}" class="tag ml10">{{item.label}}</text>
+          </view>
+          <view class="price-box">
+            <view class="num bold price {{f.c(item.pct)}}">{{f.n(item.close, 2)}}</view>
+            <view class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+          </view>
+        </view>
+        <view class="grid2 mt16">
+          <view class="cell">
+            <view class="k">触发 / 上限</view>
+            <view class="v num small-v">{{f.n(item.trigger, 2)}} / {{f.n(item.entry_cap, 2)}}</view>
+          </view>
+          <view class="cell">
+            <view class="k">止损 / 第一止盈</view>
+            <view class="v num small-v"><text class="down">{{f.n(item.stop, 2)}}</text> / <text class="up">{{f.n(item.target1, 2)}}</text></view>
+          </view>
+        </view>
+        <view wx:if="{{item.reasons && item.reasons.length}}" class="reasons mt12">
+          <view wx:for="{{item.reasons}}" wx:for-item="r" wx:key="*this" class="reason-line small">· {{r}}</view>
+        </view>
+      </view>
+    </block>
+
+    <view wx:if="{{!rows.length}}" class="state">
+      <view>当前暂无满足条件的候选标的</view>
+      <view class="small muted mt8">若市场闸门未通过，属于风控保护状态</view>
+    </view>
+
+    <view class="footer-note">选股结果同步自衡势本地盘后扫描，仅作研究观察，不构成买卖建议。</view>
+  </block>
+</view>

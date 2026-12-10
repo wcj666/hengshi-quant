@@ -1,6 +1,5 @@
 """Price/structure observations, not fixed risk stops or executable sell orders."""
-from datetime import timedelta, time
-from strategy_setup import completed_history, _now, _number, _calendar
+from strategy_setup import completed_history, _now, _number, _calendar, _latest_completed_session
 
 
 def structure_levels(frame):
@@ -33,8 +32,8 @@ def review_price(history,price,*,now=None,trading_dates=None):
     result={'valid':False,'action':'wait','trigger':None,'reason':'完整日线待核验，不推算买卖点。','level':None}
     frame,error=completed_history(history,clock)
     days=_calendar(trading_dates,clock.date())
-    completed=[d for d in days or [] if d<clock.date() or (d==clock.date() and clock.time()>=time(15,5))]
-    if error or frame is None or len(frame)<60 or not completed or frame.date.iloc[-1]!=completed[-1] or not p:return result
+    completed = _latest_completed_session(days, clock)
+    if error or frame is None or len(frame)<60 or not completed or frame.date.iloc[-1]!=completed or not p:return result
     levels=structure_levels(frame)
     support,resistance,ma20=levels['support'],levels['resistance'],levels['ma20']
     result.update(valid=True,asof=levels['asof'],support=support,resistance=resistance,ma20=ma20,volume_ratio5=levels['volume_ratio5'],

@@ -14,7 +14,7 @@ class StrategyDashboardTests(unittest.TestCase):
         harness = r'''
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const nodes=new Map();
-function element(id){if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',className:'',style:{},classList:{add(){},remove(){}},addEventListener(){},close(){this.closed=true;},showModal(){this.open=true;}});return nodes.get(id);}
+function element(id){if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',className:'',dataset:{},style:{},classList:{add(){},remove(){}},addEventListener(){},close(){this.closed=true;},showModal(){this.open=true;}});return nodes.get(id);}
 const context={assert,console,Intl,Date,JSON,Number,String,Math,Set,Map,Array,Error,Promise,encodeURIComponent,
  document:{querySelector(){return {content:'csrf'};},getElementById:element,addEventListener(){}},
  localStorage:{getItem(){return '[]';},setItem(){}},setTimeout(){return 1;},clearTimeout(){},setInterval(){},
@@ -102,6 +102,59 @@ if(!$('daily-pnl').textContent.includes('800.00'))throw Error('daily PnL disappe
 if(!$('sizing-table').innerHTML.includes('暂停新增'))throw Error('new entry must remain blocked');
 ''')
 
+    def test_position_pnl_rates_use_cost_and_prior_close_without_inventing_broker_returns(self):
+        self.run_js(r'''
+const code='002463';
+const position={code,name:'沪电股份',type:'stock',quantity:100,cost:10};
+STORE={config:{cash:900,positions:[position]},risk:{positions:[]}};
+const quote={code,held:true,price:11};
+const risk={equity:2000,pnl:{floating_pnl:100,floating_pct:10,daily_pnl:-100,daily_pct:-8.33,
+ positions:{[code]:{floating_pnl:100,daily_pnl:-100,previous_close:12}}}};
+renderPositions(risk,[quote],{kind:'live',label:'腾讯盘中行情估算'});
+let rows=$('positions-table').innerHTML;
+assert.ok(rows.includes('持仓盈亏率按报价与持仓成本估算')&&rows.includes('+10.00%'));
+assert.ok(rows.includes('当日盈亏率按报价与昨收估算')&&rows.includes('-8.33%'));
+assert.ok($('holdings-account').innerHTML.includes('持仓盈亏率')&&$('holdings-account').innerHTML.includes('-8.33%'));
+const broker={total_assets:2000,total_market_value:1100,available_cash:900,broker_total_pnl:200,
+ broker_daily_reference_pct:-1.89,positions:[{...position,screenshot_price:11,market_value:1100,
+  broker_floating_pnl:101,broker_daily_pnl:-310}]};
+renderPositions(risk,[quote],{kind:'broker',label:'券商截图快照',broker});
+rows=$('positions-table').innerHTML;
+assert.ok(rows.includes('+10.00%')&&rows.includes('券商快照未同步此股的当日盈亏率'));
+assert.ok(!rows.includes('-8.33%')&&!rows.includes('-31.00%'));
+assert.ok($('holdings-account').innerHTML.includes('-1.89%'));
+renderPositions(null,[],{kind:'unavailable'});
+assert.ok(!$('positions-table').innerHTML.includes('+10.00%'));
+''')
+
+    def test_live_positions_anchor_to_same_day_broker_snapshot_pnl(self):
+        self.run_js(r'''
+const pos=[
+ {code:'600410',name:'华胜天成',type:'stock',quantity:200,cost:27.388},
+ {code:'600641',name:'先导基电',type:'stock',quantity:100,cost:37.318},
+];
+const broker={
+ asof:'2026-12-04T11:11:00+08:00',total_assets:43622.41,total_market_value:8933.0,available_cash:34689.41,
+ broker_total_pnl:3537.17,broker_daily_reference_pnl:33.14,broker_daily_reference_pct:0.08,
+ positions:[
+  {code:'600410',name:'华胜天成',type:'stock',quantity:200,cost:27.388,screenshot_price:27.5,market_value:5500,available_quantity:0,broker_floating_pnl:14.14,broker_daily_pnl:14.14},
+  {code:'600641',name:'先导基电',type:'stock',quantity:100,cost:37.318,screenshot_price:34.33,market_value:3433,available_quantity:0,broker_floating_pnl:-306.01,broker_daily_pnl:21.0},
+ ],
+};
+STORE={config:{cash:34689.41,positions:pos},risk:{positions:[]},broker_snapshot:broker};
+const quotes=[{code:'600410',held:true,price:27.5},{code:'600641',held:true,price:34.03}];
+const risk={equity:43592.41,pnl:{floating_pnl:-324.4,floating_pct:-3.5,daily_pnl:461.0,daily_pct:5.47,
+ positions:{'600410':{floating_pnl:22.4,daily_pnl:500,previous_close:25.0},'600641':{floating_pnl:-346.8,daily_pnl:-21,previous_close:34.24}}}};
+renderPositions(risk,quotes,{kind:'live',asof:'2026-12-04T11:20:00+08:00',label:'腾讯盘中行情估算',broker});
+const acct=$('holdings-account').innerHTML;
+// 600641 dropped 0.30 * 100 = -30.00 relative to 34.33 screenshot price
+assert.ok(acct.includes('总盈亏')&&acct.includes('+¥3,507.17'),acct);
+assert.ok(acct.includes('当日参考盈亏')&&acct.includes('+¥3.14'),acct);
+const rows=$('positions-table').innerHTML;
+assert.ok(rows.includes('+¥14.14')&&!rows.includes('+¥500.00'),rows);
+assert.ok(rows.includes('¥-336.01')&&rows.includes('¥-9.00'),rows);
+''')
+
     def test_scan_refreshes_results_even_when_started_from_an_idle_page(self):
         self.run_js(r'''
 STORE={job:{running:false},meta:{mode:'live'},top:[],candidates:[]};
@@ -121,38 +174,67 @@ refresh=async()=>{calls.push('refresh');return true;};
 })();
 ''')
 
-    def test_daily_cards_show_current_quotes_and_clear_when_market_data_is_unavailable(self):
+    def test_recommendations_show_strategy_evidence_and_clear_unavailable_quotes(self):
         self.run_js(r'''
 const sourceTime='2026-11-26T10:04:02+08:00';
 const entry={code:'600150',name:'中国船舶',source_timestamp:sourceTime,price:34.71,pct:2.15,amount:241000000,
- close:34.31,stop_loss:33.69,take_profit_1:36.41,max_buy_shares:100};
-const shortlist=Array.from({length:6},(_,index)=>({...entry,code:String(600150+index)}));
-DAILY={phase:'live',asof:sourceTime,shortlist,excluded:['600199']};
+ price_kind:'live',tradeable:true,ask_price:34.72,upper_limit:37.38,reason:'盘中表现较强'};
+const active={status:'ready',tone:'good',asof:sourceTime,principle:'以量价和流动性确认',
+ headline:'盘中候选已更新',action:'先核对分时承接',metrics:[{label:'筛选数量',value:'1 只'}],criteria:['使用当天行情'],
+ candidates:[{...entry,code:'600148',ask_price:0},{...entry,code:'600149',ask_price:37.38},entry]};
+const result={strategies:{
+ short:active,
+ mid:{status:'watch',tone:'watch',asof:sourceTime,principle:'盈利与估值',
+ candidates:[
+  {...entry,name:'昨日收盘候选',price_kind:'close',source_timestamp:'2026-11-25',tradeable:false},
+  {...entry,name:'盘中研究候选',tradeable:false,ask_price:0},
+ ]},
+ portfolio:{status:'watch',tone:'watch',principle:'组合风险优先',candidates:[]},
+ leader:{status:'watch',tone:'risk',principle:'观察接力情绪',headline:'接力环境偏弱',
+ metrics:[{label:'炸板率',value:null}],candidates:[]},
+},excluded:['600199'],poll_seconds:3};
+const tabs=['short','mid','portfolio','leader'].map(strategy=>{
+ const events={}, attrs={};
+ return {dataset:{strategy},id:'recommend-tab-'+strategy,events,attrs,
+  addEventListener(name,handler){events[name]=handler;},setAttribute(name,value){attrs[name]=value;},
+  focus(){document.activeElement=this;}};
+});
+document.querySelectorAll=()=>tabs;
+$('recommend-panel').setAttribute=(name,value)=>{$('recommend-panel')[name]=value;};
+initRecommendationTabs();
+DAILY=result;
 renderDailyObserve();
 const card=$('daily-list').innerHTML;
-for(const value of ['中国船舶','600150','最新价','34.710','+2.15%','2.41 亿元','10:04:02','加入自选','从榜单排除','#5']){
+for(const value of ['中国船舶','600150','最新价','34.710','+2.15%','卖一','34.72 元','2.41 亿元','10:04:02','加入自选','K 线与分析','盘中表现较强']){
  assert.ok(card.includes(value),`missing live card detail: ${value}`);
 }
-for(const value of ['600155','收盘','34.31','止损','止盈','33.69','36.41','理论最多']){
- assert.ok(!card.includes(value),`live card exposed an unrelated field: ${value}`);
+for(const value of ['600148','600149','收盘','日线研究候选']){
+ assert.ok(!card.includes(value),`live card exposed a non-live candidate: ${value}`);
 }
-assert.equal($('nav-count-daily').textContent,5);
+assert.equal($('nav-count-daily').textContent,1);
 assert.ok($('daily-pill').textContent.includes('10:04:02'));
 assert.ok($('daily-excludes').textContent.includes('600199'));
-assert.ok($('daily-warning').hidden);
-DAILY.coverage_partial=true;
-renderDailyObserve();
-assert.ok($('daily-warning').textContent.includes('部分股票暂无有效报价'));
-for(const phase of ['waiting','break','closed','unavailable']){
- DAILY={...DAILY,phase,status:'等待当日盘中行情'};
- renderDailyObserve();
- assert.equal($('daily-list').innerHTML,'');
- assert.equal($('nav-count-daily').textContent,0);
- assert.ok($('daily-warning').textContent.includes('等待当日盘中行情'));
-}
+assert.ok($('recommend-action').textContent.includes('先核对分时承接'));
+assert.ok($('recommend-criteria-list').innerHTML.includes('使用当天行情'));
+tabs[1].events.click();
+assert.equal(tabs[1].attrs['aria-selected'],'true');
+assert.equal($('recommend-panel')['aria-labelledby'],'recommend-tab-mid');
+assert.ok($('daily-list').innerHTML.includes('盘中研究候选'));
+assert.ok($('daily-list').innerHTML.includes('最新价'));
+assert.ok($('daily-list').innerHTML.includes('10:04:02'));
+assert.ok(!$('daily-list').innerHTML.includes('昨日收盘候选'));
+assert.ok(!$('daily-list').innerHTML.includes('卖一'));
+tabs[1].events.keydown({key:'ArrowRight',preventDefault(){}});
+assert.equal(document.activeElement,tabs[2]);
+assert.ok($('recommend-principle').textContent.includes('组合风险优先'));
+assert.equal($('nav-count-daily').textContent,0);
+tabs[2].events.keydown({key:'End',preventDefault(){}});
+assert.ok($('recommend-metrics').innerHTML.includes('待核验'));
+assert.equal($('recommend-context').dataset.tone,'risk');
+tabs[3].events.keydown({key:'Home',preventDefault(){}});
 const poll=[];
 setTimeout=(_,delay)=>poll.push(delay);
-api=async()=>({phase:'live',asof:sourceTime,shortlist,next_refresh_in:3});
+api=async(path)=>{assert.equal(path,'/api/stock-recommendations');return result;};
 (async()=>{
  await refreshDailyObserve();
  assert.ok($('daily-list').innerHTML.includes('600150'));

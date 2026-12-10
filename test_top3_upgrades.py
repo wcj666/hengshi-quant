@@ -227,6 +227,7 @@ class Top3UpgradesTests(unittest.TestCase):
 
     def test_live_v2_breakeven_trailing_ema10_proximity_and_raise_stop_api(self):
         from strategy_setup import exit_review
+        from trade_levels import breakeven_stop_estimate
         from trade_signals import build_signals
 
         # Build completed daily bars where EMA10 is ~22.5
@@ -254,14 +255,17 @@ class Top3UpgradesTests(unittest.TestCase):
         }
         # 1) Before 14:45: dipping below EMA10 (~22.85) only adds pending hint, does NOT trigger exit
         early = datetime(2026, 12, 1, 14, 30, tzinfo=CST)
-        rev_early = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2, history=hist, now=early)
+        calendar = [*dates.strftime('%Y-%m-%d'), '2026-12-01']
+        rev_early = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2,
+                                history=hist, trading_dates=calendar, now=early)
         self.assertEqual(rev_early['action'], 'hold')
         self.assertIsNotNone(rev_early['trailing_level'])
         self.assertTrue(any('14:45后' in p for p in rev_early['pending']))
 
         # 2) At 14:46: below EMA10 triggers trailing_ema10 sell signal
         late = datetime(2026, 12, 1, 14, 46, tzinfo=CST)
-        rev_late = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2, history=hist, now=late)
+        rev_late = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2,
+                               history=hist, trading_dates=calendar, now=late)
         self.assertEqual(rev_late['trigger'], 'trailing_ema10')
         self.assertEqual(rev_late['action'], 'exit')
         quotes = {'600406': {'name': '国电南瑞', 'price': 22.2,
@@ -270,6 +274,24 @@ class Top3UpgradesTests(unittest.TestCase):
         self.assertEqual(len(sigs), 1)
         self.assertEqual(sigs[0]['trigger'], 'trailing_ema10')
         self.assertEqual(sigs[0]['priority'], 'high')
+        stale = exit_review(cfg, cfg['positions'][0], cfg['trade_plans']['600406'], 22.2,
+                            history=hist.iloc[:-1], trading_dates=calendar, now=late)
+        self.assertIsNone(stale['trigger'])
+        self.assertTrue(any('最近完整交易日' in p for p in stale['pending']))
+        plan = cfg['trade_plans']['600406']
+        stopped_stale = exit_review(cfg, cfg['positions'][0], plan, 19.9, history=hist.iloc[:-1],
+                                    trading_dates=calendar, now=late)
+        self.assertEqual(stopped_stale['trigger'], 'stop')
+        above_tp2 = exit_review(cfg, cfg['positions'][0], plan, 25.1,
+                                history=hist, trading_dates=calendar, now=late)
+        self.assertNotIn(above_tp2['action'], {'reduce', 'exit'})
+        partially_sold = {**plan, 'tp1_sold_quantity': 100}
+        jump = exit_review(cfg, {**cfg['positions'][0], 'quantity': 300}, partially_sold, 25.1,
+                           history=hist, trading_dates=calendar, now=late)
+        self.assertEqual((jump['trigger'], jump['quantity']), ('take_profit_1', 100))
+        fixed = {**cfg, 'strategy_v1': {**cfg['strategy_v1'], 'trailing_mode': 'fixed'}}
+        self.assertEqual(exit_review(fixed, cfg['positions'][0], plan, 25.1, now=late)['trigger'],
+                         'take_profit_2')
 
         # 3) Floating profit >= 1.2R (without TP1 sold yet) emits breakeven_raise signal
         cfg_be = json.loads(json.dumps(cfg))
@@ -278,7 +300,14 @@ class Top3UpgradesTests(unittest.TestCase):
         q_be = {'600406': {'name': '国电南瑞', 'price': 21.3, 'source_timestamp': now_be.isoformat()}}
         sigs_be = build_signals(cfg_be, q_be, {}, trading_day='2026-12-01', market_session=True, calendar_ok=True, now=now_be)
         self.assertEqual([s['trigger'] for s in sigs_be], ['breakeven_raise'])
-        self.assertGreater(sigs_be[0]['raise_stop_to'], 20.0)
+        estimate = breakeven_stop_estimate(cfg_be, cfg_be['positions'][0], cfg_be['trade_plans']['600406'])
+        price = estimate['price']
+        self.assertGreater(price, 20.04)
+        self.assertEqual(sigs_be[0]['raise_stop_to'], price)
+        self.assertIn('费用预留估算', sigs_be[0]['reason'])
+        after_peak = exit_review(cfg_be, cfg_be['positions'][0], cfg_be['trade_plans']['600406'],
+                                 21.19, now=now_be, observed_peak=21.3)
+        self.assertEqual(after_peak['raise_stop_to'], price)
 
         # 4) Near stop (within 0.6%) emits near_stop proactive warning
         q_near = {'600406': {'name': '国电南瑞', 'price': 19.08, 'source_timestamp': now_be.isoformat()}}
@@ -299,11 +328,11 @@ class Top3UpgradesTests(unittest.TestCase):
             self.assertEqual(r_arbitrary.status_code, 400)
             r_target = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 22.0}, headers=hdr)
             self.assertEqual(r_target.status_code, 400)
-            r_ok = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 20.04}, headers=hdr)
+            r_ok = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': price}, headers=hdr)
             self.assertEqual(r_ok.status_code, 200)
             saved = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
             plan = saved['trade_plans']['600406']
-            self.assertEqual(plan['stop_loss'], 20.04)
+            self.assertEqual(plan['stop_loss'], price)
             self.assertEqual(plan['initial_stop_loss'], 19.0)
             self.assertEqual(plan['tp1_sold_quantity'], 0)
             self.assertTrue(plan['breakeven_stop_raised'])
@@ -320,13 +349,13 @@ class Top3UpgradesTests(unittest.TestCase):
             review = build_close_review(saved, snapshot, quote, data_verified=True)
             fixed_exit = review['positions'][0]['fixed_exit']
             self.assertEqual(fixed_exit['status'], '固定退出条件未触发')
-            self.assertEqual(fixed_exit['stop_loss'], 20.04)
+            self.assertEqual(fixed_exit['stop_loss'], price)
             quote['600406']['price'] = 20.0
             stopped = build_close_review(saved, snapshot, quote, data_verified=True)
             self.assertEqual(stopped['positions'][0]['fixed_exit']['trigger'], 'stop')
             r_lower = client.post('/api/trade-plan/600406/raise-stop', json={'stop_loss': 20.02}, headers=hdr)
             self.assertEqual(r_lower.status_code, 400)
-            self.assertEqual(json.loads((folder / 'config.json').read_text())['trade_plans']['600406']['stop_loss'], 20.04)
+            self.assertEqual(json.loads((folder / 'config.json').read_text())['trade_plans']['600406']['stop_loss'], price)
             # The explicit adoption flag never accepts a different price, a lost
             # original risk record, or reversed targets.
             for changes in ({'breakeven_stop_raised': False}, {'stop_loss': 21.0},

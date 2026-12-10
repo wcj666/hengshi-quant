@@ -95,7 +95,7 @@ class MarketActivity:
             event = None
         return dict(status='watching' if fresh else 'stale', last_event=event if fresh else None, **observation)
 
-    def tick(self, now, *, sound=False):
+    def tick(self, now, *, sound=False, queue_wechat=True):
         now = now.astimezone(CST)
         dates = calendar_dates(self.output, now)
         if notification_phase(now, dates) != 'intraday':
@@ -117,11 +117,12 @@ class MarketActivity:
                      market_at=stamp.isoformat(), title=title, body=body)
         self._snapshot = (observation, event)
         heading, subtitle = f'衡势 · {title}', f'{stamp:%H:%M} · 沪深指数'
-        if self._send(heading, subtitle, body, sound=sound) is True:
+        if self._send(heading, subtitle, body, sound=sound) is True and queue_wechat:
             queue_desktop_notification(self.output, 'market-activity', heading, subtitle, body)
 
 
 def start_market_activity_worker(activity, config_path):
+    from wechat_queue import wechat_preferences
     stop = Event()
 
     def run():
@@ -131,7 +132,8 @@ def start_market_activity_worker(activity, config_path):
                 config = read(config_path)
                 preferences = config.get('execution_preferences') if isinstance(config, dict) else None
                 sound = isinstance(preferences, dict) and preferences.get('native_sound') is True
-                activity.tick(datetime.now(CST), sound=sound)
+                allow_wx = wechat_preferences(config if isinstance(config, dict) else None)['include_market_activity']
+                activity.tick(datetime.now(CST), sound=sound, queue_wechat=allow_wx)
             except Exception:
                 _LOGGER.exception('Market activity check failed')
             stop.wait(15)

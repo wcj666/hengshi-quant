@@ -1,0 +1,7 @@
+{
+  "navigationBarTitleText": "个股诊断",
+  "enablePullDownRefresh": true,
+  "usingComponents": {
+    "kline": "/components/kline/index"
+  }
+}

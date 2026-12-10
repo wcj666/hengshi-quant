@@ -8,7 +8,7 @@ stored here.
 """
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import json
 import logging
 import os
@@ -23,7 +23,61 @@ CN = ZoneInfo('Asia/Shanghai')
 QUEUE_DIRNAME = 'wechat_notification_queue'
 SENT_LOG_FILE = 'wechat_queue_sent.json'
 HISTORY_LOG_FILE = 'wechat_queue_log.json'
+HEALTH_ALERT_FILE = 'wechat_health_alerts.json'
+HEALTH_COOLDOWN_SECONDS = 15 * 60
 _LOGGER = logging.getLogger(__name__)
+
+# Backward-compatible defaults when `config.json` has no explicit `wechat_preferences`.
+DEFAULT_WECHAT_PREFS = {
+    'priority_only': False,
+    'include_maxims': True,
+    'include_hot_sectors': True,
+    'include_market_activity': True,
+    'health_desktop_alert': False,
+    'keepalive_reminders': False,
+}
+
+# Recommended low-noise profile for personal WeChat iLink bots.
+RECOMMENDED_WECHAT_PREFS = {
+    'priority_only': True,
+    'include_maxims': False,
+    'include_hot_sectors': False,
+    'include_market_activity': False,
+    'health_desktop_alert': True,
+    'keepalive_reminders': True,
+}
+
+
+def normalize_wechat_preferences(raw=None) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    def _flag(key):
+        val = src.get(key, DEFAULT_WECHAT_PREFS[key])
+        if isinstance(val, bool):
+            return val
+        return str(val).lower() not in ('0', 'false', 'off', 'no')
+    priority_only = _flag('priority_only')
+    if priority_only and 'include_maxims' not in src and 'include_hot_sectors' not in src and 'include_market_activity' not in src:
+        return {
+            'priority_only': True,
+            'include_maxims': False,
+            'include_hot_sectors': False,
+            'include_market_activity': False,
+            'health_desktop_alert': _flag('health_desktop_alert'),
+            'keepalive_reminders': _flag('keepalive_reminders'),
+        }
+    return {
+        'priority_only': priority_only,
+        'include_maxims': _flag('include_maxims'),
+        'include_hot_sectors': _flag('include_hot_sectors'),
+        'include_market_activity': _flag('include_market_activity'),
+        'health_desktop_alert': _flag('health_desktop_alert'),
+        'keepalive_reminders': _flag('keepalive_reminders'),
+    }
+
+
+def wechat_preferences(cfg=None) -> dict:
+    raw = (cfg or {}).get('wechat_preferences') if isinstance(cfg, dict) else None
+    return normalize_wechat_preferences(raw)
 
 
 def _read_json(path: Path, default):
@@ -117,7 +171,7 @@ def format_trade_alert(row):
         tag = '【V2 残仓跟踪止盈】'
     elif trigger == 'breakeven_raise':
         category = 'trade-breakeven'
-        tag = '【V2 浮盈保本上移】'
+        tag = '【V2 浮盈止损上移】'
     elif trigger in ('take_profit_1', 'take_profit_2'):
         category = 'trade-tp'
         tag = '【分批止盈复核】'
@@ -160,6 +214,18 @@ def dispatch_trade_alert(output, row, *, now=None):
     category, title, subtitle, body = format_trade_alert(row)
     clock = (now or datetime.now(CN)).astimezone(CN)
     ident = row.get('id')
+    round_number = row.get('delivery_round')
+    if ident and type(round_number) is int and round_number > 0:
+        expires = parse_provider_time(row.get('expires_at'))
+        if expires is None:
+            source = parse_provider_time(row.get('quote_at')) or clock
+            session_end = datetime.combine(clock.date(), time(11, 30) if clock.hour < 12 else time(15), CN)
+            expires = min(source + timedelta(seconds=90), session_end)
+        dedup = f'live-trade:{ident}:{round_number}'
+        if _already_sent(output, clock.date().isoformat(), dedup):
+            return True
+        return enqueue_wechat_notice(output, category, title, subtitle, body, dedup_key=dedup,
+                                     expires_at=expires.isoformat(), now=clock)
     event_round = parse_provider_time(row.get('at')) or clock
     event_id = notification_event_id(category, ident, event_round.astimezone(CN).isoformat(timespec='seconds')) if ident else None
     return enqueue_wechat_notice(output, category, title, subtitle, body, event_id=event_id,
@@ -245,6 +311,80 @@ def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop
     return sent
 
 
+def check_wechat_channel_health(output, cfg, *, now=None, cal_ok=True, delivery=None, send_desktop=None):
+    """Send Mac desktop alerts when personal WeChat bot fails (ret=-2) or before open for keepalive."""
+    from wechat_delivery_status import channel_health, delivery_status
+
+    if send_desktop is None:
+        return 0
+    out = Path(output)
+    clock = (now or datetime.now(CN)).astimezone(CN)
+    if clock.weekday() >= 5 or not cal_ok:
+        return 0
+
+    prefs = wechat_preferences(cfg)
+    sound = ((cfg or {}).get('execution_preferences') or {}).get('native_sound') is True
+    day_str = clock.date().isoformat()
+    sent = 0
+
+    # 1) Pre-open keepalive reminders: 09:20-09:25 and 12:55-13:00
+    if prefs.get('keepalive_reminders'):
+        t = clock.time()
+        slot = None
+        if time(9, 20) <= t < time(9, 25):
+            slot = ('am', '09:20 上午开盘前')
+        elif time(12, 55) <= t < time(13, 0):
+            slot = ('pm', '12:55 下午开盘前')
+        if slot is not None:
+            key = f'wechat_keepalive|{day_str}|{slot[0]}'
+            if not _already_sent(out, day_str, key):
+                ok = send_desktop(
+                    '衡势 · 【微信机器人开盘前续命】',
+                    f'{slot[1]} · 刷新会话凭证',
+                    '请顺手在微信里给机器人发个“1”刷新 context_token，避免盘中止损提醒报 ret=-2 拒收。',
+                    sound=sound,
+                )
+                if ok is not False:
+                    _mark_sent(out, day_str, key)
+                    sent += 1
+
+    # 2) Live session ret=-2 / consecutive failure desktop alert (15-min cooldown)
+    if prefs.get('health_desktop_alert'):
+        t = clock.time()
+        in_watch = (time(9, 20) <= t <= time(11, 35)) or (time(12, 55) <= t <= time(15, 5))
+        if in_watch:
+            deliv = delivery if delivery is not None else delivery_status(now=clock)
+            health = channel_health(deliv)
+            if health.get('needs_keepalive'):
+                state_path = out / HEALTH_ALERT_FILE
+                st = _read_json(state_path, {})
+                last_at = None
+                if isinstance(st, dict) and st.get('date') == day_str and st.get('last_alert_at'):
+                    try:
+                        last_at = datetime.fromisoformat(str(st['last_alert_at'])).astimezone(CN)
+                    except ValueError:
+                        last_at = None
+                cooldown_ok = last_at is None or (clock - last_at).total_seconds() >= HEALTH_COOLDOWN_SECONDS
+                if cooldown_ok:
+                    n = health.get('consecutive_failures', 1)
+                    urgent = health.get('failed_urgent_count', 0)
+                    sub = f'连续 {n} 条拒收/过期' + (f'（含 {urgent} 条高危止损）' if urgent else '（ret=-2）')
+                    ok = send_desktop(
+                        '衡势 · 【微信推送失效预警】',
+                        sub,
+                        '个人微信机器人会话已过期（ret=-2），盘中提醒可能无法送达手机！请立刻在微信里给机器人发个“1”恢复。',
+                        sound=True,
+                    )
+                    if ok is not False:
+                        _write_json(state_path, {
+                            'date': day_str,
+                            'last_alert_at': clock.isoformat(timespec='seconds'),
+                            'last_failed_at': health.get('last_failed_at'),
+                        })
+                        sent += 1
+    return sent
+
+
 def queue_status(output):
     out = Path(output)
     qdir = out / QUEUE_DIRNAME
@@ -269,6 +409,7 @@ def queue_status(output):
             '做 T 高抛 / 接回 / 尾盘留现金收尾',
             '09:25 竞价跳空止损预案 & 14:40 尾盘清单',
             '热门板块大资金流入 & 持仓板块净流出预警',
+            '美股 VIX ≥ 28 / 30 / 35 恐慌脉冲预警',
             '开盘减仓 / 大A祖训 / 两市放量异动',
         ],
     }

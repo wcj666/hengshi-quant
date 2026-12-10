@@ -167,13 +167,29 @@ class Phase2V1Tests(unittest.TestCase):
             ('600003','手动排除',30,100,1), ('000006','*ST 风险',30,100,1),
             ('600004','时间过期',30,100,91), ('600005','没有成交',30,0,1),
             ('600006','未来时间',30,100,-1), ('600007','昨天行情',30,100,86400),
+            ('600008','最新价涨停',31,100,1), ('600009','没有卖一价格',32,100,1),
+            ('600010','没有卖一数量',33,100,1), ('600011','涨停价待核',34,100,1),
+            ('600012','卖一已到涨停',35,100,1),
         ]
+        book_overrides={
+            '600008': {'price': 11},
+            '600009': {'ask_price': 0},
+            '600010': {'ask_size': 0},
+            '600011': {'upper_limit': None},
+            '600012': {'ask_price': 11},
+        }
         frame=pd.DataFrame([
-            dict(code=code,name=name,pct=pct,amount=amount,price=10,
-                 source_timestamp=(now-timedelta(seconds=age)).isoformat())
+            {**dict(code=code,name=name,pct=pct,amount=amount,price=10,
+                    ask_price=10.01,ask_size=3,upper_limit=11,
+                    source_timestamp=(now-timedelta(seconds=age)).isoformat()),
+             **book_overrides.get(code,{})}
             for code,name,pct,amount,age in rows
         ])
-        service=LiveDailyObserve(lambda **kwargs: (frame, '', ['腾讯全市场批次超时']))
+        fetch_args=[]
+        def fetch(**kwargs):
+            fetch_args.append(kwargs)
+            return frame, '', ['腾讯全市场批次超时']
+        service=LiveDailyObserve(fetch)
         with TemporaryDirectory() as folder:
             root=Path(folder)
             output=root/'output'
@@ -196,7 +212,7 @@ class Phase2V1Tests(unittest.TestCase):
                 task=worker.call_args.kwargs
                 task['target'](*task['args'])
                 live=client.get('/api/daily-observe').get_json()
-                for hour,minute,phase in ((11,30,'break'),(15,0,'closed')):
+                for hour,minute,phase in ((11,30,'break'),(14,57,'auction'),(15,0,'closed')):
                     clock.now.return_value=now.replace(hour=hour,minute=minute)
                     paused=client.get('/api/daily-observe').get_json()
                     self.assertEqual(paused['phase'],phase)
@@ -207,9 +223,63 @@ class Phase2V1Tests(unittest.TestCase):
                          ['688001','301001','000002','600001','300001'])
         self.assertEqual(live['asof'],(now-timedelta(seconds=1)).isoformat())
         self.assertEqual(live['count'],5)
-        self.assertEqual(live['universe_count'],7)
+        self.assertEqual(live['universe_count'],12)
+        self.assertEqual(live['eligible_count'],5)
         self.assertEqual(live['invalid_rows'],4)
         self.assertTrue(live['coverage_partial'])
+        self.assertTrue(fetch_args[0]['include_order_book'])
+        self.assertEqual(live['shortlist'][0]['ask_price'],10.01)
+
+    def test_current_recommendations_recheck_daily_research_against_live_quotes(self):
+        from datetime import timedelta
+        from live_daily_observe import LiveDailyObserve
+        from stock_recommendations import BOARD_CACHE, RecommendationContext, build_recommendations
+
+        now = datetime(2026, 11, 26, 10, 5, tzinfo=phase2.CST)
+        today, yesterday = now.date().isoformat(), '2026-11-25'
+        setup = json.dumps({
+            'checks': [{'name': '趋势', 'passed': True}],
+            'evidence': {'amount20': 200_000_000, 'signal_volume_ratio5': 1.0},
+        })
+        daily = [{'股票代码': code, '股票名称': code, '日期': yesterday,
+                  '收盘': 9.5, '涨跌幅%': 1, 'V1形态证据': setup}
+                 for code in ('600001', '600002', '600003', '600004', '600005')]
+        frame = pd.DataFrame([
+            dict(code=code, name=code, price=10, pct=pct, amount=amount, ask_price=10.01,
+                 ask_size=3, upper_limit=11, source_timestamp=(now - timedelta(seconds=age)).isoformat())
+            for code, pct, amount, age in (
+                ('600001', 1, 200_000_000, 5), ('600002', -1, 500_000_000, 3),
+                ('600003', 1, 600_000_000, 91), ('600004', 9, 800_000_000, 2))
+        ])
+        meta = {'mode': 'live', 'scan_ok': True, 'verified_asof': yesterday,
+                'v1_screen': {'market_gate': 'blocked'}}
+        service = LiveDailyObserve(lambda **_: (frame, '', []))
+        with TemporaryDirectory() as folder:
+            context = RecommendationContext(folder)
+            (Path(folder) / BOARD_CACHE).write_text(json.dumps({
+                'day': yesterday, 'asof': now.isoformat(),
+                'industries': {'600001': '行业一', '600002': '行业二'},
+            }))
+            with patch('live_daily_observe.Thread') as worker, patch.object(context, 'market', return_value={}):
+                for checked_at in (now, now.replace(hour=11, minute=30), now.replace(hour=15)):
+                    live = service.read(checked_at, [today], {}, include_candidates=True)
+                    if checked_at == now:
+                        job = worker.call_args.kwargs
+                        job['target'](*job['args'])
+                        live = service.read(now, [today], {}, include_candidates=True)
+                    result = build_recommendations({}, meta, daily, live, context, now=checked_at,
+                                                   completed_day=yesterday)['strategies']
+                    expected = ['600002', '600001'] if checked_at == now else []
+                    for kind in ('mid', 'portfolio'):
+                        candidates = result[kind]['candidates']
+                        self.assertEqual([x['code'] for x in candidates], expected)
+                        for row in candidates:
+                            self.assertEqual(row['price'], 10)
+                            self.assertEqual(row['price_kind'], 'live')
+                            self.assertFalse(row['tradeable'])
+                            self.assertTrue(row['source_timestamp'].startswith(today + 'T'))
+                        if checked_at != now:
+                            self.assertIsNone(result[kind]['asof'])
 
     def test_scope_and_old_snapshot_filters_do_not_create_second_entry(self):
         universe=candidates();universe.loc[1,'code']='300001'

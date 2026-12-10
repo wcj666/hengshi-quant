@@ -50,13 +50,17 @@ def inventory_evidence(holdings, cfg, book, receipt, now):
     evidence_since = parse_provider_time(book.get('availability_verified_since'))
     evidence = {}
     for code, position in holdings.items():
+        if code in (book.get('sell_inventory_blockers') or {}):
+            continue
+        last_fill = max((stamp for stamp in (latest_fills.get(code), parse_provider_time(
+            (book.get('sell_inventory_since') or {}).get(code))) if stamp is not None), default=None)
         manual = (book.get('availability') or {}).get(code, {})
         checked = (receipt.get('positions') or {}).get(code, {})
         receipt_inventory = {'confirmed_at': receipt.get('broker_asof'),
                              'date': receipt_at.astimezone(CN).date().isoformat() if receipt_at else None,
                              'base_quantity': checked.get('quantity'), 'available_quantity': checked.get('available_quantity')}
         verified = [candidate for options in (manual, receipt_inventory)
-                    if (candidate := current_sell_inventory(position, options, now, last_fill=latest_fills.get(code)))
+                    if (candidate := current_sell_inventory(position, options, now, last_fill=last_fill))
                     and (evidence_since is None or candidate[0] >= evidence_since)]
         if verified:
             evidence[code] = max(verified, key=lambda item: item[0])
@@ -194,7 +198,7 @@ def build_reduction_preview(cfg, state, book, quantities, *, now=None, completed
     else:
         account_source, account_at = ('最近与台账匹配的券商快照', broker_at) if broker_at else ('本地持仓台账', None)
     inventory = inventory_evidence(holdings, cfg, book, receipt, now) if mode == 'live' else {}
-    synced = not any(c.get('date') == now.date().isoformat() and c.get('status') == 'open'
+    synced = not book.get('sell_inventory_blockers') and not any(c.get('date') == now.date().isoformat() and c.get('status') == 'open'
                      and c.get('ledger_sync_required') for c in book.get('cycles', []))
     cash = number(cfg.get('cash'))
     frozen_cash = number(cfg.get('frozen_cash', 0))

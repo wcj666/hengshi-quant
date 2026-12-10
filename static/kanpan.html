@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111e1e">
+  <title>衡势 · 在线看盘</title>
+  <link rel="stylesheet" href="/kanpan/style.css">
+  <script defer src="/kanpan/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">衡</span><span>衡势 · 在线看盘</span></div>
+      <button id="refresh" class="refresh" type="button">刷新</button>
+    </div>
+  </header>
+  <main class="shell">
+    <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+    <div id="dashboard">
+      <nav class="navigation" aria-label="看盘导航">
+        <a href="#market">大盘</a>
+        <a href="#sectors">热点板块</a>
+        <a href="#recommendations">推荐股</a>
+      </nav>
+      <section id="market" aria-labelledby="market-title">
+        <div class="section-head"><h1 id="market-title">大盘</h1><p id="market-time"></p></div>
+        <div id="market-content"></div>
+      </section>
+      <section id="sectors" aria-labelledby="sector-title">
+        <div class="section-head"><h2 id="sector-title">热点板块</h2><p id="sector-time"></p></div>
+        <div id="sector-content"></div>
+      </section>
+      <section id="recommendations" aria-labelledby="recommendation-title">
+        <div class="section-head"><h2 id="recommendation-title">推荐股</h2><p id="recommendation-time"></p></div>
+        <div class="tabs" role="tablist" aria-label="选股策略">
+          <button type="button" role="tab" id="tab-short" aria-controls="strategy" aria-selected="true" data-strategy="short">短线</button>
+          <button type="button" role="tab" id="tab-mid" aria-controls="strategy" aria-selected="false" tabindex="-1" data-strategy="mid">中线</button>
+          <button type="button" role="tab" id="tab-portfolio" aria-controls="strategy" aria-selected="false" tabindex="-1" data-strategy="portfolio">组合</button>
+          <button type="button" role="tab" id="tab-leader" aria-controls="strategy" aria-selected="false" tabindex="-1" data-strategy="leader">龙头</button>
+        </div>
+        <div id="strategy" class="card strategy" role="tabpanel" aria-labelledby="tab-short" tabindex="0"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

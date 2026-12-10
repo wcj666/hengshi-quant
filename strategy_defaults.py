@@ -1,8 +1,15 @@
 """Shared initialization parameters for V1 research and simulations."""
 
+import math
+
 V1_VERSION = '1.0'
 V1_EXIT_MODE = 'price_first'
 MAX_CONFIGURED_EXPOSURE_PCT = 80.0
+FIXED_STOP_PCT = 0.06
+WEAK_REBOUND_RISK_MULTIPLIER = 0.60
+CORRELATED_RISK_MULTIPLIER = 0.60
+PAUSE_BUDGET_FRACTION = 0.50
+REDUCE_BUDGET_FRACTION = 0.80
 V1_DEFAULTS = {
     'per_trade_risk': 150.0,
     'min_fees': 20.0,
@@ -58,12 +65,13 @@ def initial_v1_rules():
     }
 
 
+_V2_LOSS_BUDGET_PCT = 5.0
 V2_RECOMMENDED = {
     'sizing_mode': 'percent',
     'per_trade_risk_pct': 0.75,
-    'loss_budget_pct': 5.0,
-    'pause_drawdown_pct': 2.5,
-    'reduce_drawdown_pct': 4.0,
+    'loss_budget_pct': _V2_LOSS_BUDGET_PCT,
+    'pause_drawdown_pct': _V2_LOSS_BUDGET_PCT * PAUSE_BUDGET_FRACTION,
+    'reduce_drawdown_pct': _V2_LOSS_BUDGET_PCT * REDUCE_BUDGET_FRACTION,
     'max_per_trade_risk_yuan': None,
     'vol_target_pct': 15.0,
     'cppi_drawdown': True,
@@ -71,7 +79,7 @@ V2_RECOMMENDED = {
     'regime_sizing': True,
     'correlation_guard': True,
     'max_pair_correlation': 0.75,
-    'correlation_action': 'halve',
+    'correlation_action': 'halve',  # Legacy setting name, remains a 60% risk multiplier.
     'progressive_exposure': True,
     'dynamic_fee_reserve': True,
     'pullback_mode': 'vcp',
@@ -88,6 +96,26 @@ T_V2_RECOMMENDED = {
     'adaptive_atr': True,
     'strong_trend_guard': True,
 }
+
+
+def default_risk_percentages(loss_budget_pct=None):
+    """Defaults for missing percent settings, with drawdown lines tied to the budget."""
+    budget = loss_budget_pct if loss_budget_pct is not None else V2_RECOMMENDED['loss_budget_pct']
+    return {
+        'per_trade_risk_pct': V2_RECOMMENDED['per_trade_risk_pct'],
+        'loss_budget_pct': budget,
+        'pause_drawdown_pct': round(budget * PAUSE_BUDGET_FRACTION, 4),
+        'reduce_drawdown_pct': round(budget * REDUCE_BUDGET_FRACTION, 4),
+    }
+
+
+def initial_stop_limits(entry, atr14=None, *, adaptive=False):
+    """Return the minimum price distance and maximum fraction of Ecap."""
+    if not adaptive:
+        return 0.0, FIXED_STOP_PCT
+    if not entry or not atr14 or not math.isfinite(atr14) or atr14 <= 0:
+        return None
+    return 0.8 * atr14, min(0.08, max(0.03, 2.5 * atr14 / entry))
 
 
 def initial_v2_rules():

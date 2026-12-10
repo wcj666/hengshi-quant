@@ -1,0 +1,11 @@
+.search-box { display: flex; align-items: center; background: var(--card); border: 1rpx solid var(--line); border-radius: 16rpx; padding: 0 22rpx; height: 84rpx; margin-bottom: 20rpx; }
+.search-icon { margin-right: 14rpx; font-size: 28rpx; }
+.search-input { flex: 1; font-size: 26rpx; color: var(--text); }
+.clear-btn { color: var(--sub); padding: 10rpx 0 10rpx 16rpx; font-size: 26rpx; }
+.setup { text-align: center; padding: 50rpx 30rpx; }
+.ml8 { margin-left: 8rpx; }
+.ml10 { margin-left: 10rpx; }
+.chips { display: flex; flex-wrap: wrap; gap: 14rpx; }
+.chip { background: var(--card-2); border: 1rpx solid var(--line); border-radius: 12rpx; padding: 12rpx 18rpx; font-size: 24rpx; }
+.right { display: flex; align-items: baseline; }
+.card .tag { margin-top: 0; }

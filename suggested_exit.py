@@ -33,7 +33,7 @@ def _tick_round(value, tick, rounding):
 
 
 def _existing(plan):
-    if not isinstance(plan, dict):
+    if not isinstance(plan, dict) or plan.get('auto_cost_plan') is True:
         return None
     parsed = {k: _number(plan.get(k), positive=True) for k in _PRICE_KEYS}
     if any(v is None for v in parsed.values()):

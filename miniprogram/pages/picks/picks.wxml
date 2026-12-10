@@ -1,0 +1,96 @@
+<page-meta root-background-color="#0b0f17" />
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container recommendations">
+  <view class="picks-navigation">
+    <view class="strategy-tabs" aria-label="推荐股策略">
+      <view wx:for="{{tabs}}" wx:key="key" class="strategy-tab {{active === item.key ? 'selected' : ''}}"
+        aria-role="tab" aria-selected="{{active === item.key ? 'true' : 'false'}}"
+        data-key="{{item.key}}" bindtap="switchTab" hover-class="btn-hover">{{item.label}}</view>
+    </view>
+  </view>
+
+  <view wx:if="{{needSetup}}" class="card setup">
+    <view class="bold">连接衡势网关</view>
+    <view class="sub small mt8">{{error}}</view>
+    <button class="btn connect mt24" hover-class="btn-hover" bindtap="goSettings">去设置</button>
+  </view>
+  <view wx:elif="{{error && !raw}}" class="notice danger">
+    <view>{{error}}</view>
+    <view class="row mt16">
+      <view class="small-button" bindtap="retry" hover-class="btn-hover">重试</view>
+      <view class="small-button inline-button" bindtap="goSettings" hover-class="btn-hover">网关设置</view>
+    </view>
+  </view>
+  <block wx:elif="{{loading && !raw}}">
+    <view class="skeleton loading-policy"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{section}}">
+    <view class="card principle-card tone-{{section.tone}}">
+      <view class="between principle-top">
+        <view class="pill-status">{{statusLabel}}</view>
+        <button size="mini" class="small-button" loading="{{loading}}" disabled="{{loading}}" bindtap="retry" hover-class="btn-hover">刷新</button>
+      </view>
+      <view class="principle-label">第一性原则</view>
+      <view class="principle-text">{{section.principle}}</view>
+      <view wx:if="{{section.headline}}" class="market-headline">{{section.headline}}</view>
+      <view wx:if="{{section.metrics.length}}" class="metrics-grid">
+        <view wx:for="{{section.metrics}}" wx:key="label" class="metric">
+          <view class="metric-label">{{item.label}}</view>
+          <view class="metric-value num">{{item.value == null ? '待核验' : item.value}}</view>
+          <view wx:if="{{item.note}}" class="metric-note">{{item.note}}</view>
+        </view>
+      </view>
+      <view wx:if="{{section.criteria.length}}" class="logic">
+        <view class="metric-label">筛选依据</view>
+        <view wx:for="{{section.criteria}}" wx:key="*this" class="logic-line">{{item}}</view>
+      </view>
+      <view wx:if="{{section.action}}" class="action-line">
+        <text class="action-label">现在怎么办</text>
+        <text>{{section.action}}</text>
+      </view>
+      <view wx:if="{{section.quoteTime || section.source}}" class="source-line">
+        <text wx:if="{{section.quoteTime}}">行情 {{section.quoteTime}}</text>
+        <text wx:if="{{section.source}}">{{section.source}}</text>
+      </view>
+    </view>
+
+    <view class="section-title">
+      <text>当前候选</text>
+      <text class="s">{{section.candidates.length}} 只</text>
+    </view>
+    <view wx:for="{{section.candidates}}" wx:key="code" class="card candidate"
+      data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover" aria-role="button">
+      <view class="between candidate-top">
+        <view class="flex1">
+          <view class="candidate-title">
+            <text class="candidate-name">{{item.name || item.code}}</text>
+            <text class="candidate-code num">{{item.code}}</text>
+          </view>
+          <view wx:if="{{item.sector}}" class="sub small">{{item.sector}}</view>
+        </view>
+        <view class="candidate-price">
+          <view wx:if="{{f.has(item.price)}}" class="price num {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</view>
+          <view wx:if="{{f.has(item.pct)}}" class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+        </view>
+      </view>
+      <view wx:if="{{item.reason}}" class="candidate-reason">{{item.reason}}</view>
+      <view wx:for="{{item.details}}" wx:for-item="detail" wx:key="*this" class="candidate-detail">{{detail}}</view>
+      <view class="candidate-footer">
+        <view class="candidate-meta">
+          <text wx:if="{{item.tradeable === true && f.has(item.ask_price)}}">卖一 {{f.n(item.ask_price, 2)}}</text>
+          <text wx:if="{{item.tradeable === true && f.has(item.upper_limit)}}">涨停价 {{f.n(item.upper_limit, 2)}}</text>
+          <text wx:if="{{f.has(item.score)}}">策略分 {{f.n(item.score, 1)}}</text>
+          <text wx:if="{{item.source_timestamp}}">报价 {{f.time(item.source_timestamp)}}</text>
+        </view>
+        <text class="link">查看个股 ›</text>
+      </view>
+    </view>
+    <view wx:if="{{!section.candidates.length}}" class="card empty-state">当前没有符合条件的候选。</view>
+  </block>
+
+  <view wx:if="{{!needSetup}}" class="archive-link">
+    <view class="small-button" bindtap="openArchive" hover-class="btn-hover">查看盘后精选与 V1 策略 ›</view>
+  </view>
+</view>

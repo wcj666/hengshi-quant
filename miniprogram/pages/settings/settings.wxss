@@ -1,0 +1,5 @@
+.field .label { margin-bottom: 10rpx; }
+.input { background: var(--card-2); border: 1rpx solid var(--line); border-radius: 14rpx; padding: 20rpx 22rpx; font-size: 26rpx; color: var(--text); height: 84rpx; box-sizing: border-box; }
+.mt4 { margin-top: 6rpx; }
+.g-item { padding-top: 14rpx; border-top: 1rpx solid var(--line); }
+.g-item:first-of-type { border-top: none; padding-top: 0; }

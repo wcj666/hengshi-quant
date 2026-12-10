@@ -1,0 +1,151 @@
+<page-meta root-background-color="#0b0f17" />
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <view class="row market-brand">
+    <image class="market-brand-logo" src="/assets/brand-logo.png" mode="aspectFit" />
+    <text class="bold">衡势发财</text>
+  </view>
+
+  <!-- 未配置 / 错误 -->
+  <view wx:if="{{needSetup}}" class="card setup">
+    <view class="bold">还没有连接衡势网关</view>
+    <view class="sub small mt8">{{error}}</view>
+    <view class="btn mt24" hover-class="btn-hover" bindtap="goSettings">去设置</view>
+  </view>
+  <view wx:elif="{{error && !d}}" class="card">
+    <view class="notice danger" style="margin-bottom: 16rpx">{{error}}</view>
+    <view class="grid2">
+      <view class="btn" hover-class="btn-hover" bindtap="retry">重试</view>
+      <view class="btn ghost" hover-class="btn-hover" bindtap="goSettings">网关设置</view>
+    </view>
+  </view>
+
+  <block wx:if="{{loading && !d}}">
+    <view class="skeleton" style="height: 360rpx"></view>
+    <view class="skeleton"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{d}}">
+    <view wx:if="{{error}}" class="notice warn">{{error}}，当前显示上次数据</view>
+
+    <!-- 情绪温度 -->
+    <view class="card">
+      <view class="between">
+        <view>
+          <view class="card-title-t">情绪温度</view>
+          <view class="sub small">{{d.asof}} · {{trading ? '盘中' : '休市'}} {{f.time(d.updated_at)}} · <text class="link" bindtap="goSettings">设置</text></view>
+        </view>
+        <view class="temp">
+          <text class="num big {{tier.cls}}">{{f.n(d.sentiment.score, 0)}}</text>
+          <text class="sub small"> /100</text>
+        </view>
+      </view>
+      <view class="thermo mt16">
+        <view class="thermo-track"></view>
+        <view class="thermo-dot" style="left: {{f.w(d.sentiment.score, 100)}}%"></view>
+      </view>
+      <view class="between small muted mt8"><text>冰点</text><text>中性</text><text>过热</text></view>
+      <view class="headline mt16">
+        <text class="tag {{tier.cls === 'up' ? 'red' : tier.cls === 'down' ? 'green' : 'gold'}}">{{tier.label}}</text>
+        <text>{{d.sentiment.headline}}</text>
+      </view>
+      <view class="grid2 mt16">
+        <view class="cell">
+          <view class="k">建议仓位上限</view>
+          <view class="v num">{{f.n(d.sentiment.suggested_position_pct, 0)}}%</view>
+          <view class="d">趋势 {{f.n(d.sentiment.trend_position_pct, 0)}}% · 情绪 {{f.n(d.sentiment.sentiment_position_pct, 0)}}%</view>
+        </view>
+        <view class="cell">
+          <view class="k">两市成交额</view>
+          <view class="v num">{{f.n(d.stats.turnover_wan_yi, 2)}} 万亿</view>
+          <view class="d">炸板率 {{f.n(d.stats.broken_rate_pct, 1)}}%</view>
+        </view>
+        <view class="cell">
+          <view class="k">涨 / 跌家数</view>
+          <view class="v num"><text class="up">{{d.stats.advancing || '--'}}</text> : <text class="down">{{d.stats.declining || '--'}}</text></view>
+          <view class="d">上涨占比 {{f.n(d.stats.up_pct, 1)}}%</view>
+        </view>
+        <view class="cell">
+          <view class="k">涨停 / 跌停</view>
+          <view class="v num"><text class="up">{{d.stats.limit_up || 0}}</text> / <text class="down">{{d.stats.limit_down || 0}}</text></view>
+          <view class="d">昨涨停今均 {{f.p(d.stats.prev_zt_avg_pct)}}</view>
+        </view>
+      </view>
+      <!-- 涨跌分布条 -->
+      <view class="dist mt16">
+        <view class="dist-up" style="width: {{upW}}%"></view>
+        <view class="dist-flat" style="width: {{flatW}}%"></view>
+        <view class="dist-down"></view>
+      </view>
+    </view>
+
+    <!-- 情绪分项 -->
+    <view class="card">
+      <view class="card-title"><text class="t">情绪分项</text><text class="s">{{d.stats_time}}</text></view>
+      <view wx:for="{{d.sentiment.breakdown}}" wx:key="key" class="part">
+        <view class="between small">
+          <text>{{item.label}} <text class="muted">{{item.detail}}</text></text>
+          <text class="num">{{f.n(item.score, 1)}} / {{item.max}}</text>
+        </view>
+        <view class="bar mt8"><view class="fill" style="width: {{f.w(item.score, item.max)}}%; background: {{f.w(item.score, item.max) >= 60 ? '#f2495c' : f.w(item.score, item.max) >= 35 ? '#4c8dff' : '#f5b83d'}}"></view></view>
+      </view>
+    </view>
+
+    <!-- 主要指数 -->
+    <view class="section-title">
+      <text>主要指数 · 趋势护城河</text>
+      <text class="tag {{d.bull_count > 0 ? 'red' : 'green'}}">多头 {{d.bull_count || 0}}/{{d.total_indices}}</text>
+    </view>
+    <scroll-view scroll-x class="idx-scroll" enhanced show-scrollbar="{{false}}">
+      <view class="idx-card" wx:for="{{d.indices}}" wx:key="code">
+        <view class="between">
+          <text class="bold">{{item.name}}</text>
+          <text class="tag {{levelCls[item.status_level] || 'gray'}}">{{item.status}}</text>
+        </view>
+        <view class="num idx-price {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</view>
+        <view class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+        <view class="idx-meta small">
+          <view class="between"><text class="sub">MA20</text><text class="num {{f.c(item.ma20_diff_pct)}}">{{f.p(item.ma20_diff_pct)}}</text></view>
+          <view class="between"><text class="sub">MA60</text><text class="num {{f.c(item.ma60_diff_pct)}}">{{f.p(item.ma60_diff_pct)}}</text></view>
+          <view class="between"><text class="sub">20日动量</text><text class="num {{f.c(item.momentum_20d_pct)}}">{{f.p(item.momentum_20d_pct)}}</text></view>
+          <view class="between"><text class="sub">量能</text><text class="num">{{f.n(item.vol_ratio)}} · {{item.vol_label || '--'}}</text></view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <!-- 事件日历入口 -->
+    <view class="card event-entry" bindtap="goEvents" hover-class="btn-hover">
+      <view class="between">
+        <text class="bold">📅 本月核心事件</text>
+        <text class="link">全部 {{d.events.total_count || 0}} 项 ›</text>
+      </view>
+      <view wx:if="{{d.events.next}}" class="mt16">
+        <view class="row">
+          <text class="tag {{d.events.next.risk === 'high' ? 'red' : 'gold'}}">{{d.events.next.countdown}}</text>
+          <text class="flex1 ellipsis">{{d.events.next.title}}</text>
+        </view>
+        <view class="sub small mt8">{{d.events.next.date}} {{d.events.next.weekday}} {{d.events.next.time}} · {{d.events.next.risk_label}}</view>
+      </view>
+      <view wx:else class="sub small mt16">本月暂无待发生事件</view>
+      <view class="small muted mt8">高风险 {{d.events.high_risk_count || 0}} 项 · 待发生 {{d.events.upcoming_count || 0}} 项</view>
+    </view>
+
+    <!-- 板块资金 -->
+    <view class="card" wx:if="{{d.sectors.valid}}">
+      <view class="card-title"><text class="t">同花顺板块资金</text><text class="s">{{f.time(d.sectors.asof)}}</text></view>
+      <view class="seg">
+        <view wx:for="{{flowTabs}}" wx:key="key" class="it {{flowTab === index ? 'on' : ''}}" data-i="{{index}}" bindtap="switchFlow">{{item.label}}</view>
+      </view>
+      <view class="item between" wx:for="{{flowRows}}" wx:key="name">
+        <view class="flex1">
+          <view>{{item.name}} <text class="num small {{f.c(item.change_pct)}}">{{f.p(item.change_pct)}}</text></view>
+          <view class="small muted">领涨 {{item.leader_name || '--'}} {{f.p(item.leader_pct)}} <text wx:if="{{item.divergence_label}}" class="gold">· {{item.divergence_label}}</text></view>
+        </view>
+        <text class="num bold {{f.c(item.net_yi)}}">{{f.s(item.net_yi)}}亿</text>
+      </view>
+    </view>
+
+    <view class="footer-note">{{d.note}}</view>
+  </block>
+</view>

@@ -1,0 +1,100 @@
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <!-- 顶部第一性原理总纲 -->
+  <view class="card hero-card">
+    <view class="hero-title">🏛️ 大A祖训 · 第一性原理</view>
+    <view class="hero-formula">核心本质：稳健复利 = 识别情绪极值 × 严守风控红线</view>
+    <view class="grid3 mt16">
+      <view class="cell">
+        <view class="k">收录祖训</view>
+        <view class="v num">{{allRules.length}} 条</view>
+      </view>
+      <view class="cell">
+        <view class="k">今日触发</view>
+        <view class="v num {{matches.length > 0 ? 'up' : 'down'}}">{{matches.length}} 项</view>
+      </view>
+      <view class="cell">
+        <view class="k">监测状态</view>
+        <view class="v sm-v">{{(d && d.phase) || '离线参考'}}</view>
+      </view>
+    </view>
+    <view wx:if="{{d && d.coverage}}" class="small sub mt12">{{d.date}} · {{d.coverage}}</view>
+  </view>
+
+  <view wx:if="{{error}}" class="notice warn">实时监测暂未连接（{{error}}），以下展示核心祖训红线参考。</view>
+
+  <!-- 三大指数今开缺口 -->
+  <view wx:if="{{d && d.indices && d.indices.length}}" class="card">
+    <view class="card-title"><text class="t">开盘缺口核验</text><text class="s">检验「高开必跑」</text></view>
+    <view class="grid3">
+      <view wx:for="{{d.indices}}" wx:key="code" class="cell">
+        <view class="k">{{item.name}}</view>
+        <view class="v num sm-v {{f.c(item.gap_pct)}}">{{f.p(item.gap_pct)}}</view>
+        <view class="d num">开 {{f.n(item.open, 0)}}</view>
+      </view>
+    </view>
+  </view>
+
+  <!-- 今日实盘触发红线 -->
+  <block wx:if="{{matches.length}}">
+    <view class="section-title">
+      <text class="up">🚨 今日实盘触发红线</text>
+      <text class="s">自动对照指数与持仓</text>
+    </view>
+
+    <view wx:for="{{matches}}" wx:key="_k"
+      class="card hit-card {{item.severity === 'risk' ? 'hit-risk' : 'hit-watch'}}"
+      data-subject="{{item.subject}}" data-scope="{{item.scope}}" bindtap="openMatch">
+      <view class="between">
+        <view class="row">
+          <text class="tag {{item.severity === 'risk' ? 'red' : 'gold'}}" style="margin-top:0">{{item.scope}}</text>
+          <text class="small sub ml8">{{item.label}} · {{item.moment}}</text>
+        </view>
+        <text class="small num muted">#{{item.id}}</text>
+      </view>
+      <view class="bold hit-text mt12">「{{item.text}}」</view>
+      <view wx:if="{{item.evidence}}" class="small sub mt8">实盘证据：{{item.evidence}}</view>
+      <view wx:if="{{item.action}}" class="redline-box mt12">
+        <text class="up bold">纪律红线：</text>
+        <text>{{item.action}}</text>
+      </view>
+    </view>
+  </block>
+
+  <!-- 全部祖训分类筛选 -->
+  <view class="section-title">
+    <text>📜 全部祖训 · 红线标注</text>
+    <text class="s">{{filteredRules.length}} 条</text>
+  </view>
+
+  <scroll-view scroll-x class="group-scroll" enhanced show-scrollbar="{{false}}">
+    <view wx:for="{{groups}}" wx:key="*this"
+      class="g-pill {{activeGroup === item ? 'on' : ''}} {{item === '今日触发' ? 'hot' : ''}}"
+      data-g="{{item}}" bindtap="selectGroup">{{item}}</view>
+  </scroll-view>
+
+  <view wx:for="{{filteredRules}}" wx:key="id" class="card rule-card {{item.triggered ? 'is-hit' : ''}}">
+    <view class="between">
+      <view class="row flex1">
+        <text class="num idx-tag">{{item.id < 10 ? ('0' + item.id) : item.id}}</text>
+        <text class="tag ml8" style="margin-top:0">{{item.group}}</text>
+        <text wx:if="{{item.triggered}}" class="tag red ml8" style="margin-top:0">🔥 今日触发</text>
+      </view>
+    </view>
+
+    <view class="maxim-text bold mt12">{{item.text}}</view>
+    <view wx:if="{{item.triggered && item.hitText}}" class="small up mt6">触发标的：{{item.hitText}}</view>
+
+    <view class="principle-box mt12">
+      <text class="blue bold">第一性原理：</text>
+      <text>{{item.principle}}</text>
+    </view>
+
+    <view class="redline-box mt12">
+      <text class="up bold">🔴 触发红线：</text>
+      <text>{{item.condition}}</text>
+    </view>
+  </view>
+
+  <view class="footer-note">大A祖训来自衡势实盘纪律库，红线条件按公开指数与持仓日线/分时客观核验，仅作交易纪律提醒，不构成自动买卖指令。</view>
+</view>

@@ -1,4 +1,4 @@
-"""Rank today's in-session A-share quotes without using daily bars."""
+"""Rank advancing A-shares with in-session sell orders below the price limit."""
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
@@ -14,17 +14,18 @@ from quote_health import numeric, parse_provider_time
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 SOURCE = '腾讯公开行情'
-SCOPE = '沪深 A 股（含创业板、科创板，排除 ST 和退市类股票）'
+SCOPE = '沪深 A 股中当日上涨、卖一有挂单且股价和卖一价均低于涨停价的股票（排除 ST 和退市类股票）'
 SORT_RULE = '按当日涨幅排序，同涨幅按当日成交额排序'
 REFRESH_SECONDS = 60
 RETRY_SECONDS = 10
 MAX_QUOTE_AGE = timedelta(seconds=90)
+CLOSING_AUCTION = time(14, 57)
 STOCK_CODE = re.compile(r'(?:00\d|30[01]|60[0-5]|688)\d{3}')
 RISK_NAME = re.compile(r'ST|退', re.IGNORECASE)
 
 
 def _snapshot(fetch, day):
-    frame, _, errors = fetch(deadline_seconds=30, expected_day=day)
+    frame, _, errors = fetch(deadline_seconds=30, expected_day=day, include_order_book=True)
     rows = []
     invalid = 0
     for item in frame.to_dict('records'):
@@ -37,8 +38,13 @@ def _snapshot(fetch, day):
         if not name or not price or not amount or not stamp or not isfinite(pct):
             invalid += 1
             continue
+        ask = numeric(item.get('ask_price'))
+        upper = numeric(item.get('upper_limit'))
+        has_ask = numeric(item.get('ask_size')) is not None
+        eligible = bool(pct > 0 and has_ask and ask and upper and max(price, ask) < upper)
         rows.append((stamp, {'code': code, 'name': name, 'price': price, 'pct': float(pct),
-                            'amount': amount, 'source_timestamp': stamp.astimezone(SHANGHAI).isoformat()}))
+                            'amount': amount, 'ask_price': ask, 'upper_limit': upper,
+                            'source_timestamp': stamp.astimezone(SHANGHAI).isoformat()}, eligible))
     rows.sort(key=lambda entry: (-entry[1]['pct'], -entry[1]['amount'], entry[1]['code']))
     partial = any('批次超时' in error or '批次失败' in error for error in errors)
     return rows, invalid, partial
@@ -74,12 +80,12 @@ class LiveDailyObserve:
                 self._error = False
                 self._loading = False
 
-    def read(self, now, trading_dates, cfg):
+    def read(self, now, trading_dates, cfg, *, include_candidates=False):
         now = now.astimezone(SHANGHAI)
         day = now.date().isoformat()
         excluded = {str(code).zfill(6) for code in cfg.get('daily_excludes', [])}
         report = dict(phase='waiting', status='等待开盘，9:30 开始盘中检测', asof=None,
-                      shortlist=[], count=0, universe_count=0, invalid_rows=0,
+                      shortlist=[], count=0, universe_count=0, eligible_count=0, invalid_rows=0,
                       source=SOURCE, scope=SCOPE, sort_rule=SORT_RULE, excluded=sorted(excluded),
                       coverage_partial=False, refresh_failed=False, next_refresh_in=REFRESH_SECONDS)
         clock = now.time()
@@ -94,6 +100,9 @@ class LiveDailyObserve:
                         next_refresh_in=_until(now, time(13)))
         if clock >= time(15):
             return dict(report, phase='closed', status='今日已收盘，下个交易日开盘后恢复')
+        if clock >= CLOSING_AUCTION:
+            return dict(report, phase='auction', status='收盘集合竞价，盘中榜单已暂停',
+                        next_refresh_in=_until(now, time(15)))
 
         tick = monotonic()
         with self._lock:
@@ -111,9 +120,9 @@ class LiveDailyObserve:
         morning = clock < time(11, 30)
         session_open = time(9, 30) if morning else time(13)
         earliest = max(datetime.combine(now.date(), session_open, SHANGHAI), now - MAX_QUOTE_AGE)
-        fresh = [(stamp, row) for stamp, row in rows if earliest <= stamp <= now]
+        fresh = [entry for entry in rows if earliest <= entry[0] <= now]
         retry = 3 if loading else max(1, min(REFRESH_SECONDS, int(next_attempt - tick) + 1))
-        retry = min(retry, _until(now, time(11, 30) if morning else time(15)))
+        retry = min(retry, _until(now, time(11, 30) if morning else CLOSING_AUCTION))
         if not fresh:
             if loading:
                 return dict(report, status='正在抓取当日盘中行情', next_refresh_in=retry)
@@ -121,14 +130,18 @@ class LiveDailyObserve:
                         status='暂未收到有效的当日盘中行情', next_refresh_in=retry)
 
         watched = {str(item['code']).zfill(6) for item in cfg.get('watchlist', [])}
-        top = [row for _, row in fresh if row['code'] not in excluded][:5]
+        eligible = [row for _, row, qualifies in fresh if qualifies and row['code'] not in excluded]
         shortlist = [dict(row, rank=rank, in_watchlist=row['code'] in watched)
-                     for rank, row in enumerate(top, 1)]
-        status = '盘中强度排行' if shortlist else '当前没有符合观察范围的股票'
+                     for rank, row in enumerate(eligible[:5], 1)]
+        status = '盘中强势股 · 卖一有挂单' if shortlist else '当前没有符合盘口条件的上涨股票'
         if error:
             status = '行情刷新失败，显示仍在有效期内的盘中报价'
-        return dict(report, phase='live', status=status,
-                    asof=max(stamp for stamp, _ in fresh).astimezone(SHANGHAI).isoformat(),
-                    shortlist=shortlist, count=len(shortlist), universe_count=len(fresh),
-                    invalid_rows=invalid + len(rows) - len(fresh), coverage_partial=partial, refresh_failed=error,
-                    next_refresh_in=retry)
+        report.update(phase='live', status=status,
+                      asof=max(stamp for stamp, _, _ in fresh).astimezone(SHANGHAI).isoformat(),
+                      shortlist=shortlist, count=len(shortlist), universe_count=len(fresh), eligible_count=len(eligible),
+                      invalid_rows=invalid + len(rows) - len(fresh), coverage_partial=partial, refresh_failed=error,
+                      next_refresh_in=retry)
+        if include_candidates:
+            report['eligible_rows'] = eligible
+            report['fresh_rows'] = [row for _, row, _ in fresh if row['code'] not in excluded]
+        return report
