@@ -296,7 +296,10 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         data = body['data']
         self.assertNotIn('excluded', data)
-        self.assertEqual(tuple(data['strategies']), ('short', 'mid', 'portfolio', 'leader'))
+        self.assertEqual(
+            tuple(data['strategies']),
+            ('short', 'mid', 'portfolio', 'leader', 'bottom_fractal', 'uptrend_pullback'),
+        )
         leader = data['strategies']['leader']
         self.assertNotIn('positions', leader)
         self.assertEqual(leader['metrics'], [{'label': '炸板率', 'value': None, 'note': None}])
@@ -345,6 +348,56 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body['data']['matches'][0]['id'], 11)
         self.assertEqual(body['data']['rules'][0]['group'], '开盘观察')
+
+    def test_v1_row_mapping_portfolio_frozen_cash_etf_and_pack_ignore(self):
+        v1 = g._v1_row({
+            'code': '600988', 'name': '赤峰黄金', 'close': 40.5, 'pct': 7.57,
+            'trigger_price': 39.5, 'entry_price': 40.2, 'stop_loss': 38.48,
+            'take_profit_1': 44.5, 'entry_status': '等待回踩', 'entry_reason': '放量突破',
+        })
+        self.assertEqual(v1['trigger'], 39.5)
+        self.assertEqual(v1['entry_cap'], 40.2)
+        self.assertEqual(v1['stop'], 38.48)
+        self.assertEqual(v1['target1'], 44.5)
+        self.assertEqual(v1['label'], '等待回踩')
+        self.assertEqual(v1['reasons'], ['放量突破'])
+
+        # Frozen cash included + stale stop_breached cleared on live recovery
+        st = {
+            'fresh': False,
+            'risk': {
+                'cash': 600.0, 'frozen_cash': 200.0, 'equity': 1300.0, 'exposure': 500.0,
+                'positions': [{
+                    'code': '600641', 'name': '先导基电', 'type': 'stock', 'quantity': 100,
+                    'cost': 5.0, 'price': 4.5, 'value': 450.0, 'stop_breached': True,
+                    'levels': {'stop_loss': 4.8},
+                }],
+            },
+        }
+        p = g.shape_portfolio(st, ths_quotes={'600641': {'price': 5.2, 'prev_close': 5.0, 'pct': 4.0}})
+        self.assertEqual(p['account']['equity'], 1320.0)
+        self.assertEqual(p['account']['frozen_cash'], 200.0)
+        self.assertFalse(p['positions'][0]['stop_breached'])
+
+        # Unpriced ETF must NOT be silently summed as 0 or hide stale flag
+        st_etf = {
+            'fresh': False,
+            'risk': {
+                'cash': 1000.0, 'equity': None, 'exposure': None,
+                'positions': [
+                    {'code': '600641', 'name': '先导基电', 'type': 'stock', 'quantity': 100, 'cost': 5.0, 'price': None, 'value': None},
+                    {'code': '518880', 'name': '黄金ETF', 'type': 'etf', 'quantity': 100, 'cost': 7.5, 'price': None, 'value': None},
+                ],
+            },
+        }
+        p_etf = g.shape_portfolio(st_etf, ths_quotes={'600641': {'price': 5.5, 'prev_close': 5.0, 'pct': 10.0}})
+        self.assertFalse(p_etf['fresh'])
+        self.assertIsNone(p_etf['account']['equity'])
+
+        # project.config.json must ignore utils/local.js so production tokens are never bundled
+        proj_cfg = json.loads((Path(__file__).resolve().parent / 'miniprogram' / 'project.config.json').read_text(encoding='utf-8'))
+        ignored = {item.get('value') for item in (proj_cfg.get('packOptions') or {}).get('ignore') or [] if isinstance(item, dict)}
+        self.assertIn('utils/local.js', ignored)
 
 
 if __name__ == '__main__':

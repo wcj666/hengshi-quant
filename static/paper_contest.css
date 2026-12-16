@@ -5,6 +5,8 @@
 .st-banner-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:10px}
 .st-banner-actions{display:flex;align-items:center}
 .st-gate-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.st-gate-row[hidden]{display:none}
+#st-entry-risk-status{white-space:normal;overflow-wrap:anywhere}
 .st-rule-summary{font-size:12px;color:#68788f}
 .badge{display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
 .neutral-badge{background:#edf1f6;color:#52647c}

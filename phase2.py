@@ -587,15 +587,27 @@ def main():
         except BlockingIOError:
             print('已有扫描正在运行，请稍后查看结果',file=sys.stderr)
             return 75
-        # A crash or interruption leaves the old report unavailable.
-        record_scan_failure(OUT,args.mode,'扫描进行中，等待本次结果')
+        running_marker = OUT / 'scan_running.json'
         try:
-            run_scan(args,load_config(args.config))
+            write(running_marker, {
+                'running': True, 'mode': args.mode,
+                'started_at': datetime.now(CST).isoformat(timespec='seconds'),
+                'message': '扫描进行中，等待本次结果',
+            })
+        except OSError:
+            pass
+        try:
+            run_scan(args, load_config(args.config))
         except Exception as exc:
-            message=f'扫描失败：{exc}'
-            record_scan_failure(OUT,args.mode,message)
-            print(message,file=sys.stderr)
+            message = f'扫描失败：{exc}'
+            record_scan_failure(OUT, args.mode, message)
+            print(message, file=sys.stderr)
             return 2
+        finally:
+            try:
+                running_marker.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 

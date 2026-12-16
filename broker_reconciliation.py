@@ -174,8 +174,23 @@ def _sync_cost_plans(cfg, existing, positions, *, stamp, apply_plans):
             'action_label': (label if apply_plans or action in ('preserved_manual', 'unchanged') else '仅参考预览'),
         }
         if apply_plans and action in ('created', 'rebuilt_rebuy', 'updated'):
-            new_plan = build_cost_auto_plan(cfg, pos, synced_asof=stamp.isoformat(), prior_plan=prior)
+            new_plan = build_cost_auto_plan(
+                cfg, pos, synced_asof=stamp.isoformat(), prior_plan=prior,
+                preserve_stop_floor=bool(was_held and action == 'updated'),
+            )
             if new_plan:
+                prior_qty = int((existing.get(code) or {}).get('quantity') or 0)
+                prior_stop = prior.get('stop_loss') if isinstance(prior, dict) else None
+                if (was_held and pos['quantity'] > prior_qty and isinstance(prior_stop, (int, float))
+                        and levels['cost'] <= float(prior_stop)):
+                    new_plan['add_on_warning'] = '下跌通道破位补仓警告：已锁定原固定止损，绝不随补仓下移'
+                cost_levels[code].update({
+                    'stop_loss': new_plan['stop_loss'],
+                    'take_profit_1': new_plan['take_profit_1'],
+                    'take_profit_2': new_plan['take_profit_2'],
+                    'stop_floor_locked': bool(new_plan.get('stop_floor_locked')),
+                    'add_on_warning': new_plan.get('add_on_warning'),
+                })
                 next_plans[code] = new_plan
                 plan_changes.append({
                     'code': code,
@@ -186,6 +201,8 @@ def _sync_cost_plans(cfg, existing, positions, *, stamp, apply_plans):
                     'stop_loss': new_plan['stop_loss'],
                     'take_profit_1': new_plan['take_profit_1'],
                     'take_profit_2': new_plan['take_profit_2'],
+                    'stop_floor_locked': bool(new_plan.get('stop_floor_locked')),
+                    'add_on_warning': new_plan.get('add_on_warning'),
                 })
     if apply_plans:
         for code in sorted(set(existing) - set(positions)):
@@ -351,6 +368,15 @@ def register_broker_reconciliation(app, *, output, config, save_config, trade_si
                 if not hmac.compare_digest(body['token'].encode(), signed.encode()):
                     return jsonify(error='本地台账或预览数据发生变化，请重新预览。'), 409
                 save_config(updated)
+                if name == 'broker-snapshot':
+                    try:
+                        import strategy_runtime as _sr
+                        snap = result.get('snapshot') if isinstance(result, dict) else None
+                        total_assets = (snap or {}).get('total_assets') if isinstance(snap, dict) else None
+                        if _sr.enabled(updated) and isinstance(total_assets, (int, float)) and total_assets > 0:
+                            _sr.observe(output, updated, float(total_assets), reconcile=True)
+                    except Exception:
+                        pass
             reply = message(result) if callable(message) else message
             return jsonify(ok=True, message=reply)
 

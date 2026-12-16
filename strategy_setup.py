@@ -115,7 +115,7 @@ def build_setup(hist, benchmark_hist, asset_type='stock', name='', tick_size=Non
           '沪深300完整日收盘须高于MA20，MA20须高于5个交易日前')
     check('趋势', ma20.iloc[-1] > ma60.iloc[-1] and ma20.iloc[-1] > ma20.iloc[-6],
           '标的MA20须在MA60之上且高于5个交易日前')
-    pull = x.iloc[-4:-1]
+    pull = x.iloc[-6:-1] if pullback_mode == 'vcp' else x.iloc[-4:-1]
     pv3, pv5 = float(v.iloc[-4:-1].mean()), float(v.iloc[-9:-4].mean())
     range_pct = (h - low) / c
     late_range = float(range_pct.iloc[-4:-1].mean())

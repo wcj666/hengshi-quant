@@ -11,21 +11,6 @@
     <view class="pill-btn" hover-class="btn-hover" bindtap="refreshNow">刷新</view>
   </view>
 
-  <!-- 黄金铁律 & 大A祖训 快捷入口 -->
-  <view class="grid2 quick-entries">
-    <view class="q-card q-gold" bindtap="goRules" hover-class="btn-hover">
-      <view class="q-title">📜 A股黄金铁律</view>
-      <view class="q-sub">7不买 · 3不卖 · 图解</view>
-    </view>
-    <view class="q-card q-blue" bindtap="goMaxims" hover-class="btn-hover">
-      <view class="between">
-        <view class="q-title">🏛️ 大A祖训</view>
-        <text wx:if="{{maximHits > 0}}" class="q-badge num">{{maximHits}}</text>
-      </view>
-      <view class="q-sub">第一性原理 · 红线标注</view>
-    </view>
-  </view>
-
   <view wx:if="{{needSetup}}" class="card setup">
     <view class="bold">还没有连接衡势网关</view>
     <view class="sub small mt8">{{error}}</view>
@@ -40,8 +25,20 @@
   </block>
 
   <block wx:if="{{d}}">
-    <view wx:if="{{error}}" class="notice warn">{{error}}，当前显示上次数据</view>
+    <view wx:if="{{error}}" class="notice warn">{{error}}</view>
+    <view wx:if="{{brokerStaleDays >= 1}}" class="notice warn">⚠ 券商持仓台账已滞后 {{brokerStaleDays}} 天（上次 {{brokerStamp || '--'}}），请及时在电脑端上传最新持仓截图同步。</view>
     <view wx:if="{{!d.fresh}}" class="notice warn">{{d.fresh_reason || '行情快照未刷新，数据仅供参考'}}</view>
+
+    <!-- 置顶破止损 / 临近止损红橙风险条 -->
+    <view wx:for="{{urgentPositions}}" wx:key="code" class="notice {{item.stop_breached ? 'danger' : 'warn'}}"
+      data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail">
+      <view class="bold">
+        {{item.stop_breached ? '🚨 已破固定止损' : '⚠ 临近止损警戒'}} · {{item.name}}（{{item.code}}）
+      </view>
+      <view class="small mt4">
+        现价 {{f.n(item.price, 2)}} vs 止损 {{f.n(item.stop_loss, 2)}}（距离 {{f.p(item.stop_distance_pct, 2)}}），点击立即复核 ›
+      </view>
+    </view>
 
     <!-- 账户总览卡片 -->
     <view class="card">
@@ -66,14 +63,14 @@
           <view class="d num">{{f.p(d.account.change_vs_baseline_pct)}} · 基准 {{f.money(d.account.baseline, 0)}}</view>
         </view>
         <view class="cell">
-          <view class="k">{{d.account.daily_pnl_source === 'broker_snapshot' ? '券商当日参考盈亏' : '当日估算盈亏'}}</view>
+          <view class="k">{{d.account.daily_pnl_source === 'broker_snapshot' || d.account.daily_pnl_source === 'broker_snapshot_marked' ? '券商当日参考盈亏' : '当日估算盈亏'}}</view>
           <view class="v num {{f.c(d.account.daily_pnl)}}">{{f.money(d.account.daily_pnl, 2, true)}}</view>
           <view class="d num">当日 {{f.p(d.account.daily_pct)}}</view>
         </view>
         <view class="cell">
-          <view class="k">持仓浮动盈亏</view>
-          <view class="v num {{f.c(d.account.floating_pnl)}}">{{f.money(d.account.floating_pnl, 2, true)}}</view>
-          <view class="d num">浮动 {{f.p(d.account.floating_pct)}}</view>
+          <view class="k">{{f.has(d.account.broker_total_pnl) ? '券商总盈亏' : '持仓浮动盈亏'}}</view>
+          <view class="v num {{f.c(f.has(d.account.broker_total_pnl) ? d.account.broker_total_pnl : d.account.floating_pnl)}}">{{f.money(f.has(d.account.broker_total_pnl) ? d.account.broker_total_pnl : d.account.floating_pnl, 2, true)}}</view>
+          <view class="d num">{{f.has(d.account.broker_total_pnl) ? ('持仓浮盈 ' + f.money(d.account.floating_pnl, 2, true)) : ('浮动 ' + f.p(d.account.floating_pct))}}</view>
         </view>
         <view class="cell">
           <view class="k">持仓数量 / 仓位</view>
@@ -91,7 +88,7 @@
     </view>
 
     <!-- 风险告警条 -->
-    <view wx:for="{{d.alerts}}" wx:key="detail" class="notice danger" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail">
+    <view wx:for="{{d.alerts}}" wx:key="index" class="notice danger" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail">
       <view class="bold">⚠ {{item.name}}（{{item.code}}）· {{item.type}}</view>
       <view class="small mt4">{{item.detail}}</view>
     </view>
@@ -102,13 +99,13 @@
       <text class="s">点击标的进入全面诊断</text>
     </view>
 
-    <view wx:for="{{d.positions}}" wx:key="code" class="card pos-card {{item.stop_breached ? 'breach' : ''}}">
+    <view wx:for="{{d.positions}}" wx:key="code" class="card pos-card {{item.stop_breached ? 'breach' : (item.near_stop ? 'near' : '')}}">
       <view class="between" data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
         <view class="row">
           <text class="bold pos-name">{{item.name}}</text>
           <text class="sub small num ml10">{{item.code}}</text>
-          <text class="tag {{item.stop_breached || item.exit_action === 'exit' ? 'red' : 'green'}} ml10">
-            {{item.stop_breached ? '破止损' : (item.exit_action === 'exit' ? '退出复核' : '持有')}}
+          <text class="tag {{item.stop_breached || item.exit_action === 'exit' ? 'red' : (item.near_stop || item.exit_action === 'reduce' || item.exit_action === 'review' ? 'gold' : 'green')}} ml10">
+            {{item.stop_breached ? '破止损' : (item.near_stop ? '临近止损' : (item.exit_action === 'exit' ? '退出复核' : (item.exit_action === 'reduce' ? '减仓/止盈' : (item.exit_action === 'review' ? '复核提醒' : '持有'))))}}
           </text>
         </view>
         <view class="right-col">
@@ -119,7 +116,8 @@
 
       <view class="pos-grid mt16">
         <view class="between small">
-          <text class="sub">股数</text><text class="num bold">{{item.quantity}}</text>
+          <text class="sub">持仓 / 可卖</text>
+          <text class="num bold">{{item.quantity}}{{f.has(item.available_quantity) ? (' / ' + item.available_quantity) : ''}}</text>
         </view>
         <view class="between small">
           <text class="sub">浮动盈亏</text>
@@ -135,11 +133,23 @@
         </view>
       </view>
 
+      <!-- 距止损安全垫进度条 -->
+      <view wx:if="{{f.has(item.stop_distance_pct)}}" class="stop-meter mt12">
+        <view class="between small">
+          <text class="sub">距止损安全垫</text>
+          <text class="num bold {{item.stop_breached ? 'down' : (item.near_stop ? 'gold' : 'up')}}">{{f.p(item.stop_distance_pct, 2)}}</text>
+        </view>
+        <view class="bar mt6">
+          <view class="fill {{item.stop_breached ? 'danger' : (item.near_stop ? 'warn' : 'ok')}}" style="width: {{item.safeBarPct}}%"></view>
+        </view>
+      </view>
+
       <view wx:if="{{f.has(item.stop_loss) || item.industry}}" class="row wrap mt12">
         <text wx:if="{{f.has(item.stop_loss)}}" class="tag {{item.stop_breached ? 'red' : 'gray'}}">止损 {{f.n(item.stop_loss, 2)}}</text>
         <text wx:if="{{f.has(item.take_profit_1)}}" class="tag gold">一止盈 {{f.n(item.take_profit_1, 2)}}</text>
+        <text wx:if="{{f.has(item.take_profit_2)}}" class="tag gray">二止盈 {{f.n(item.take_profit_2, 2)}}</text>
         <text wx:if="{{item.industry}}" class="tag {{item.industry_risk ? 'gold' : 'gray'}}">
-          {{item.industry}}{{item.industry_risk ? (' · ' + item.industry_risk) : ''}}
+          {{item.industry}}{{f.has(item.industry_net_yi) ? (' ' + f.s(item.industry_net_yi) + '亿') : ''}}{{item.industry_risk ? (' · ' + item.industry_risk) : ''}}
         </text>
       </view>
 
@@ -165,6 +175,34 @@
           <text class="num bold {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</text>
           <text class="num small ml10 {{f.c(item.pct)}}">{{f.p(item.pct)}}</text>
         </view>
+      </view>
+    </view>
+
+    <!-- 快捷工具与纪律参考（下移至持仓之后，不抢占首屏风控位） -->
+    <view class="section-title">
+      <text>模拟盘与纪律工具</text>
+      <text class="s">短线验证 · 风控红线</text>
+    </view>
+    <view class="q-card q-green mb16" bindtap="goPaper" hover-class="btn-hover">
+      <view class="between">
+        <view>
+          <view class="q-title">⚡ 短线自动模拟仓</view>
+          <view class="q-sub">查看独立虚拟短线净值、持仓止盈止损与实盘化成交记录</view>
+        </view>
+        <text class="link">进入 ›</text>
+      </view>
+    </view>
+    <view class="grid2 quick-entries">
+      <view class="q-card q-gold" bindtap="goRules" hover-class="btn-hover">
+        <view class="q-title">📜 A股黄金铁律</view>
+        <view class="q-sub">7不买 · 3不卖 · 图解</view>
+      </view>
+      <view class="q-card q-blue" bindtap="goMaxims" hover-class="btn-hover">
+        <view class="between">
+          <view class="q-title">🏛️ 大A祖训</view>
+          <text wx:if="{{maximHits > 0}}" class="q-badge num">{{maximHits}}</text>
+        </view>
+        <view class="q-sub">第一性原理 · 红线标注</view>
       </view>
     </view>
 

@@ -216,6 +216,14 @@ assert.ok($('daily-pill').textContent.includes('10:04:02'));
 assert.ok($('daily-excludes').textContent.includes('600199'));
 assert.ok($('recommend-action').textContent.includes('先核对分时承接'));
 assert.ok($('recommend-criteria-list').innerHTML.includes('使用当天行情'));
+DAILY={strategies:{short:{...active,status:'watch',headline:'大盘待核验',action:'暂停新增',
+ candidates:active.candidates.map(row=>({...row,tradeable:false}))}}};
+renderDailyObserve();
+const observed=$('daily-list').innerHTML;
+assert.ok(observed.includes('600150')&&observed.includes('仅观察'));
+assert.ok(!observed.includes('600148')&&!observed.includes('600149'));
+assert.ok($('recommend-action').textContent.includes('暂停新增'));
+DAILY=result;
 tabs[1].events.click();
 assert.equal(tabs[1].attrs['aria-selected'],'true');
 assert.equal($('recommend-panel')['aria-labelledby'],'recommend-tab-mid');

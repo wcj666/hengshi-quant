@@ -558,7 +558,7 @@ async function enableSound() {
 
 function livePolling() {
   refresh();
-  setInterval(refresh, 10000);
+  setInterval(() => { if (!document.hidden) refresh(); }, 10000);
   setInterval(checkExpiry, 1000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
@@ -761,7 +761,7 @@ function init() {
   });
   livePolling();
   review();
-  setInterval(review, 60000);
+  setInterval(() => { if (!document.hidden) review(); }, 60000);
 }
 document.addEventListener('DOMContentLoaded',init);
 })();

@@ -136,6 +136,7 @@ class Top3UpgradesTests(unittest.TestCase):
             self.assertEqual(r2.iloc[0]['name'], '半导体')
             self.assertEqual(float(r2.iloc[0]['近5日RS%']), 5.1)  # 2.4 + 2.7
 
+            (out / 'strategy_calendar.json').write_text(json.dumps({'verified': True, 'dates': ['2026-11-30']}))
             # V2 market_regime detects narrow rally: strong bull index + weak breadth (30%) -> weak_rebound!
             dates = pd.bdate_range(end='2026-11-30', periods=80)
             bench_rows = [
@@ -490,6 +491,288 @@ class Top3UpgradesTests(unittest.TestCase):
             after = screenshot_inbox.scan_inbox(out, inbox_dir=inbox)
             self.assertFalse(after['has_new'])
             self.assertEqual(after['files'], [])
+
+
+    def test_v2_risk_hardening_fixes(self):
+        from portfolio_risk_overlay import combine_risk_scaling
+        from strategy_setup import build_setup
+        from wechat_queue import dispatch_timed_reminders
+
+        # 1) CPPI and stepped drawdown_scaling are mutually exclusive
+        with self.assertRaises(ValueError):
+            strategy_runtime.validate_v2_settings({'cppi_drawdown': True, 'drawdown_scaling': True})
+
+        # 2) combine_risk_scaling blocks stale benchmark regime and respects dynamic fee_floor
+        base_settings = {'per_trade_risk': 50.0, 'max_exposure_pct': 60.0, 'fee_reserve': 20.0}
+        stale_overlay = combine_risk_scaling(
+            base_settings,
+            regime_info={'regime': 'stale', 'label': '沪深300日线过期', 'risk_multiplier': 0.0, 'exposure_cap_pct': 0.0},
+            regime_sizing=True,
+        )
+        self.assertTrue(stale_overlay['blocked'])
+        self.assertEqual(stale_overlay['per_trade_risk'], 0.0)
+
+        dyn_overlay = combine_risk_scaling(
+            base_settings,
+            cppi_info={'enabled': True, 'risk_multiplier': 0.25, 'exposure_cap_pct': 40.0, 'reason': 'CPPI'},
+            fee_floor=10.0,
+        )
+        self.assertEqual(dyn_overlay['per_trade_risk'], 12.5)
+        flat_overlay = combine_risk_scaling(
+            base_settings,
+            cppi_info={'enabled': True, 'risk_multiplier': 0.25, 'exposure_cap_pct': 40.0, 'reason': 'CPPI'},
+        )
+        self.assertEqual(flat_overlay['per_trade_risk'], 21.0)
+
+        # 3) _account_view marks stale benchmark and fails closed when calendar is verified
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            dates = pd.bdate_range(end='2026-12-01', periods=82)
+            (out / 'strategy_calendar.json').write_text(
+                json.dumps({'verified': True, 'dates': [d.strftime('%Y-%m-%d') for d in dates]}),
+                encoding='utf-8',
+            )
+            bench_rows = [
+                {'date': d.strftime('%Y-%m-%d'), 'open': 3500 + i * 5.0, 'high': 3510 + i * 5.0,
+                 'low': 3490 + i * 5.0, 'close': 3505 + i * 5.0, 'volume': 1e8}
+                for i, d in enumerate(dates[:-2])  # ends 2026-11-27 while expected is 2026-11-30
+            ]
+            ev_dir = out / 'strategy_evidence'
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / 'benchmark.json').write_text(json.dumps({'history': bench_rows}), encoding='utf-8')
+            cfg = {'positions': [], 'cash': 100000.0,
+                   'strategy_v1': {'enabled': True, 'regime_sizing': True, 'vol_target_pct': 15.0}}
+            acct = strategy_runtime.get_account(out, cfg, now=datetime(2026, 12, 1, 10, 0, tzinfo=CST))
+            self.assertTrue(acct['benchmark_stale'])
+            self.assertEqual(acct['market_regime']['regime'], 'stale')
+            self.assertTrue(acct['vol_target']['stale'])
+
+        # 4) VCP pullback stop window covers full 5-day pullback (T-5..T-1)
+        dates = pd.bdate_range(end='2026-11-30', periods=130)
+        closes = [10.0 + i * 0.05 for i in range(130)]
+        lows = [c - 0.15 for c in closes]
+        highs = [c + 0.15 for c in closes]
+        lows[-6] = closes[-6] - 0.45  # T-5 has the lowest pullback low
+        hist = pd.DataFrame({
+            'date': dates, 'open': closes, 'high': highs, 'low': lows,
+            'close': closes, 'volume': [200_000] * 130, 'amount': [2e8] * 130,
+        })
+        bench = pd.DataFrame({
+            'date': dates, 'open': [3000 + i * 2.0 for i in range(130)],
+            'high': [3010 + i * 2.0 for i in range(130)], 'low': [2990 + i * 2.0 for i in range(130)],
+            'close': [3005 + i * 2.0 for i in range(130)], 'volume': [1e8] * 130,
+        })
+        setup = build_setup(hist, bench, name='测试股', now=datetime(2026, 11, 30, 15, 30, tzinfo=CST),
+                            pullback_mode='vcp')
+        self.assertEqual(len(setup['evidence']['pullback_dates']), 5)
+        self.assertAlmostEqual(setup['evidence']['pullback_low'], lows[-6], places=6)
+
+        # 5) 14:40 closeout skips build_actions when neither WeChat queue nor desktop notifier is active
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            cfg = {'positions': [], 'cash': 100000.0, 'strategy_v1': {'enabled': True}}
+            with patch('action_center.build_actions', side_effect=AssertionError('should not be called')):
+                sent = dispatch_timed_reminders(
+                    out, cfg, {'mode': 'live', 'calendar_ok': True}, {},
+                    now=datetime(2026, 12, 1, 14, 45, tzinfo=CST), send_desktop=None,
+                )
+            self.assertEqual(sent, 0)
+
+    def test_recommendation_lists_four_strategy_upgrades(self):
+        import math
+        from daily_observe import select_research
+        import stock_recommendations as sr
+
+        now = datetime(2026, 12, 10, 10, 30, tzinfo=CST)
+        ts = now.isoformat()
+        cfg = {
+            'positions': [{'code': '002080', 'name': '中材科技', 'quantity': 400, 'sector': '电子'}],
+            'watchlist': [],
+            'daily_excludes': [],
+        }
+
+        # 1) 短线 (_short): excludes held code, >7.5% mainboard / >12% 20cm high-chase,
+        # >2.8% pullback from intraday high, and <1.5亿 illiquid names.
+        eligible_rows = [
+            {'code': '002080', 'name': '中材科技', 'price': 20.8, 'open': 20.0, 'high': 20.9,
+             'pct': 4.0, 'amount': 3e8, 'ask_price': 20.81, 'upper_limit': 22.0, 'source_timestamp': ts},
+            {'code': '600001', 'name': '主板追高', 'price': 10.92, 'open': 10.2, 'high': 10.95,
+             'pct': 9.2, 'amount': 4e8, 'ask_price': 10.93, 'upper_limit': 11.0, 'source_timestamp': ts},
+            {'code': '300001', 'name': '创业板追高', 'price': 22.9, 'open': 21.0, 'high': 23.0,
+             'pct': 14.5, 'amount': 4e8, 'ask_price': 22.91, 'upper_limit': 24.0, 'source_timestamp': ts},
+            {'code': '600002', 'name': '冲高回撤', 'price': 10.0, 'open': 9.9, 'high': 10.5,
+             'pct': 4.0, 'amount': 3e8, 'ask_price': 10.01, 'upper_limit': 10.6, 'source_timestamp': ts},
+            {'code': '600003', 'name': '小成交额', 'price': 10.0, 'open': 9.9, 'high': 10.05,
+             'pct': 4.0, 'amount': 1e8, 'ask_price': 10.01, 'upper_limit': 10.6, 'source_timestamp': ts},
+            {'code': '600004', 'name': '甜点主板', 'price': 10.42, 'open': 10.1, 'high': 10.45,
+             'pct': 4.2, 'amount': 3.2e8, 'ask_price': 10.43, 'upper_limit': 11.0, 'source_timestamp': ts},
+            {'code': '300002', 'name': '甜点20cm', 'price': 21.16, 'open': 20.2, 'high': 21.25,
+             'pct': 5.8, 'amount': 2.6e8, 'ask_price': 21.17, 'upper_limit': 24.0, 'source_timestamp': ts},
+        ]
+        live_short = {
+            'phase': 'live', 'status': '盘中', 'source': '腾讯', 'asof': ts,
+            'universe_count': 500, 'eligible_count': len(eligible_rows),
+            'eligible_rows': eligible_rows, 'shortlist': eligible_rows[:5],
+            'fresh_rows': eligible_rows, 'next_refresh_in': 15,
+        }
+        short_pass = sr._short(live_short, {'tier': 'warm', 'score': 70}, 'pass', cfg=cfg)
+        self.assertEqual([c['code'] for c in short_pass['candidates']], ['600004', '300002'])
+        self.assertTrue(all(c['tradeable'] for c in short_pass['candidates']))
+        short_weak = sr._short(live_short, {'tier': 'cold', 'score': 35}, 'blocked', cfg=cfg)
+        self.assertEqual(short_weak['status'], 'watch')
+        self.assertTrue(all(not c['tradeable'] for c in short_weak['candidates']))
+
+        # 2) 中线 (select_research + _current_research + _mid): VCP check + fundamentals + RS
+        vcp_setup = {
+            'checks': [
+                {'name': '趋势', 'passed': True},
+                {'name': '信号日重新转强', 'passed': False},
+                {'name': 'VCP弹性缩量整理', 'passed': True},
+                {'name': '回调缩量', 'passed': True},
+            ],
+            'evidence': {'amount20': 2.5e8, 'signal_volume_ratio5': 1.2, 'rs_20_excess_pct': 12.0},
+        }
+        verified_rows = [
+            {'股票代码': '600010', '股票名称': '成长龙头', '日期': '2026-12-09', '收盘': 20.0, '涨跌幅%': 1.5,
+             'V1形态证据': json.dumps(vcp_setup, ensure_ascii=False)},
+            {'股票代码': '600011', '股票名称': '业绩下滑', '日期': '2026-12-09', '收盘': 15.0, '涨跌幅%': 1.5,
+             'V1形态证据': json.dumps({**vcp_setup, 'evidence': {'amount20': 3.0e8, 'signal_volume_ratio5': 1.2, 'rs_20_excess_pct': -5.0}}, ensure_ascii=False)},
+            {'股票代码': '002080', '股票名称': '中材科技', '日期': '2026-12-09', '收盘': 20.0, '涨跌幅%': 1.5,
+             'V1形态证据': json.dumps(vcp_setup, ensure_ascii=False)},
+        ]
+        selected = select_research(verified_rows, cfg, expected_day='2026-12-09', limit=10, trend_only=True)
+        by_code = {r['code']: r for r in selected}
+        self.assertEqual(by_code['600010']['total_score'], 6)  # 3(trend) + 2(VCP) + 1(shrink)
+        self.assertTrue(any('VCP' in reason for reason in by_code['600010']['reasons']))
+        self.assertEqual(by_code['600010']['rs_20_excess_pct'], 12.0)
+
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fdir = out / 'fundamentals_cache'
+            fdir.mkdir(parents=True)
+            (fdir / '600010.json').write_text(json.dumps({
+                'available': True, 'fetched_at': ts, 'report_period': '2026Q3', 'profit_yoy': 35.0, 'pe_ttm': 22.0,
+            }), encoding='utf-8')
+            (fdir / '600011.json').write_text(json.dumps({
+                'available': True, 'fetched_at': ts, 'report_period': '2026Q3', 'profit_yoy': -30.0, 'pe_ttm': -10.0,
+            }), encoding='utf-8')
+            live_mid = {
+                **live_short,
+                'fresh_rows': [
+                    {'code': '002080', 'name': '中材科技', 'price': 20.5, 'pct': 2.5, 'amount': 3e8, 'source_timestamp': ts},
+                    {'code': '600010', 'name': '成长龙头', 'price': 20.4, 'pct': 2.0, 'amount': 2.5e8, 'source_timestamp': ts},
+                    {'code': '600011', 'name': '业绩下滑', 'price': 15.3, 'pct': 2.0, 'amount': 4.0e8, 'source_timestamp': ts},
+                ],
+            }
+            ranked_mid = sr._current_research(selected, live_mid, output=out, now=now, cfg=cfg)
+            self.assertEqual([r['code'] for r, _ in ranked_mid], ['600010', '600011'])  # held 002080 excluded
+
+            # 3) 打板 (_daban): 4W small-capital rules (5-25 RMB mainboard only, tight tape, strict weak-market gate)
+            daban_live = {
+                **live_short,
+                'eligible_rows': [
+                    {'code': '002080', 'name': '中材科技', 'price': 21.6, 'open': 20.5, 'high': 21.65,
+                     'pct': 8.0, 'amount': 4e8, 'ask_price': 21.61, 'upper_limit': 22.0, 'source_timestamp': ts},
+                    {'code': '600020', 'name': '高开低走', 'price': 10.75, 'open': 10.85, 'high': 10.90,
+                     'pct': 7.5, 'amount': 4e8, 'ask_price': 10.76, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600021', 'name': '冲板深回撤', 'price': 10.70, 'open': 10.2, 'high': 10.95,
+                     'pct': 7.0, 'amount': 4e8, 'ask_price': 10.71, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600022', 'name': '小额冲板', 'price': 10.85, 'open': 10.3, 'high': 10.88,
+                     'pct': 8.5, 'amount': 1.2e8, 'ask_price': 10.86, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600023', 'name': '远离涨停', 'price': 10.50, 'open': 10.1, 'high': 10.52,
+                     'pct': 5.0, 'amount': 4e8, 'ask_price': 10.51, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600027', 'name': '高价股过滤', 'price': 38.00, 'open': 35.8, 'high': 38.10,
+                     'pct': 8.5, 'amount': 5e8, 'ask_price': 38.01, 'upper_limit': 38.5, 'source_timestamp': ts},
+                    {'code': '600028', 'name': '低价股过滤', 'price': 4.20, 'open': 4.00, 'high': 4.22,
+                     'pct': 8.5, 'amount': 3e8, 'ask_price': 4.21, 'upper_limit': 4.26, 'source_timestamp': ts},
+                    {'code': '600024', 'name': '晋级共振板', 'price': 10.88, 'open': 10.4, 'high': 10.90,
+                     'pct': 8.8, 'amount': 5e8, 'ask_price': 10.89, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600025', 'name': '首板强承接', 'price': 10.82, 'open': 10.2, 'high': 10.85,
+                     'pct': 8.2, 'amount': 3.5e8, 'ask_price': 10.83, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '300026', 'name': '创业板排除', 'price': 23.40, 'open': 21.5, 'high': 23.50,
+                     'pct': 17.0, 'amount': 4.5e8, 'ask_price': 23.41, 'upper_limit': 24.0, 'source_timestamp': ts},
+                ],
+            }
+            maps = [('同花顺行业', {'002080': '电子', '600024': '芯片', '600025': '芯片', '300026': '电力设备'})]
+            daban_pulse_ok = {
+                'score': 70, 'tier': 'warm', 'broken_rate_pct': 15.0, 'limit_up': 45, 'limit_down': 2,
+                'leader_pools': {
+                    'previous': [{'code': '600024', 'name': '晋级共振板', 'streak': 2, 'sector': '芯片'}],
+                    'broken': [],
+                },
+            }
+            daban_snap = {
+                'status': 'ready', 'stale': False, 'asof': ts,
+                '_all_industries': [
+                    {'name': '芯片', 'change_pct': 2.5, 'net_yi': 8.0},
+                    {'name': '电力设备', 'change_pct': 1.2, 'net_yi': 3.0},
+                ],
+            }
+            with patch.object(sr, 'load_saved_snapshot', return_value=daban_snap):
+                daban_ok = sr._daban(daban_live, daban_pulse_ok, 'pass', set(),
+                                     output=out, now=now, maps=maps, cfg=cfg)
+                self.assertEqual(daban_ok['label'], '打板')
+                self.assertEqual(daban_ok['status'], 'ready')
+                self.assertEqual([c['code'] for c in daban_ok['candidates']], ['600024', '600025'])
+                self.assertTrue(all(c['tradeable'] for c in daban_ok['candidates']))
+
+                for bad_pulse, bad_gate in (
+                    ({**daban_pulse_ok, 'broken_rate_pct': 22.0}, 'pass'),
+                    ({**daban_pulse_ok, 'score': 58}, 'pass'),
+                    ({**daban_pulse_ok, 'limit_up': 20}, 'pass'),
+                    ({**daban_pulse_ok, 'limit_down': 10}, 'pass'),
+                    (daban_pulse_ok, 'blocked'),
+                ):
+                    daban_weak = sr._daban(daban_live, bad_pulse, bad_gate, set(),
+                                           output=out, now=now, maps=maps, cfg=cfg)
+                    self.assertEqual(daban_weak['status'], 'watch')
+                    self.assertEqual(daban_weak['tone'], 'risk')
+                    self.assertTrue(all(not c['tradeable'] for c in daban_weak['candidates']))
+
+            # 4) 龙头 (_leader): filters deep broken dumps, rewards sector resonance, disables tradeable in weak market
+            leader_live = {
+                **live_short,
+                'eligible_rows': [
+                    {'code': '600030', 'name': '共振前排', 'price': 10.5, 'open': 10.3, 'high': 10.6,
+                     'pct': 5.0, 'amount': 4e8, 'ask_price': 10.51, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600031', 'name': '弱板块连板', 'price': 10.4, 'open': 10.3, 'high': 10.5,
+                     'pct': 4.0, 'amount': 5e8, 'ask_price': 10.41, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600032', 'name': '炸板深水', 'price': 10.1, 'open': 10.5, 'high': 11.0,
+                     'pct': 1.0, 'amount': 6e8, 'ask_price': 10.11, 'upper_limit': 11.0, 'source_timestamp': ts},
+                    {'code': '600033', 'name': '炸板强承接', 'price': 10.85, 'open': 10.0, 'high': 10.95,
+                     'pct': 8.5, 'amount': 3.5e8, 'ask_price': 10.86, 'upper_limit': 11.0, 'source_timestamp': ts},
+                ],
+            }
+            pulse_ok = {
+                'score': 70, 'broken_rate_pct': 15.0, 'limit_up': 45, 'limit_down': 2,
+                'leader_pools': {
+                    'sealed': [{'code': '600099', 'name': '最高板', 'streak': 4}],
+                    'previous': [
+                        {'code': '600030', 'name': '共振前排', 'streak': 2, 'sector': '芯片'},
+                        {'code': '600031', 'name': '弱板块连板', 'streak': 2, 'sector': '地产'},
+                    ],
+                    'broken': [
+                        {'code': '600032', 'name': '炸板深水', 'sector': '地产'},
+                        {'code': '600033', 'name': '炸板强承接', 'sector': '芯片'},
+                    ],
+                },
+            }
+            fake_snap = {
+                'status': 'ready', 'stale': False, 'asof': ts,
+                '_all_industries': [
+                    {'name': '芯片', 'change_pct': 2.5, 'net_yi': 8.0},
+                    {'name': '地产', 'change_pct': -1.2, 'net_yi': -3.0},
+                ],
+            }
+            with patch.object(sr, 'load_saved_snapshot', return_value=fake_snap):
+                leader_ok = sr._leader(pulse_ok, leader_live, set(), output=out, now=now, maps=maps)
+                self.assertEqual([c['code'] for c in leader_ok['candidates']], ['600030', '600033', '600031'])
+                self.assertTrue(all(c['tradeable'] for c in leader_ok['candidates']))
+
+                pulse_weak = {**pulse_ok, 'broken_rate_pct': 30.0, 'score': 50}
+                leader_weak = sr._leader(pulse_weak, leader_live, set(), output=out, now=now, maps=maps)
+                self.assertEqual(leader_weak['status'], 'watch')
+                self.assertTrue(all(not c['tradeable'] for c in leader_weak['candidates']))
 
 
 if __name__ == '__main__':

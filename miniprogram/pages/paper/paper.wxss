@@ -1,0 +1,13 @@
+.mb12 { margin-bottom: 12rpx; }
+.mt4 { margin-top: 4rpx; }
+.mt8 { margin-top: 8rpx; }
+.mt10 { margin-top: 10rpx; }
+.mt12 { margin-top: 12rpx; }
+.ml10 { margin-left: 10rpx; }
+.right-col { text-align: right; }
+.ret { font-size: 38rpx; }
+.sm-v { font-size: 28rpx; }
+.gate-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6rpx; }
+.name { font-size: 30rpx; }
+.pos-item { border-left: 6rpx solid var(--blue); }
+.trade-item .tag, .cand-item .tag, .pos-item .tag { margin-top: 0; }

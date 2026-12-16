@@ -1,14 +1,33 @@
 """Exercise the real producer paths with a temporary queue and no deliveries."""
 from datetime import datetime, timedelta
 import json
+import multiprocessing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 import intraday_monitor
+import market_context
 import maxim_notifications
 import wechat_queue
+
+
+def _run_concurrent_producer(output, cfg, live, now, barrier, auction_first):
+    def desktop(title, subtitle, body, *, sound):
+        with (output / 'desktop-submissions').open('a', encoding='utf-8') as submitted:
+            submitted.write(title + '\n')
+        return True
+
+    barrier.wait(timeout=10)
+    if auction_first:
+        wechat_queue.dispatch_timed_reminders(output, cfg, live, {}, now=now, send_desktop=desktop)
+    market_context.dispatch_vix_alert(
+        output, {'usable': True, 'price': 31, 'source_time': now.isoformat()},
+        now=now, send_desktop=desktop,
+    )
+    if not auction_first:
+        wechat_queue.dispatch_timed_reminders(output, cfg, live, {}, now=now, send_desktop=desktop)
 
 
 class WeChatProducerTests(unittest.TestCase):
@@ -104,6 +123,41 @@ class WeChatProducerTests(unittest.TestCase):
             self.output, self.cfg, self.live, {}, now=self.now, send_desktop=desktop), 1)
         desktop.assert_called_once()
         self.assertEqual(len(self.queued_events()), 1)
+
+    def test_concurrent_vix_and_auction_preserve_both_receipts_across_processes(self):
+        self.auction_context(self.now)
+        log = self.output / wechat_queue.SENT_LOG_FILE
+        day = self.now.date().isoformat()
+        log.write_text(json.dumps({'date': day, 'keys': ['legacy']}), encoding='utf-8')
+        ctx = multiprocessing.get_context('spawn')
+        barrier = ctx.Barrier(4)
+        workers = [ctx.Process(target=_run_concurrent_producer, args=(
+            self.output, self.cfg, self.live, self.now, barrier, i % 2 == 0,
+        )) for i in range(4)]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=15)
+                self.assertEqual(worker.exitcode, 0)
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=5)
+
+        events = self.queued_events()
+        self.assertCountEqual([event['category'] for event in events], ['trade-preopen', 'trade-alert'])
+        history = json.loads((self.output / wechat_queue.HISTORY_LOG_FILE).read_text(encoding='utf-8'))
+        self.assertCountEqual([r['event_id'] for r in history], [event['event_id'] for event in events])
+        self.assertEqual(len((self.output / 'desktop-submissions').read_text(encoding='utf-8').splitlines()), 2)
+        keys = json.loads(log.read_text(encoding='utf-8'))['days'][day]
+        self.assertIn('legacy', keys)
+        wechat = {key for key in keys if key != 'legacy' and not key.startswith('desktop:')}
+        self.assertEqual(len(wechat), 2)
+        self.assertCountEqual(keys, ['legacy', *wechat, *(f'desktop:{key}' for key in wechat)])
+        self.assertEqual(wechat_queue.dispatch_timed_reminders(
+            self.output, self.cfg, self.live, {}, now=self.now, send_desktop=Mock(side_effect=AssertionError)), 0)
 
     def test_trade_event_identity_and_source_expiry(self):
         expiry = self.now + timedelta(seconds=40)

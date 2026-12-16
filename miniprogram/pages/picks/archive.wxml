@@ -1,3 +1,4 @@
+<page-meta root-background-color="#0b0f17" />
 <wxs src="../../utils/fmt.wxs" module="f" />
 <view class="container">
   <view wx:if="{{needSetup}}" class="card setup">
@@ -60,13 +61,15 @@
               </view>
               <view class="row mt4">
                 <text class="tag {{item.can_buy_now ? 'red' : 'gray'}}">{{item.kind_label || '观察'}}</text>
+                <text wx:if="{{item.industry}}" class="tag gray">{{item.industry}}</text>
                 <text wx:if="{{f.has(item.score)}}" class="tag gold">分 {{f.n(item.score, 1)}}</text>
               </view>
             </view>
           </view>
           <view class="price-box">
-            <view class="num bold price {{f.c(item.pct)}}">{{f.n(item.close, 2)}}</view>
-            <view class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+            <view class="num bold price {{f.c(f.has(item.live_pct) ? item.live_pct : item.pct)}}">{{f.n(f.has(item.live_price) ? item.live_price : item.close, 2)}}</view>
+            <view class="num small {{f.c(f.has(item.live_pct) ? item.live_pct : item.pct)}}">{{f.p(f.has(item.live_pct) ? item.live_pct : item.pct)}}</view>
+            <view wx:if="{{f.has(item.live_price)}}" class="small muted">实时</view>
           </view>
         </view>
 
@@ -89,11 +92,12 @@
           <view class="row flex1">
             <text class="bold name">{{item.name}}</text>
             <text class="sub small num ml10">{{item.code}}</text>
+            <text wx:if="{{item.industry}}" class="tag gray ml10">{{item.industry}}</text>
             <text wx:if="{{item.label}}" class="tag ml10">{{item.label}}</text>
           </view>
           <view class="price-box">
-            <view class="num bold price {{f.c(item.pct)}}">{{f.n(item.close, 2)}}</view>
-            <view class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</view>
+            <view class="num bold price {{f.c(f.has(item.live_pct) ? item.live_pct : item.pct)}}">{{f.n(f.has(item.live_price) ? item.live_price : item.close, 2)}}</view>
+            <view class="num small {{f.c(f.has(item.live_pct) ? item.live_pct : item.pct)}}">{{f.p(f.has(item.live_pct) ? item.live_pct : item.pct)}}</view>
           </view>
         </view>
         <view class="grid2 mt16">

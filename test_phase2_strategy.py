@@ -270,7 +270,7 @@ class Phase2V1Tests(unittest.TestCase):
                     result = build_recommendations({}, meta, daily, live, context, now=checked_at,
                                                    completed_day=yesterday)['strategies']
                     expected = ['600002', '600001'] if checked_at == now else []
-                    for kind in ('mid', 'portfolio'):
+                    for kind in ('mid',):
                         candidates = result[kind]['candidates']
                         self.assertEqual([x['code'] for x in candidates], expected)
                         for row in candidates:

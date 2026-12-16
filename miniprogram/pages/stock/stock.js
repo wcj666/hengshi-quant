@@ -34,21 +34,40 @@ Page({
     this.syncPortfolio()
   },
 
+  onHide() {
+    clearTimeout(this._timer)
+  },
+
+  onUnload() {
+    clearTimeout(this._timer)
+  },
+
+  onPullDownRefresh() {
+    this.setData({ recent: loadList(RECENT_KEY), favs: loadList(FAV_KEY) })
+    const app = getApp()
+    if (app && app.globalData) app.globalData.portfolioAt = 0
+    Promise.resolve(this.syncPortfolio()).finally(() => wx.stopPullDownRefresh())
+  },
+
   syncPortfolio() {
     if (!api.hasToken()) return
     const app = getApp()
     const cached = app && app.globalData && app.globalData.portfolio
+    const cachedAt = (app && app.globalData && app.globalData.portfolioAt) || 0
     if (cached) {
       this.setData({
         holdings: cached.positions || [],
         watchlist: cached.watchlist || []
       })
-      return
+      if (Date.now() - cachedAt < 60000) return
     }
     api
       .get('portfolio')
       .then((d) => {
-        if (app && app.globalData) app.globalData.portfolio = d
+        if (app && app.globalData) {
+          app.globalData.portfolio = d
+          app.globalData.portfolioAt = Date.now()
+        }
         this.setData({
           holdings: d.positions || [],
           watchlist: d.watchlist || [],
@@ -102,7 +121,12 @@ Page({
   },
 
   onPick(e) {
-    const { code, name } = e.currentTarget.dataset
+    const { code, name, kind } = e.currentTarget.dataset
+    if (kind === 'index') {
+      wx.showToast({ title: '正在前往大盘护城河', icon: 'none', duration: 1200 })
+      wx.switchTab({ url: '/pages/market/market' })
+      return
+    }
     this.openStock(code, name)
   },
 

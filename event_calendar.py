@@ -85,7 +85,8 @@ def _load_sh_bars(output, *, now: datetime, fetch: bool = True) -> list[dict]:
     if isinstance(cached, dict) and cached.get('bars') and cached.get('updated_at'):
         try:
             ts = datetime.fromisoformat(cached['updated_at']).astimezone(CST)
-            if 0 <= (now - ts).total_seconds() < 1800:
+            # Event post-market tracking only uses completed daily closes; 3h cache avoids blocking page loads.
+            if 0 <= (now - ts).total_seconds() < 10800 and ts.date() == now.date():
                 return cached['bars']
         except ValueError:
             pass

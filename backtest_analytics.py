@@ -1,10 +1,10 @@
-"""QuantStats / Walk-Forward inspired performance & risk attribution analytics.
+"""Historical performance & risk attribution analytics.
 
 Pure Python/math implementation with zero external plotting dependencies:
 - Underwater drawdown curve & top drawdown episodes with recovery durations
 - Sortino ratio, historical 95% VaR / CVaR, tail ratio, daily win rate & Half-Kelly reference
 - Year x Month compounded return matrix (monthly heatmap)
-- Rolling Walk-Forward window stability diagnostics (positive-window consistency)
+- Rolling window stability diagnostics (positive-window consistency)
 """
 from __future__ import annotations
 
@@ -239,7 +239,7 @@ def risk_attribution(initial_cash, equity_curve, closed_trades=None):
 
 
 def walk_forward_stability(initial_cash, equity_curve, *, window=20, step=10):
-    """Rolling out-of-sample window check inspired by vectorbt Walk-Forward analysis."""
+    """Describe stability across overlapping windows of one observed equity curve."""
     points = _valid_points(equity_curve)
     if not points or initial_cash <= 0 or len(points) < window:
         return {
@@ -325,7 +325,7 @@ def walk_forward_stability(initial_cash, equity_curve, *, window=20, step=10):
 
 
 def build_analytics(initial_cash, equity_curve, closed_trades=None):
-    """Build complete risk attribution, underwater curve, monthly heatmap & WFO diagnostics."""
+    """Build complete risk attribution, underwater curve, monthly heatmap & rolling-window diagnostics."""
     return {
         "risk": risk_attribution(initial_cash, equity_curve, closed_trades),
         "underwater": underwater_series(initial_cash, equity_curve),

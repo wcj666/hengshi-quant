@@ -1,3 +1,4 @@
+<page-meta root-background-color="#0b0f17" />
 <view class="container">
   <view class="card">
     <view class="card-title"><text class="t">连接衡势网关</text><text class="link" bindtap="resetDefault">恢复默认地址</text></view>

@@ -43,22 +43,30 @@ def select_research(verified_rows, cfg, *, expected_day, limit=5, trend_only=Fal
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
         reasons = []
+        vcp_pullback = 'VCP弹性缩量整理' in checks
+        fixed_pullback = '固定3日回调' in checks
         if breakout:
             reasons.append('放量越过前一日高点，收在5日均线上方')
         if trend:
             reasons.append('20日均线向上，且高于60日均线')
-        if '固定3日回调' in checks:
+        if vcp_pullback:
+            reasons.append('近5日VCP缩量整理守住20日均线')
+        elif fixed_pullback:
             reasons.append('近三日回调守住20日均线')
         if '回调缩量' in checks:
             reasons.append('回调期间成交量收缩')
         if not breakout:
             reasons.append('等待新的放量突破')
-        score = (4 * breakout + 3 * trend + 2 * ('固定3日回调' in checks)
+        score = (4 * breakout + 3 * trend + 2 * (fixed_pullback or vcp_pullback)
                  + ('回调缩量' in checks) + ('固定价格区间' in checks) - (abs(change) > 5))
+        rs_excess = evidence.get('rs_20_excess_pct')
+        v2_comp = evidence.get('composite_score')
         observed.add(code)
         rows.append({'code': code, 'name': name, 'asof': expected_day,
                      'close': round(close, 3), 'pct': round(change, 2),
                      'volume_ratio': round(volume, 2), 'amount20': amount,
+                     'rs_20_excess_pct': float(rs_excess) if isinstance(rs_excess, (int, float)) and math.isfinite(rs_excess) else None,
+                     'v2_composite_score': float(v2_comp) if isinstance(v2_comp, (int, float)) and math.isfinite(v2_comp) else None,
                      'total_score': score, 'reasons': reasons,
                      'research_only': True, 'can_buy_now': False})
     rows.sort(key=lambda row: (-row['total_score'], -row['amount20'], row['code']))

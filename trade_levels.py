@@ -139,22 +139,55 @@ def cost_reference_levels(cfg, position):
     }
 
 
-def build_cost_auto_plan(cfg, position, *, synced_asof=None, prior_plan=None):
+def build_cost_auto_plan(cfg, position, *, synced_asof=None, prior_plan=None, preserve_stop_floor=False):
     """Build an exit-only trade_plans record derived from holding cost.
 
     Marked `auto_cost_plan=True` and `setup_verified=False` so future broker syncs
     can keep it aligned with updated cost while never bypassing V1 entry gates or
-    preventing manual customization.
+    preventing manual customization. When `preserve_stop_floor=True` and a prior
+    stop exists for an ongoing holding, stop_loss is monotonic (never lowered).
     """
     levels = cost_reference_levels(cfg, position)
     if not levels:
         return None
+    prior = prior_plan if isinstance(prior_plan, dict) else {}
+    stop_loss = levels['stop_loss']
+    tp1 = levels['take_profit_1']
+    tp2 = levels['take_profit_2']
+    initial_stop = levels['stop_loss']
+    prior_stop = num(prior.get('stop_loss'))
+    prior_init = num(prior.get('initial_stop_loss')) or prior_stop
+    prior_tp1 = num(prior.get('take_profit_1'))
+    prior_tp2 = num(prior.get('take_profit_2'))
+    breakeven_raised = False
+    breakeven_adopted = None
+    stop_floor_locked = False
+    if preserve_stop_floor and prior_stop is not None:
+        if prior_stop > stop_loss:
+            stop_loss = round(prior_stop, 4)
+            stop_floor_locked = True
+            if tp1 <= stop_loss:
+                if prior_tp1 is not None and prior_tp1 > stop_loss:
+                    tp1 = round(prior_tp1, 4)
+                else:
+                    tp1 = round(stop_loss * 1.05, 4)
+            if tp2 <= tp1:
+                if prior_tp2 is not None and prior_tp2 > tp1:
+                    tp2 = round(prior_tp2, 4)
+                else:
+                    tp2 = round(tp1 * 1.05, 4)
+        if prior_init is not None and prior_init < levels['cost']:
+            initial_stop = round(prior_init, 4)
+        if prior.get('breakeven_stop_raised') is True and prior_stop >= levels['cost'] and prior_stop < tp1:
+            breakeven_raised = True
+            breakeven_adopted = num(prior.get('breakeven_stop_adopted')) or round(prior_stop, 4)
     plan = {
         'entry_price': levels['cost'],
-        'stop_loss': levels['stop_loss'],
-        'take_profit_1': levels['take_profit_1'],
-        'take_profit_2': levels['take_profit_2'],
-        'initial_stop_loss': levels['stop_loss'],
+        'actual_entry': levels['cost'],
+        'stop_loss': stop_loss,
+        'take_profit_1': tp1,
+        'take_profit_2': tp2,
+        'initial_stop_loss': initial_stop,
         'strategy_version': '1.0',
         'legacy_exit_only': True,
         'setup_verified': False,
@@ -167,7 +200,21 @@ def build_cost_auto_plan(cfg, position, *, synced_asof=None, prior_plan=None):
         'reference_kind': 'cost_auto_sync',
         'suggestion_method': levels['basis'],
     }
-    sector = str((prior_plan or {}).get('sector') or position.get('sector') or '').strip()
+    if stop_floor_locked:
+        plan['stop_floor_locked'] = True
+    buy_date = prior.get('buy_date') or (str(synced_asof)[:10] if synced_asof else None)
+    if buy_date:
+        plan['buy_date'] = str(buy_date)
+    init_qty = prior.get('initial_quantity') or position.get('quantity')
+    if isinstance(init_qty, (int, float)) and int(init_qty) > 0:
+        plan['initial_quantity'] = int(init_qty)
+    if prior.get('tp1_sold_quantity') is not None:
+        plan['tp1_sold_quantity'] = prior['tp1_sold_quantity']
+    if breakeven_raised:
+        plan['breakeven_stop_raised'] = True
+        if breakeven_adopted is not None:
+            plan['breakeven_stop_adopted'] = breakeven_adopted
+    sector = str(prior.get('sector') or position.get('sector') or '').strip()
     if sector:
         plan['sector'] = sector
     if synced_asof:
@@ -236,6 +283,8 @@ def make_levels(cfg, code, *, price=None, position=None, asset_type='stock', pri
                      and (num(p.get('tp1_sold_quantity')) is not None or adopted_breakeven)
                      and initial_stop is not None and initial_stop<base
                      and base<=stop<first<second)
+    floor_locked=bool(p.get('stop_floor_locked') is True and auto_cost and position is not None
+                      and stop < first < second)
     eff_stop_pct = num(p.get('stop_pct')) or stop_pct
     eff_tp1_pct = num(p.get('tp1_pct')) or tp1
     eff_tp2_pct = num(p.get('tp2_pct')) or tp2
@@ -243,14 +292,16 @@ def make_levels(cfg, code, *, price=None, position=None, asset_type='stock', pri
         'code':code,'reference':round(base,4),'reference_source':base_label,
         'stop_loss':round(stop,4),'take_profit_1':round(first,4),
         'take_profit_2':round(second,4),
-        'stop_source':(f'按成本 -{eff_stop_pct:g}% 自动测算' if auto_cost else '手动设置') if num(p.get('stop_loss')) else f'{stop_pct:g}%模拟止损',
+        'stop_source':('已锁定原止损（防摊平下移）' if floor_locked else
+                       f'按成本 -{eff_stop_pct:g}% 自动测算' if auto_cost else '手动设置') if num(p.get('stop_loss')) else f'{stop_pct:g}%模拟止损',
         'tp1_source':(f'按成本 +{eff_tp1_pct:g}% 自动测算' if auto_cost else '手动设置') if num(p.get('take_profit_1')) else f'{tp1:g}%第一止盈',
         'tp2_source':(f'按成本 +{eff_tp2_pct:g}% 自动测算' if auto_cost else '手动设置') if num(p.get('take_profit_2')) else f'{tp2:g}%第二止盈',
         'manual':bool(p),'auto_cost_plan':auto_cost,
         'fixed':all(num(p.get(k)) is not None for k in ('entry_price','stop_loss','take_profit_1','take_profit_2')),
-        'valid_order':bool(stop < base < first < second or raised_stop),
+        'valid_order':bool(stop < base < first < second or raised_stop or floor_locked),
         'initial_stop_loss':round(initial_stop,4) if initial_stop is not None else round(stop,4),
         'raised_stop':raised_stop,
+        'stop_floor_locked':floor_locked,
         'current_price':round(float(price),4) if num(price) else None,
         'disclaimer':'仅为参考价位，不是委托单；跳空、停牌和涨跌停可能无法按价成交。',
     }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
+import fcntl
 import json
 import logging
 import math
@@ -36,8 +37,10 @@ _LOGGER = logging.getLogger(__name__)
 SNAPSHOT_FILE = 'sector_fund_flow.json'
 BOARDS_CACHE_FILE = 'ths_stock_boards_cache.json'
 ALERTS_LOG_FILE = 'sector_flow_alerts_today.json'
+BACKOFF_FILE = 'sector_fund_flow_backoff.json'
+LOCK_FILE = 'sector_fund_flow.lock'
 
-INTERVAL_SECONDS = 45
+INTERVAL_SECONDS = 60
 MANUAL_COOLDOWN_SECONDS = 15
 ERROR_BACKOFF_SECONDS = 90
 BOARD_CACHE_TTL_SECONDS = 24 * 3600
@@ -267,12 +270,23 @@ def fetch_ths_sector_flows():
     AKShare invokes `py_mini_racer.MiniRacer()` (V8) inside both calls to compute
     the Tonghuashun token. Concurrent V8 initialization across threads aborts
     `libmini_racer` on macOS, so both calls MUST run sequentially under a lock.
+    Isolates partial failures so a concept-page error does not discard fresh industries.
     """
     import akshare as ak
 
+    ind_df, con_df = None, None
+    ind_err, con_err = None, None
     with _AK_FLOW_LOCK:
-        ind_df = ak.stock_fund_flow_industry(symbol='即时')
-        con_df = ak.stock_fund_flow_concept(symbol='即时')
+        try:
+            ind_df = ak.stock_fund_flow_industry(symbol='即时')
+        except Exception as exc:
+            ind_err = exc
+        try:
+            con_df = ak.stock_fund_flow_concept(symbol='即时')
+        except Exception as exc:
+            con_err = exc
+    if ind_df is None and con_df is None:
+        raise ind_err or con_err or RuntimeError('THS sector flow unavailable')
     return ind_df, con_df
 
 
@@ -615,6 +629,16 @@ def public_snapshot(snapshot, output=None, cfg=None, *, now=None):
     return clean
 
 
+def sector_snapshot_fresh(snapshot, clock):
+    from quote_health import parse_provider_time
+
+    if not isinstance(snapshot, dict) or snapshot.get('status') != 'ready' or snapshot.get('stale'):
+        return False
+    stamp = parse_provider_time(snapshot.get('asof'))
+    return bool(stamp and stamp.astimezone(CN).date() == clock.astimezone(CN).date()
+                and 0 <= (clock - stamp).total_seconds() <= 180)
+
+
 def load_saved_snapshot(output):
     data = _read_json(Path(output) / SNAPSHOT_FILE, None)
     return data if isinstance(data, dict) else None
@@ -898,48 +922,99 @@ def refresh_sector_fund_flow(
             return saved
 
     with _REFRESH_LOCK:
-        mono = monotonic()
-        if force and saved and saved.get('status') == 'ready' and (mono - _LAST_MANUAL_MONOTONIC) < MANUAL_COOLDOWN_SECONDS:
-            return saved
-        _LAST_MANUAL_MONOTONIC = mono
-        fetcher = fetch_flows_fn or fetch_ths_sector_flows
-        try:
-            ind_raw, con_raw = fetcher()
-            snap = build_sector_flow_snapshot(
-                out, cfg, ind_raw, con_raw,
-                now=clock, prev_snapshot=saved,
-                load_key_fn=load_key_fn, fetch_boards_fn=fetch_boards_fn,
-            )
-            if snap.get('status') == 'ready':
-                save_snapshot(out, snap)
-                if dispatch_alerts:
-                    dispatch_sector_flow_alerts(out, cfg, snap, now=clock, send_desktop=send_desktop)
-                    snap['alerts_today'] = load_today_alerts(out, now=clock)
-                return snap
-        except Exception as exc:
-            _LOGGER.warning('Real-time sector fund flow fetch failed: %s', type(exc).__name__)
-            if saved and saved.get('status') == 'ready':
-                return {**saved, 'stale': True, 'error': '同花顺实时板块资金流暂时刷新失败，已显示最近一次快照。'}
-            return {
-                'status': 'unavailable',
-                'asof': clock.isoformat(timespec='seconds'),
-                'stale': True,
-                'error': '暂时无法读取同花顺实时板块资金流，请稍后重试。',
-                'source': '同花顺即时资金流',
-                'board_source': 'none',
-                'ths_api_connected': False,
-                'note': METHODOLOGY_NOTE,
-                'industries_inflow': [],
-                'industries_outflow': [],
-                'industries_divergence': [],
-                'concepts_inflow': [],
-                'concepts_outflow': [],
-                'concepts_divergence': [],
-                'holding_flows': {},
-                'holding_list': [],
-                'alert_settings': normalize_alert_settings((cfg or {}).get('sector_flow_alerts')),
-                'alerts_today': load_today_alerts(out, now=clock),
-            }
+        # Cross-process file lock prevents web + intraday_monitor from hammering THS simultaneously.
+        out.mkdir(parents=True, exist_ok=True)
+        lock_path = out / LOCK_FILE
+        backoff_path = out / BACKOFF_FILE
+        with lock_path.open('a', encoding='utf-8') as lock_fd:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            # Re-read disk snapshot under lock in case another thread/process just refreshed it.
+            latest_saved = load_saved_snapshot(out)
+            if latest_saved and latest_saved.get('status') == 'ready':
+                saved = latest_saved
+                if not force:
+                    try:
+                        age = (clock - datetime.fromisoformat(str(saved['asof'])).astimezone(CN)).total_seconds()
+                    except (ValueError, KeyError):
+                        age = 1e9
+                    if 0 <= age <= INTERVAL_SECONDS:
+                        return saved
+
+            # Respect shared cross-process error backoff on non-forced calls.
+            if not force and saved and saved.get('status') == 'ready':
+                backoff_state = _read_json(backoff_path, {})
+                failed_at = backoff_state.get('failed_at') if isinstance(backoff_state, dict) else None
+                if failed_at:
+                    try:
+                        fail_age = (clock - datetime.fromisoformat(str(failed_at)).astimezone(CN)).total_seconds()
+                        if 0 <= fail_age < ERROR_BACKOFF_SECONDS:
+                            return {**saved, 'stale': True, 'error': '同花顺实时板块资金流暂时限流退避中，已显示最近一次快照。'}
+                    except ValueError:
+                        pass
+
+            mono = monotonic()
+            if force and saved and saved.get('status') == 'ready' and (mono - _LAST_MANUAL_MONOTONIC) < MANUAL_COOLDOWN_SECONDS:
+                return saved
+            _LAST_MANUAL_MONOTONIC = mono
+            fetcher = fetch_flows_fn or fetch_ths_sector_flows
+            try:
+                ind_raw, con_raw = fetcher()
+                # Preserve previous industry or concept rows if one side partially failed.
+                if ind_raw is None and saved and saved.get('_all_industries'):
+                    ind_raw = [
+                        {'行业': r['name'], '行业指数': r.get('index_val', r.get('index_value')), '行业-涨跌幅': r.get('change_pct'),
+                         '流入资金': r.get('inflow_yi'), '流出资金': r.get('outflow_yi'), '净额': r.get('net_yi'),
+                         '公司家数': r.get('company_count'), '领涨股': r.get('leader_name'), '领涨股-涨跌幅': r.get('leader_pct')}
+                        for r in saved['_all_industries']
+                    ]
+                if con_raw is None and saved and saved.get('_all_concepts_slim'):
+                    con_raw = [
+                        {'行业': r['name'], '行业-涨跌幅': r.get('change_pct'), '净额': r.get('net_yi')}
+                        for r in saved['_all_concepts_slim']
+                    ]
+                snap = build_sector_flow_snapshot(
+                    out, cfg, ind_raw, con_raw,
+                    now=clock, prev_snapshot=saved,
+                    load_key_fn=load_key_fn, fetch_boards_fn=fetch_boards_fn,
+                )
+                if snap.get('status') == 'ready':
+                    save_snapshot(out, snap)
+                    try:
+                        backoff_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if dispatch_alerts:
+                        dispatch_sector_flow_alerts(out, cfg, snap, now=clock, send_desktop=send_desktop)
+                        snap['alerts_today'] = load_today_alerts(out, now=clock)
+                    return snap
+            except Exception as exc:
+                _LOGGER.warning('Real-time sector fund flow fetch failed: %s: %s', type(exc).__name__, str(exc)[:160])
+                try:
+                    _write_json(backoff_path, {'failed_at': clock.isoformat(timespec='seconds'), 'error': type(exc).__name__})
+                except OSError:
+                    pass
+                if saved and saved.get('status') == 'ready':
+                    return {**saved, 'stale': True, 'error': '同花顺实时板块资金流暂时刷新失败，已显示最近一次快照。'}
+                return {
+                    'status': 'unavailable',
+                    'asof': clock.isoformat(timespec='seconds'),
+                    'stale': True,
+                    'error': '暂时无法读取同花顺实时板块资金流，请稍后重试。',
+                    'source': '同花顺即时资金流',
+                    'board_source': 'none',
+                    'ths_api_connected': False,
+                    'note': METHODOLOGY_NOTE,
+                    'industries_inflow': [],
+                    'industries_outflow': [],
+                    'industries_divergence': [],
+                    'concepts_inflow': [],
+                    'concepts_outflow': [],
+                    'concepts_divergence': [],
+                    'holding_flows': {},
+                    'holding_list': [],
+                    'alert_settings': normalize_alert_settings((cfg or {}).get('sector_flow_alerts')),
+                    'alerts_today': load_today_alerts(out, now=clock),
+                }
     return saved
 
 
@@ -1034,3 +1109,77 @@ class SectorFundFlowMonitor:
             )
 
         return compact_holding_summary(self._cache)
+
+
+_INDUSTRY_ALIASES = {
+    '半导体': '半导体',
+    '半导体及元件': '半导体',
+    '软件开发': '软件开发',
+    '计算机应用': '软件开发',
+    'it服务': '软件开发',
+    '计算机设备': '计算机设备',
+    '通信设备': '通信设备',
+    '通信服务': '通信服务',
+    '消费电子': '消费电子',
+    '光学光电子': '光学光电子',
+    '电子元件': '元件',
+    '元件': '元件',
+    '电网设备': '电网设备',
+    '电源设备': '电源设备',
+    '光伏设备': '光伏设备',
+    '风电设备': '风电设备',
+    '电池': '电池',
+    '能源金属': '能源金属',
+    '小金属': '小金属',
+    '贵金属': '贵金属',
+    '工业金属': '工业金属',
+    '有色冶炼加工': '工业金属',
+    '化学制品': '化学制品',
+    '化学原料': '化学原料',
+    '化学制药': '化学制药',
+    '生物制品': '生物制品',
+    '医疗器械': '医疗器械',
+    '中药': '中药',
+    '汽车整车': '汽车整车',
+    '汽车零部件': '汽车零部件',
+    '酿酒行业': '白酒',
+    '白酒': '白酒',
+    '国防军工': '国防军工',
+    '军工装备': '国防军工',
+    '军工电子': '国防军工',
+    '航空装备': '国防军工',
+    '证券': '证券',
+    '银行': '银行',
+    '保险': '保险',
+    '多元金融': '多元金融',
+    '通用设备': '通用设备',
+    '专用设备': '专用设备',
+    '自动化设备': '自动化设备',
+    '工程机械': '工程机械',
+    '电力': '电力',
+    '煤炭开采': '煤炭',
+    '煤炭开采加工': '煤炭',
+    '煤炭行业': '煤炭',
+    '石油加工贸易': '油气',
+    '油气开采及服务': '油气',
+    '石油行业': '油气',
+    '房地产开发': '房地产',
+    '房地产': '房地产',
+    '传媒': '传媒',
+    '游戏': '游戏',
+    '文化传媒': '传媒',
+    '玻璃玻纤': '建筑材料',
+    '建筑材料': '建筑材料',
+}
+
+
+def canonical_industry_name(name: str | None) -> str:
+    """Normalize Eastmoney / THS industry names to improve cross-source sector matching."""
+    text = str(name or '').strip()
+    if not text:
+        return ''
+    low = text.lower()
+    if low in _INDUSTRY_ALIASES:
+        return _INDUSTRY_ALIASES[low]
+    trimmed = text.removesuffix('行业').removesuffix('Ⅱ').removesuffix('Ⅲ').strip()
+    return _INDUSTRY_ALIASES.get(trimmed.lower(), trimmed)

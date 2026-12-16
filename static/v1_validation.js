@@ -32,6 +32,12 @@ function render(report) {
   sample.className = 'sample-type' + (meta.demo ? ' demo' : '');
   byId('source').textContent = `${meta.source} · 日历 ${meta.calendar_source}`;
   byId('initial-cash').textContent = `每段以 ${money(meta.initial_cash)} 现金重新开始。期末未平仓按已核验收盘价估值。`;
+  const frozenAt = meta.rules_freeze_scope === 'replay_run' && typeof meta.rules_frozen_at === 'string'
+    ? meta.rules_frozen_at : '';
+  const freeze = frozenAt ? frozenAt.replace('T', ' ').replace(/\+08:00$/, '（北京时间）') : '未记录';
+  byId('rule-freeze').textContent = `本次回放规则锁定 ${freeze} · 事前规则冻结未核验`;
+  const holdout = periods.find(period => period.key === 'holdout');
+  byId('holdout-sample').textContent = `留出区间 ${number(holdout?.summary?.session_count)} 个交易日，已结束 ${number(holdout?.summary?.closed_trade_count)} 笔交易。`;
   byId('results').replaceChildren(...periods.map(period => {
     const stats = period.summary;
     const phase = labels[period.key];
@@ -162,7 +168,7 @@ function renderAnalyticsPeriod(period) {
     ['日度胜率 / 连胜', suffixed(risk.positive_days_pct, '%'), `最长连胜 ${number(risk.max_consecutive_wins)} 笔`],
     ['最佳 / 最差单日', suffixed(risk.best_day_pct, '%'), `最差单日 ${suffixed(risk.worst_day_pct, '%')}`],
     ['年化波动率', suffixed(risk.daily_vol_annualized_pct, '%'), `平均仓位 ${suffixed(s.avg_exposure_pct, '%')}`],
-    ['滚动样本外评级', wf.stability_grade || '样本不足', wf.window_count ? `正收益窗口 ${suffixed(wf.positive_window_pct, '%')}（${wf.window_count}段）` : '需至少 20 个交易日'],
+    ['滚动窗口稳定性', wf.stability_grade || '样本不足', wf.window_count ? `正收益窗口 ${suffixed(wf.positive_window_pct, '%')}（${wf.window_count}段）` : '需至少 20 个交易日'],
   ];
   kpiBox.replaceChildren(...cards.map(([label, val, detail]) => {
     const wrap = document.createElement('div');
@@ -228,7 +234,7 @@ function renderAnalyticsPeriod(period) {
 
   wfSummary.textContent = wf.window_count
     ? `按 ${wf.window_sessions} 日滚动窗口（步长 ${wf.step_sessions} 日）共切分 ${wf.window_count} 段：中位收益 ${suffixed(wf.median_window_return_pct, '%')} · 最差窗口 ${suffixed(wf.worst_window_return_pct, '%')} · 最大窗口回撤 ${suffixed(wf.worst_window_drawdown_pct, '%')}`
-    : '该区间不足 20 个交易日，暂无法切分滚动样本外窗口。';
+    : '该区间不足 20 个交易日，暂无法计算滚动窗口。';
   const wRows = wf.windows || [];
   if (!wRows.length) {
     const tr = document.createElement('tr');

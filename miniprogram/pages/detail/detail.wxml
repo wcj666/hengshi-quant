@@ -1,6 +1,12 @@
+<page-meta root-background-color="#0b0f17" />
 <wxs src="../../utils/fmt.wxs" module="f" />
 <view class="container">
-  <view wx:if="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+  <view wx:if="{{needSetup && !d}}" class="card setup">
+    <view class="bold">网关未连接或令牌失效</view>
+    <view class="sub small mt8">{{error}}</view>
+    <view class="btn mt24" hover-class="btn-hover" bindtap="goSettings">去网关设置</view>
+  </view>
+  <view wx:elif="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
 
   <block wx:if="{{loading && !d}}">
     <view class="card state">
@@ -92,6 +98,22 @@
             <view class="k">止损参考 / 第一止盈</view>
             <view class="v num sm-v"><text class="down">{{f.n(d.plan.stop, 2)}}</text> / <text class="up">{{f.n(d.plan.target1, 2)}}</text></view>
           </view>
+          <view class="cell">
+            <view class="k">第二止盈 / 盈亏比</view>
+            <view class="v num sm-v"><text class="up">{{f.n(d.plan.target2, 2)}}</text> / {{f.has(d.plan.reward_risk) ? (f.n(d.plan.reward_risk, 2) + 'R') : '--'}}</view>
+          </view>
+          <view class="cell">
+            <view class="k">1手成本估算</view>
+            <view class="v num sm-v">{{f.has(d.plan.one_lot_cost) ? ('¥' + f.n(d.plan.one_lot_cost, 0)) : '--'}}</view>
+          </view>
+        </view>
+        <view wx:if="{{d.plan.locked_levels}}" class="sub-box mt12">
+          <view class="small gold bold">已锁定台账计划（{{d.plan.locked_levels.stop_source || '固定参考'}}）</view>
+          <view class="small num mt6">
+            止损 <text class="down">{{f.n(d.plan.locked_levels.stop_loss, 2)}}</text>
+            · 一止盈 <text class="up">{{f.n(d.plan.locked_levels.take_profit_1, 2)}}</text>
+            · 二止盈 <text class="up">{{f.n(d.plan.locked_levels.take_profit_2, 2)}}</text>
+          </view>
         </view>
 
         <block wx:if="{{openPlan}}">
@@ -110,11 +132,92 @@
         </block>
       </view>
 
-      <!-- 1. 基本面体检 -->
+      <!-- 1. 缠论结构与综合研判（默认展开） -->
+      <view class="card">
+        <view class="card-title" data-k="openChan" bindtap="toggleSection">
+          <view>
+            <text class="t">① 缠论结构与综合研判</text>
+            <text wx:if="{{d.integrated.alignment}}" class="s ml10">{{d.integrated.alignment}}</text>
+          </view>
+          <text class="link">{{openChan ? '收起' : '展开'}}</text>
+        </view>
+        <view class="small">{{d.chan.phase || '--'}}</view>
+        <view wx:if="{{d.integrated.decision}}" class="small blue mt8">综合结论：{{d.integrated.decision}}</view>
+        <block wx:if="{{openChan}}">
+          <view class="grid2 mt16">
+            <view class="cell">
+              <view class="k">结构支撑位</view>
+              <view class="v num down sm-v">{{f.n(d.chan.support, 2)}}</view>
+            </view>
+            <view class="cell">
+              <view class="k">结构压力位</view>
+              <view class="v num up sm-v">{{f.n(d.chan.resistance, 2)}}</view>
+            </view>
+          </view>
+          <view wx:if="{{d.chan.pivot}}" class="sub-box mt12">
+            <view class="small bold">笔级中枢区间：<text class="num">{{f.n(d.chan.pivot.lower, 2)}} — {{f.n(d.chan.pivot.upper, 2)}} 元</text></view>
+            <view wx:if="{{d.chan.zone}}" class="small sub mt4">当前位置：{{d.chan.zone}}</view>
+          </view>
+          <view wx:if="{{d.chan.recent_fractals && d.chan.recent_fractals.length}}" class="mt12">
+            <view class="small muted mb6">近期已确认分型</view>
+            <view wx:for="{{d.chan.recent_fractals}}" wx:key="index" class="small sub mt4">
+              · <text class="{{item.kind === '底分型' ? 'up bold' : 'down bold'}}">{{item.kind}}</text>
+              {{item.date}}（极值 <text class="num">{{f.n(item.price, 2)}}</text>，{{item.confirmed_on}} 确认）
+            </view>
+          </view>
+          <view wx:if="{{d.chan.recent_points && d.chan.recent_points.length}}" class="mt12">
+            <view class="small muted mb6">近期结构买卖点候选</view>
+            <view wx:for="{{d.chan.recent_points}}" wx:key="index" class="small sub mt4">
+              · <text class="gold bold">{{item.kind}}</text> {{item.date}} @ <text class="num">{{f.n(item.price, 2)}}</text>{{item.note ? (' · ' + item.note) : ''}}
+            </view>
+          </view>
+          <view wx:if="{{d.chan.trigger}}" class="small sub mt12">触发条件：{{d.chan.trigger}}</view>
+          <view wx:if="{{d.chan.invalidation}}" class="small gold mt8">失效条件：{{d.chan.invalidation}}</view>
+          <view wx:if="{{d.chan.reasons && d.chan.reasons.length}}" class="sub-box mt12">
+            <view wx:for="{{d.chan.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
+          </view>
+        </block>
+      </view>
+
+      <!-- 2. 技术面与短线分项 -->
+      <view class="card">
+        <view class="card-title" data-k="openTech" bindtap="toggleSection">
+          <text class="t">② 技术面与量价</text>
+          <text class="link">{{openTech ? '收起' : '展开'}}</text>
+        </view>
+        <block wx:if="{{openTech}}">
+          <view class="row wrap mb12">
+            <text wx:if="{{d.technical.bias}}" class="tag">{{d.technical.bias}}</text>
+            <text wx:if="{{d.technical.trend}}" class="tag gold">{{d.technical.trend}}</text>
+            <text wx:if="{{d.technical.macd && d.technical.macd.status}}" class="tag {{d.technical.macd.golden_cross ? 'red' : 'gray'}}">MACD {{d.technical.macd.status}}</text>
+            <text wx:if="{{f.has(d.technical.rsi14)}}" class="tag gray">RSI14 {{f.n(d.technical.rsi14, 1)}}</text>
+            <text wx:if="{{f.has(d.technical.atr_pct)}}" class="tag gray">ATR {{f.n(d.technical.atr_pct, 2)}}%</text>
+            <text wx:if="{{f.has(d.quote.volume_ratio)}}" class="tag gray">5日量比 {{f.n(d.quote.volume_ratio, 2)}}</text>
+          </view>
+          <view wx:if="{{d.technical.macd && f.has(d.technical.macd.dif)}}" class="small sub num mb12">
+            MACD：DIF {{f.n(d.technical.macd.dif, 3)}} · DEA {{f.n(d.technical.macd.dea, 3)}} · 柱 {{f.n(d.technical.macd.bar, 3)}}
+          </view>
+          <view wx:if="{{d.technical.rsi_status}}" class="small gold mb12">RSI 提示：{{d.technical.rsi_status}}</view>
+
+          <view wx:for="{{d.short_term.parts}}" wx:key="label" class="part-row">
+            <view class="between small">
+              <text>{{item.label}} <text class="muted">{{item.detail}}</text></text>
+              <text class="num">{{f.n(item.score, 1)}}/{{item.max}}</text>
+            </view>
+            <view class="bar mt6"><view class="fill" style="width: {{f.w(item.score, item.max)}}%"></view></view>
+          </view>
+
+          <view wx:if="{{d.technical.reasons && d.technical.reasons.length}}" class="sub-box mt16">
+            <view wx:for="{{d.technical.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
+          </view>
+        </block>
+      </view>
+
+      <!-- 3. 基本面体检（默认折叠，点击展开） -->
       <view class="card">
         <view class="card-title" data-k="openFund" bindtap="toggleSection">
           <view>
-            <text class="t">① 基本面与估值</text>
+            <text class="t">③ 基本面与估值</text>
             <text wx:if="{{d.fundamentals.report_period}}" class="s ml10">{{d.fundamentals.report_period}}</text>
           </view>
           <text class="link">{{openFund ? '收起' : '展开'}}</text>
@@ -168,75 +271,15 @@
           </view>
         </block>
       </view>
-
-      <!-- 2. 技术面与短线分项 -->
-      <view class="card">
-        <view class="card-title" data-k="openTech" bindtap="toggleSection">
-          <text class="t">② 技术面与量价</text>
-          <text class="link">{{openTech ? '收起' : '展开'}}</text>
-        </view>
-        <block wx:if="{{openTech}}">
-          <view class="row wrap mb12">
-            <text wx:if="{{d.technical.bias}}" class="tag">{{d.technical.bias}}</text>
-            <text wx:if="{{d.technical.trend}}" class="tag gold">{{d.technical.trend}}</text>
-            <text wx:if="{{f.has(d.technical.rsi14)}}" class="tag gray">RSI14 {{f.n(d.technical.rsi14, 1)}}</text>
-            <text wx:if="{{f.has(d.technical.atr_pct)}}" class="tag gray">ATR {{f.n(d.technical.atr_pct, 2)}}%</text>
-            <text wx:if="{{f.has(d.quote.volume_ratio)}}" class="tag gray">5日量比 {{f.n(d.quote.volume_ratio, 2)}}</text>
-          </view>
-          <view wx:if="{{d.technical.rsi_status}}" class="small gold mb12">RSI 提示：{{d.technical.rsi_status}}</view>
-
-          <view wx:for="{{d.short_term.parts}}" wx:key="label" class="part-row">
-            <view class="between small">
-              <text>{{item.label}} <text class="muted">{{item.detail}}</text></text>
-              <text class="num">{{f.n(item.score, 1)}}/{{item.max}}</text>
-            </view>
-            <view class="bar mt6"><view class="fill" style="width: {{f.w(item.score, item.max)}}%"></view></view>
-          </view>
-
-          <view wx:if="{{d.technical.reasons && d.technical.reasons.length}}" class="sub-box mt16">
-            <view wx:for="{{d.technical.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
-          </view>
-        </block>
-      </view>
-
-      <!-- 3. 缠论结构与综合研判 -->
-      <view class="card">
-        <view class="card-title" data-k="openChan" bindtap="toggleSection">
-          <view>
-            <text class="t">③ 缠论结构与综合研判</text>
-            <text wx:if="{{d.integrated.alignment}}" class="s ml10">{{d.integrated.alignment}}</text>
-          </view>
-          <text class="link">{{openChan ? '收起' : '展开'}}</text>
-        </view>
-        <view class="small">{{d.chan.phase || '--'}}</view>
-        <view wx:if="{{d.integrated.decision}}" class="small blue mt8">综合结论：{{d.integrated.decision}}</view>
-        <block wx:if="{{openChan}}">
-          <view class="grid2 mt16">
-            <view class="cell">
-              <view class="k">结构支撑位</view>
-              <view class="v num down sm-v">{{f.n(d.chan.support, 2)}}</view>
-            </view>
-            <view class="cell">
-              <view class="k">结构压力位</view>
-              <view class="v num up sm-v">{{f.n(d.chan.resistance, 2)}}</view>
-            </view>
-          </view>
-          <view wx:if="{{d.chan.trigger}}" class="small sub mt12">触发条件：{{d.chan.trigger}}</view>
-          <view wx:if="{{d.chan.invalidation}}" class="small gold mt8">失效条件：{{d.chan.invalidation}}</view>
-          <view wx:if="{{d.chan.reasons && d.chan.reasons.length}}" class="sub-box mt12">
-            <view wx:for="{{d.chan.reasons}}" wx:key="*this" class="small sub">· {{item}}</view>
-          </view>
-        </block>
-      </view>
     </block>
 
     <!-- 视图 2：日K / 周K -->
     <block wx:else>
       <view class="card">
-        <kline title="日K线（前复权）" bars="{{d.daily}}" mas="{{['ma5', 'ma10', 'ma20']}}" height="440" />
+        <kline title="日K线（前复权 · 含止损/止盈/中枢）" bars="{{d.daily}}" mas="{{['ma5', 'ma10', 'ma20']}}" levels="{{chartLevels}}" height="450" />
       </view>
       <view class="card">
-        <kline title="周K线（中线趋势）" bars="{{d.weekly}}" mas="{{['ma5', 'ma20']}}" height="420" />
+        <kline title="周K线（中线趋势）" bars="{{d.weekly}}" mas="{{['ma5', 'ma20']}}" levels="{{chartLevels}}" height="420" />
       </view>
       <view class="card">
         <view class="grid3">

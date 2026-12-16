@@ -9,6 +9,7 @@ from sell_execution import (
     apply_sell_costs, current_sell_inventory, estimate_sell, latest_fill_times,
     sell_lot, sell_quantity, sell_quote_blocker,
 )
+from portfolio_risk_overlay import resolve_dynamic_limits
 from strategy_v1 import strategy_prefs
 from t_costs import decimal, money
 from trade_reconciliation import matches_receipt
@@ -239,11 +240,12 @@ def build_reduction_preview(cfg, state, book, quantities, *, now=None, completed
     equity = (cash + frozen_cash + sum(row['value'] for row in rows)) if not pause else None
     for row in rows:
         row['weight_pct'] = money(row['value'] * 100 / equity) if equity else None
-    draft_quantities, reasons = (draft_after_costs(rows, equity, settings, book.get('fee_model'),
+    effective_settings = resolve_dynamic_limits(equity, settings, cfg.get('strategy_v1')) if equity else settings
+    draft_quantities, reasons = (draft_after_costs(rows, equity, effective_settings, book.get('fee_model'),
                                 book.get('fee_samples') or ()) if equity and rows else ({}, {}))
     draft = dict(quantities=draft_quantities, reasons={code: '；'.join(dict.fromkeys(items)) for code, items in reasons.items()},
                  status='按既有仓位上限生成，可自行调整' if draft_quantities else '暂无仓位规则草案')
-    preview = preview_calculation(rows, quantities, cash, settings, book, pause, mode,
+    preview = preview_calculation(rows, quantities, cash, effective_settings, book, pause, mode,
                                   frozen_cash=frozen_cash)
     return dict(asof=asof.isoformat() if asof else None, server_time=now.isoformat(),
                 expires_at=expires.isoformat() if expires else None, mode=mode, source=source,

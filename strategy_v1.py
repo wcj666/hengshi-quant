@@ -153,6 +153,8 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                      legacy_settings=None,*,execution_costs=None,portfolio_risk_only=False):
     from risk_engine import cash_balances
     settings=dict(legacy_settings or {});settings.update(strategy_prefs(cfg))
+    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
+    use_dynamic_fee=raw_v1.get('dynamic_fee_reserve') is True
     quotes=quotes or {};cash,frozen_cash=cash_balances(cfg);base=float(cfg['baseline_equity'])
     cap=settings['account_risk_budget'];rows=[];missing=[];breaches=[];unknown_stops=[];unknown_sectors=[]
     exposure=0.;stress=0.;sector_values={};single_excess=[]
@@ -174,7 +176,13 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         else:
             exposure+=value
             if sector:sector_values[sector]=sector_values.get(sector,0)+value
-        fee=_fees(plan,settings,remaining=True)
+        explicit_rem=_finite(plan.get('remaining_fee_reserve'),0)
+        if explicit_rem is not None:
+            fee=explicit_rem
+        elif use_dynamic_fee and value is not None:
+            fee=dynamic_fee_reserve(kind,value,execution_costs)
+        else:
+            fee=_fees(plan,settings,remaining=True)
         planned=max(price-fixed_stop,0)*quantity+fee if price is not None and fixed_stop is not None else None
         if planned is not None:stress+=planned
         rows.append({'code':code,'name':position.get('name',code),'type':kind,'quantity':quantity,
@@ -184,12 +192,13 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                      'future_fee_reserve':fee,'planned_stress':round(planned,2) if planned is not None else None})
     valid=bool(fresh and not missing)
     equity=round(cash+frozen_cash+exposure,2) if valid else None
-    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
     settings=resolve_dynamic_limits(equity,settings,raw_v1)
     cap=settings['account_risk_budget']
     pnl=calculate_pnl(cfg,quotes,previous_closes,valid=valid)
     for row in rows:row.update(pnl.get('positions',{}).get(row['code'],{}))
     account,blockers,account_verified=_account_state(strategy_account,settings)
+    if raw_v1.get('regime_sizing') is True and account.get('market_pulse_blocker'):
+        blockers.append(account['market_pulse_blocker'])
     used=_finite(account.get('drawdown'),0) if account_verified else None
     remaining=cap-used if used is not None else None
     planned_stress=round(stress,2) if valid and not unknown_stops else None
@@ -227,7 +236,9 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
     account_overlay=combine_risk_scaling(
         settings, regime_info=account.get('market_regime'), dd_info=dd_info,
         vol_info=vol_info, progressive_info=prog_info, cppi_info=cppi_info,
+        pulse_info=account.get('market_pulse_info'),
         regime_sizing=raw_v1.get('regime_sizing') is True,
+        fee_floor=(10.0 if use_dynamic_fee else None),
     )
     if account_overlay['blocked']:
         blockers.extend(account_overlay['notes'])
@@ -258,7 +269,6 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
     corr_guard=raw_v1.get('correlation_guard') is True
     corr_action=raw_v1.get('correlation_action',V2_RECOMMENDED['correlation_action'])
     account_correlations=account.get('entry_correlations') or {}
-    use_dynamic_fee=raw_v1.get('dynamic_fee_reserve') is True
     for item in watch_quotes or []:
         code=str(item['code']).zfill(6);price=num(item.get('price'));plan=config_plan(cfg,code)
         kind=asset_type_for(code,item);levels=make_levels(cfg,code,price=price,asset_type=kind)
@@ -275,21 +285,22 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
         corr_info = (item.get('correlation') or account_correlations.get(code)) if corr_guard else None
         if corr_info is None and corr_guard and held:
             corr_info = {'missing_codes': sorted(held)}
+        quantity=0;fee=_fees(plan,settings)
+        if use_dynamic_fee and levels:
+            fee=dynamic_fee_reserve(kind,levels['reference']*100,execution_costs)
         item_overlay=combine_risk_scaling(
             settings, regime_info=account.get('market_regime'), dd_info=dd_info,
             corr_info=corr_info,
             vol_info=vol_info, progressive_info=prog_info, cppi_info=cppi_info,
             regime_sizing=raw_v1.get('regime_sizing') is True,
             correlation_action=corr_action,
+            fee_floor=(fee if use_dynamic_fee else None),
         )
         if item_overlay['blocked']:
             reasons.extend(item_overlay['notes'])
         eff_per_trade_risk=None if portfolio_risk_only else item_overlay['per_trade_risk']
         entry_budget=available if eff_per_trade_risk is None else min(eff_per_trade_risk,available)
         eff_exposure_pct=item_overlay['max_exposure_pct']
-        quantity=0;fee=_fees(plan,settings)
-        if use_dynamic_fee and levels:
-            fee=dynamic_fee_reserve(kind,levels['reference']*100,execution_costs)
         economics={};notional=None;tested_quantity=None;one_lot=None
         if levels and levels.get('valid_order') and valid and equity and price and levels['reference']>levels['stop_loss']:
             entry=levels['reference'];stop=levels['stop_loss'];distance=entry-stop
@@ -342,10 +353,14 @@ def compute_strategy(cfg,quotes,fresh=False,watch_quotes=None,previous_closes=No
                 if quantity:
                     notional=round(entry*quantity,2)
         net_rr=economics.get('reward_risk')
+        overlay_notes=list(item_overlay['notes'])
+        small_lot_friction=bool(notional is not None and notional < 3000.0)
+        if small_lot_friction:
+            overlay_notes.append('提示：单笔成交额不足 ¥3,000，券商双向最低 5 元佣金摩擦偏高')
         summary['sizing'].append({'code':code,'name':item.get('name',code),'price':price,
              'max_buy_shares':quantity,'levels':levels,'fee_reserve':fee,
              'effective_per_trade_risk':eff_per_trade_risk,'effective_max_exposure_pct':eff_exposure_pct,
-             'risk_overlay_notes':item_overlay['notes'],
+             'risk_overlay_notes':overlay_notes,'small_lot_friction':small_lot_friction,
              'price_risk':None,'total_planned_risk':None,**economics,
              'reward_risk':round(net_rr,4) if net_rr is not None else None,
              'tested_quantity':tested_quantity,'max_notional':notional,'one_lot':one_lot,

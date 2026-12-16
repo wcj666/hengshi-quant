@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from replay_parameters import load_account_profile, t_rules
 from strategy_defaults import T_DEFAULTS
@@ -21,6 +24,7 @@ PERIODS = (
     ("holdout", "留出区间"),
 )
 PERIOD_KEYS = tuple(key for key, _ in PERIODS)
+CST = ZoneInfo('Asia/Shanghai')
 
 
 def parse_window(value):
@@ -91,10 +95,15 @@ def evaluate(bundle, windows, initial_cash=100000.0, *, bundle_sha256=None, base
         bundle_sha256 = hashlib.sha256(raw).hexdigest()
     periods, reports = [], {}
     common = None
+    profile = deepcopy(profile)
     params = {key: profile[key] for key in ('rules', 'costs')} if profile is not None else {}
     t_settings = t_rules({'t_settings': profile['t_settings'] if profile is not None else T_DEFAULTS})
+    freeze = {
+        'rules_frozen_at': datetime.now(CST).isoformat(timespec='seconds'),
+        'rules_freeze_scope': 'replay_run',
+    }
     for key, label, start, end in checked:
-        report = run_backtest(bundle, start, end, initial_cash, bundle_sha256=bundle_sha256, **params)
+        report = run_backtest(bundle, start, end, initial_cash, bundle_sha256=bundle_sha256, **deepcopy(params))
         meta = report["meta"]
         verified = {field: meta[field] for field in (
             "bundle_sha256", "engine_sha256", "initial_cash", "rules", "costs",
@@ -103,7 +112,7 @@ def evaluate(bundle, windows, initial_cash=100000.0, *, bundle_sha256=None, base
         if meta["bundle_sha256"] != bundle_sha256 or common is not None and verified != common:
             raise ValueError("区间间的数据指纹、初始资金或回放规则不一致")
         common = verified
-        meta["evaluation_period"] = key
+        meta.update(freeze, evaluation_period=key)
         periods.append({
             "key": key, "label": label, "start": start, "end": end, "summary": report["summary"],
             "open_position_count": len(report["open_positions"]),
@@ -131,6 +140,7 @@ def evaluate(bundle, windows, initial_cash=100000.0, *, bundle_sha256=None, base
         "meta": {
             "demo": demo, "source": bundle["source"], "calendar_source": bundle["calendar_source"],
             "universe_source": bundle.get("universe_source"), "input_digests": bundle.get("input_digests", {}),
+            **freeze,
             "policy": policy, "warnings": warnings, "gaps": gaps, "t_settings": t_settings, **common,
         },
         "periods": periods, "reports": reports,

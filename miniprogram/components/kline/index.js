@@ -1,4 +1,4 @@
-// K 线组件：Canvas 2D 绘制蜡烛、均线和成交量，手指按住滑动查看单根数据
+// K 线组件：Canvas 2D 绘制蜡烛、均线、成交量与止损/止盈/中枢参考线，支持 30/60/120 根缩放与手指滑动
 const UP = '#f2495c'
 const DOWN = '#1fbf75'
 const GRID = '#222a38'
@@ -10,13 +10,15 @@ Component({
     bars: { type: Array, value: [] }, // [{d,o,h,l,c,v,ma5,ma10,ma20}]
     mas: { type: Array, value: ['ma5', 'ma10', 'ma20'] },
     title: { type: String, value: '' },
-    height: { type: Number, value: 420 } // rpx
+    height: { type: Number, value: 420 }, // rpx
+    levels: { type: Object, value: null }, // { stop, target1, target2, pivotLower, pivotUpper }
+    zoomable: { type: Boolean, value: true }
   },
 
-  data: { info: null, maItems: [] },
+  data: { info: null, maItems: [], span: 60, spans: [30, 60, 120] },
 
   observers: {
-    'bars, mas': function () {
+    'bars, mas, levels': function () {
       this.setInfo(null)
       this.draw()
     }
@@ -52,6 +54,19 @@ Component({
         })
     },
 
+    visibleBars() {
+      const all = this.data.bars || []
+      const span = this.data.zoomable ? (this.data.span || 60) : all.length
+      return all.length > span ? all.slice(-span) : all
+    },
+
+    switchSpan(e) {
+      const s = Number(e.currentTarget.dataset.s)
+      if (!s || s === this.data.span) return
+      this._cross = null
+      this.setData({ span: s, info: null }, () => this.draw())
+    },
+
     layout() {
       const w = this._w
       const h = this._h
@@ -65,8 +80,9 @@ Component({
     draw(cross) {
       const ctx = this._ctx
       if (!ctx) return
-      const bars = this.data.bars || []
+      const bars = this.visibleBars()
       const mas = this.data.mas || []
+      const lv = this.data.levels || null
       const L = this.layout()
       ctx.clearRect(0, 0, L.w, L.h)
       if (!bars.length) {
@@ -91,12 +107,23 @@ Component({
         })
         vmax = Math.max(vmax, b.v || 0)
       })
+      // Keep reference levels within a reasonable expansion band so extreme targets don't squash candles
+      const barSpan = Math.max(hi - lo, hi * 0.05)
+      if (lv) {
+        ;['stop', 'target1', 'target2', 'pivotLower', 'pivotUpper'].forEach((k) => {
+          const val = Number(lv[k])
+          if (Number.isFinite(val) && val > 0 && val >= lo - barSpan * 0.6 && val <= hi + barSpan * 0.6) {
+            hi = Math.max(hi, val)
+            lo = Math.min(lo, val)
+          }
+        })
+      }
       const pad = (hi - lo) * 0.06 || 1
       hi += pad
       lo -= pad
       const n = bars.length
       const step = L.w / n
-      const bw = Math.max(1, step * 0.7)
+      const bw = Math.max(1.2, step * 0.68)
       const y = (v) => L.top + (hi - v) / (hi - lo) * L.priceH
       const x = (i) => i * step + step / 2
       this._geo = { step, n }
@@ -120,6 +147,20 @@ Component({
       ctx.moveTo(0, L.volTop)
       ctx.lineTo(L.w, L.volTop)
       ctx.stroke()
+
+      // 缠论中枢阴影带
+      if (lv && Number.isFinite(Number(lv.pivotLower)) && Number.isFinite(Number(lv.pivotUpper))) {
+        const pLo = Number(lv.pivotLower)
+        const pHi = Number(lv.pivotUpper)
+        if (pHi > pLo && pHi >= lo && pLo <= hi) {
+          const py1 = Math.max(L.top, y(pHi))
+          const py2 = Math.min(L.top + L.priceH, y(pLo))
+          if (py2 > py1) {
+            ctx.fillStyle = 'rgba(181, 123, 255, 0.10)'
+            ctx.fillRect(0, py1, L.w, py2 - py1)
+          }
+        }
+      }
 
       // 蜡烛与成交量
       bars.forEach((b, i) => {
@@ -160,8 +201,35 @@ Component({
         ctx.stroke()
       })
 
+      // 止损 / 第一止盈 / 第二止盈 参考虚线
+      if (lv) {
+        const refLines = [
+          { key: 'stop', label: '止损', color: '#22c55e' },
+          { key: 'target1', label: 'TP1', color: '#f5b83d' },
+          { key: 'target2', label: 'TP2', color: '#4cc3ff' }
+        ]
+        ctx.font = '9px sans-serif'
+        ctx.textAlign = 'right'
+        refLines.forEach((rl) => {
+          const val = Number(lv[rl.key])
+          if (!Number.isFinite(val) || val <= 0 || val < lo || val > hi) return
+          const ry = y(val)
+          ctx.strokeStyle = rl.color
+          ctx.lineWidth = 0.9
+          ctx.setLineDash && ctx.setLineDash([4, 3])
+          ctx.beginPath()
+          ctx.moveTo(0, ry)
+          ctx.lineTo(L.w, ry)
+          ctx.stroke()
+          ctx.setLineDash && ctx.setLineDash([])
+          ctx.fillStyle = rl.color
+          ctx.fillText(`${rl.label} ${val.toFixed(2)}`, L.w - 2, ry > L.top + 12 ? ry - 3 : ry + 10)
+        })
+      }
+
       // 日期刻度
       ctx.fillStyle = LABEL
+      ctx.font = '10px sans-serif'
       ctx.textAlign = 'left'
       ctx.fillText(bars[0].d.slice(2), 2, L.volTop - 5)
       ctx.textAlign = 'center'
@@ -220,7 +288,7 @@ Component({
       const i = Math.max(0, Math.min(this._geo.n - 1, Math.floor(px / this._geo.step)))
       if (i === this._cross) return
       this._cross = i
-      const bars = this.data.bars
+      const bars = this.visibleBars()
       this.setInfo(bars[i], bars[i - 1])
       this.draw(i)
     },

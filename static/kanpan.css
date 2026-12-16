@@ -52,7 +52,7 @@ h1, h2, h3, strong { font-weight: 680; }
 .pair + .pair { border-top: 1px solid var(--line); }
 .pair strong { min-width: 0; }
 .values { display: flex; gap: 9px; white-space: nowrap; }
-.tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; border-radius: 11px; background: #dde8e1; padding: 3px; margin-bottom: 9px; }
+.tabs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; border-radius: 11px; background: #dde8e1; padding: 3px; margin-bottom: 9px; }
 .tabs button { min-height: 43px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: #344842; padding: 4px; }
 .tabs button[aria-selected="true"] { color: white; background: var(--accent); border-color: var(--accent); }
 .strategy p + p, .strategy h3 + p { margin-top: 6px; }
@@ -63,6 +63,7 @@ h1, h2, h3, strong { font-weight: 680; }
 .candidate code { margin-left: 7px; color: var(--muted); font-size: .88rem; }
 .empty { color: var(--muted); }
 @media (max-width: 480px) {
+  .tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .masthead-inner, .shell { padding-left: 13px; padding-right: 13px; }
   .indices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card { padding: 13px; }

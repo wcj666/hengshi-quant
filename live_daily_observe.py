@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
+import json
 from math import ceil, isfinite
+import os
+from pathlib import Path
 import re
 from threading import Lock, Thread
 from time import monotonic
@@ -16,12 +19,21 @@ SHANGHAI = ZoneInfo('Asia/Shanghai')
 SOURCE = '腾讯公开行情'
 SCOPE = '沪深 A 股中当日上涨、卖一有挂单且股价和卖一价均低于涨停价的股票（排除 ST 和退市类股票）'
 SORT_RULE = '按当日涨幅排序，同涨幅按当日成交额排序'
-REFRESH_SECONDS = 60
+REFRESH_SECONDS = 30
 RETRY_SECONDS = 10
 MAX_QUOTE_AGE = timedelta(seconds=90)
 CLOSING_AUCTION = time(14, 57)
 STOCK_CODE = re.compile(r'(?:00\d|30[01]|60[0-5]|688)\d{3}')
 RISK_NAME = re.compile(r'ST|退', re.IGNORECASE)
+SNAPSHOT_FILE = 'last_market_snapshot.json'
+
+
+def _finite_opt(val):
+    try:
+        v = float(val)
+        return v if isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _snapshot(fetch, day):
@@ -39,11 +51,22 @@ def _snapshot(fetch, day):
             invalid += 1
             continue
         ask = numeric(item.get('ask_price'))
+        ask_size = numeric(item.get('ask_size'))
         upper = numeric(item.get('upper_limit'))
-        has_ask = numeric(item.get('ask_size')) is not None
+        has_ask = ask_size is not None
         eligible = bool(pct > 0 and has_ask and ask and upper and max(price, ask) < upper)
         rows.append((stamp, {'code': code, 'name': name, 'price': price, 'pct': float(pct),
-                            'amount': amount, 'ask_price': ask, 'upper_limit': upper,
+                            'amount': amount, 'turnover': numeric(item.get('turnover')),
+                            'open': numeric(item.get('open')),
+                            'high': numeric(item.get('high')),
+                            'low': numeric(item.get('low')),
+                            'vwap': numeric(item.get('vwap')),
+                            'ask_price': ask, 'ask_size': ask_size,
+                            'upper_limit': upper,
+                            'pe_ttm': _finite_opt(item.get('pe_ttm')),
+                            'pb': _finite_opt(item.get('pb')),
+                            'float_cap_yi': numeric(item.get('float_cap_yi')),
+                            'market_cap_yi': numeric(item.get('market_cap_yi')),
                             'source_timestamp': stamp.astimezone(SHANGHAI).isoformat()}, eligible))
     rows.sort(key=lambda entry: (-entry[1]['pct'], -entry[1]['amount'], entry[1]['code']))
     partial = any('批次超时' in error or '批次失败' in error for error in errors)
@@ -57,14 +80,56 @@ def _until(now, boundary):
 class LiveDailyObserve:
     """Share one in-flight snapshot across dashboard tabs."""
 
-    def __init__(self, fetch=tencent_full_snapshot):
+    def __init__(self, fetch=tencent_full_snapshot, output=None):
         self._fetch = fetch
+        self._output = Path(output) if output is not None else None
         self._lock = Lock()
         self._loading = False
         self._next_attempt = 0.0
         self._day = None
         self._snapshot = ([], 0, False)
         self._error = False
+
+    def _persist_snapshot(self, day, rows):
+        if self._output is None or len(rows) < 200:
+            return
+        try:
+            asof = max(stamp for stamp, _, _ in rows).astimezone(SHANGHAI).isoformat()
+            # Keep active / liquid rows (<= 1800) so review mode stays compact and fast on disk.
+            by_amt = sorted(rows, key=lambda e: -(e[1].get('amount') or 0.0))
+            kept = []
+            seen = set()
+            for _, row, qualifies in rows[:300] + by_amt[:1500]:
+                c = row['code']
+                if c in seen:
+                    continue
+                seen.add(c)
+                kept.append({**row, '_eligible': bool(qualifies)})
+            payload = {'day': day, 'asof': asof, 'universe_count': len(rows), 'rows': kept}
+            path = self._output / SNAPSHOT_FILE
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _load_persisted_review(self, excluded):
+        if self._output is None:
+            return None
+        path = self._output / SNAPSHOT_FILE
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            rows = data.get('rows') if isinstance(data, dict) else None
+            if not isinstance(rows, list) or not rows:
+                return None
+            clean = [r for r in rows if isinstance(r, dict) and r.get('code') not in excluded]
+            eligible = [r for r in clean if r.get('_eligible')]
+            return {'asof': data.get('asof'), 'day': data.get('day'),
+                    'universe_count': data.get('universe_count') or len(clean),
+                    'fresh_rows': clean, 'eligible_rows': eligible}
+        except (OSError, ValueError, TypeError):
+            return None
 
     def _refresh(self, day):
         try:
@@ -78,7 +143,9 @@ class LiveDailyObserve:
             with self._lock:
                 self._snapshot = result
                 self._error = False
+                self._next_attempt = monotonic() + REFRESH_SECONDS
                 self._loading = False
+            self._persist_snapshot(day, result[0])
 
     def read(self, now, trading_dates, cfg, *, include_candidates=False):
         now = now.astimezone(SHANGHAI)
@@ -89,20 +156,28 @@ class LiveDailyObserve:
                       source=SOURCE, scope=SCOPE, sort_rule=SORT_RULE, excluded=sorted(excluded),
                       coverage_partial=False, refresh_failed=False, next_refresh_in=REFRESH_SECONDS)
         clock = now.time()
+
+        def _with_review(base):
+            if include_candidates:
+                rev = self._load_persisted_review(excluded)
+                if rev:
+                    base['review_snapshot'] = rev
+            return base
+
         if not trading_dates:
-            return dict(report, phase='unavailable', status='暂时无法核验 A 股交易日历')
+            return _with_review(dict(report, phase='unavailable', status='暂时无法核验 A 股交易日历'))
         if day not in trading_dates:
-            return dict(report, phase='closed', status='今天是非交易日')
+            return _with_review(dict(report, phase='closed', status='今天是非交易日'))
         if clock < time(9, 30):
-            return dict(report, next_refresh_in=_until(now, time(9, 30)))
+            return _with_review(dict(report, next_refresh_in=_until(now, time(9, 30))))
         if time(11, 30) <= clock < time(13):
-            return dict(report, phase='break', status='午间休市，13:00 恢复盘中检测',
-                        next_refresh_in=_until(now, time(13)))
+            return _with_review(dict(report, phase='break', status='午间休市，13:00 恢复盘中检测',
+                                     next_refresh_in=_until(now, time(13))))
         if clock >= time(15):
-            return dict(report, phase='closed', status='今日已收盘，下个交易日开盘后恢复')
+            return _with_review(dict(report, phase='closed', status='今日已收盘，下个交易日开盘后恢复'))
         if clock >= CLOSING_AUCTION:
-            return dict(report, phase='auction', status='收盘集合竞价，盘中榜单已暂停',
-                        next_refresh_in=_until(now, time(15)))
+            return _with_review(dict(report, phase='auction', status='收盘集合竞价，盘中榜单已暂停',
+                                     next_refresh_in=_until(now, time(15))))
 
         tick = monotonic()
         with self._lock:
@@ -112,7 +187,6 @@ class LiveDailyObserve:
                     self._snapshot = ([], 0, False)
                     self._error = False
                 self._loading = True
-                self._next_attempt = tick + REFRESH_SECONDS
                 Thread(target=self._refresh, args=(day,), daemon=True, name='live-daily-observe').start()
             rows, invalid, partial = self._snapshot
             loading, error, next_attempt = self._loading, self._error, self._next_attempt

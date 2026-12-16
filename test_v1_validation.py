@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -121,6 +122,42 @@ class ChronologicalEvaluationTests(TestCase):
             self.assertEqual({file.name for file in (second_run / "development").iterdir()}, files)
             next_development = json.loads((second_run / "development" / "result.json").read_bytes())
             self.assertEqual(next_development["meta"]["initial_cash"], 200000)
+
+    def test_dashboard_shows_replay_freeze_and_actual_holdout_sample(self):
+        from web_dashboard import create_app
+
+        windows = {
+            "development": (self.calendar[-5], self.calendar[-5]),
+            "validation": (self.calendar[-4], self.calendar[-4]),
+            "holdout": (self.calendar[-3], self.calendar[-1]),
+        }
+        freeze = datetime.fromisoformat('2026-12-11T14:30:00+08:00')
+        with patch('v1_validation.datetime') as clock:
+            clock.now.return_value = freeze
+            result = evaluate(self.bundle, windows)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            save_comparison(result, root / 'output' / 'v1_validation')
+            client = create_app(root).test_client()
+            comparison = client.get('/api/backtest/validation').get_json()
+            self.assertEqual(comparison['meta']['rules_frozen_at'], freeze.isoformat())
+            self.assertEqual(comparison['meta']['rules_freeze_scope'], 'replay_run')
+            holdout = comparison['periods'][-1]
+            self.assertEqual(holdout['key'], 'holdout')
+            self.assertEqual(holdout['summary']['session_count'], 3)
+            self.assertEqual(holdout['summary']['closed_trade_count'], 1)
+            analytics = client.get('/api/backtest/analytics').get_json()
+            self.assertEqual(analytics['periods'][-1]['analytics']['walk_forward']['window_count'], 0)
+            with client.get('/backtest/validation') as page:
+                html = page.get_data(as_text=True)
+                self.assertIn('滚动窗口稳定性', html)
+                self.assertNotIn('滚动样本外', html)
+                self.assertIn('id="rule-freeze"', html)
+                self.assertIn('id="holdout-sample"', html)
+            with client.get('/static/v1_validation.js') as script:
+                js = script.get_data(as_text=True)
+                self.assertIn('事前规则冻结未核验', js)
+                self.assertNotIn('滚动样本外', js)
 
     def test_failed_staging_keeps_previous_comparison_and_run(self):
         result = evaluate(self.bundle, self.windows)

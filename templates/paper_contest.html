@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>模拟持仓 · 短线自动模拟 · 衡势</title>
 <link rel="icon" href="/static/hengshi-logo.svg">
-<link rel="stylesheet" href="/static/paper_contest.css?v=5">
-<script src="/static/paper_contest.js?v=7" defer></script>
+<link rel="stylesheet" href="/static/paper_contest.css?v=6">
+<script src="/static/paper_contest.js?v=10" defer></script>
 {% include '_live_reminder_assets.html' %}
 </head>
 <body><main>
@@ -37,6 +37,10 @@
       <span id="st-gate-pill" class="badge info-badge">大盘情绪闸门加载中…</span>
       <span id="st-rule-summary" class="st-rule-summary">—</span>
     </div>
+    <div id="st-entry-risk" class="st-gate-row" hidden>
+      <span id="st-entry-risk-status" class="badge info-badge"></span>
+      <span id="st-entry-risk-rules" class="st-rule-summary"></span>
+    </div>
   </div>
   <div class="st-banner-actions">
     <button id="st-toggle-auto" type="button" class="toggle-btn">切换自动交易</button>
@@ -60,7 +64,7 @@
     <small id="st-exposure">当前仓位 —</small>
   </article>
   <article>
-    <span>已平仓胜率 / 笔数</span>
+    <span>完整交易胜率 / 笔数</span>
     <strong id="st-winrate">—</strong>
     <small id="st-realized">已实现盈亏 —</small>
   </article>
@@ -69,6 +73,41 @@
     <strong id="st-drawdown">—</strong>
     <small id="st-fees">累计模拟费用 —</small>
   </article>
+</section>
+
+<section class="panel" aria-labelledby="st-sources-title">
+  <div class="panel-head">
+    <div>
+      <h2 id="st-sources-title">短线开仓来源对比</h2>
+      <p id="st-cohort-status">等待交易统计</p>
+    </div>
+  </div>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>开仓来源</th><th>完整交易 / 胜率</th><th>已平仓净盈亏</th><th>新版完整交易 / 净盈亏</th></tr></thead>
+      <tbody id="st-source-performance"><tr><td colspan="4" class="empty">等待交易统计</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section id="st-baseline" class="panel" aria-labelledby="st-baseline-title" hidden>
+  <div class="panel-head">
+    <div>
+      <h2 id="st-baseline-title">升级前账本对照</h2>
+      <p id="st-baseline-asof"></p>
+    </div>
+    <span class="tag">已封存快照</span>
+  </div>
+  <dl class="paper-discipline">
+    <div><dt>快照净值</dt><dd id="st-baseline-equity"></dd></div>
+    <div><dt>快照累计盈亏</dt><dd id="st-baseline-pnl"></dd></div>
+    <div><dt>快照最大回撤</dt><dd id="st-baseline-drawdown"></dd></div>
+    <div><dt>快照成交笔数</dt><dd id="st-baseline-trades"></dd></div>
+    <div id="st-baseline-comparison" hidden>
+      <dt>升级后净值变化</dt>
+      <dd><span id="st-baseline-delta"></span><small id="st-baseline-trades-since"></small></dd>
+    </div>
+  </dl>
 </section>
 
 <section class="panel" aria-labelledby="st-holdings-title">
@@ -101,7 +140,9 @@
   <div class="panel-head">
     <div>
       <h2 id="st-candidates-title">短线候选观察池（实时评分）</h2>
-      <p>自动汇聚短线自定池、我的自选（只读参考）、盘后优选与强势活跃池，按盘中涨幅甜点区、VWAP 承接、换手与均线趋势打分，拒绝追高和涨停封板。</p>
+      <p>自动开仓窗口 10:00–11:15 / 13:15–14:35。近五日涨幅不超 15%，现价须站上 MA5 和 MA20。</p>
+      <p>每板块最多一只。板块走强时，个股须回踩 VWAP ±0.6% 内再站回 +0.5% 以上，或连续两轮贴高站稳 VWAP +0.3% 以上。</p>
+      <p id="st-limit-up-mode"></p>
     </div>
     <span id="st-candidate-count" class="tag">0 只观察</span>
   </div>
@@ -112,7 +153,7 @@
           <th>证券 / 来源</th>
           <th>现价 / 日内涨幅</th>
           <th>换手率</th>
-          <th>分时均价 / MA5</th>
+          <th>分时均价 / 趋势</th>
           <th>短线评分</th>
           <th>判定 / 拦截原因</th>
           <th>操作</th>
@@ -172,8 +213,10 @@
       <h3>1. 短线自动策略参数</h3>
       <form id="st-settings-form" class="st-form">
         <div class="st-checks">
-          <label class="check-label"><input type="checkbox" name="auto_enabled"><span>开启交易时段自动短线买卖（09:30–11:30 / 13:00–15:00）</span></label>
-          <label class="check-label"><input type="checkbox" name="follow_market_pulse"><span>联动大盘情绪温度自动控仓（冰点停买 / 低迷 ≤35% / 震荡 ≤60%）</span></label>
+          <label class="check-label"><input type="checkbox" name="auto_enabled"><span>开启自动模拟交易</span></label>
+          <label class="check-label"><input type="checkbox" name="follow_market_pulse"><span>按大盘情绪调整仓位（情绪数据过期暂停新开）</span></label>
+          <label class="check-label"><input type="checkbox" name="overnight_stress_enabled"><span>按隔夜跳空压力核算自动开仓股数</span></label>
+          <label class="check-label"><input type="checkbox" name="previous_limit_up_observation_only"><span>昨涨停接力仅观察</span></label>
         </div>
         <div class="st-grid">
           <label>刚性止损 (%)<input type="number" name="stop_loss_pct" step="0.5" min="1.5" max="12" required></label>
@@ -235,10 +278,10 @@
 <details class="panel legacy-archive" id="legacy-archive">
   <summary class="panel-head controls-summary">
     <div>
-      <h2>历史 11-13 模拟账本（归档 · 旧 V1 规则）</h2>
-      <p>旧账本因仅支持手工复核下单、且期初 5 只持仓触及回撤暂停线且无自动交易引擎而长期未动；此处完整保留历史记录与原有手工操作功能。</p>
+      <h2>主模拟盘 · 11 月 13 日期初账本</h2>
+      <p>后台自动更新估值。买卖需预览并确认，暂停新增期间仍可复核退出和减仓。</p>
     </div>
-    <span class="tag">查看归档</span>
+    <span class="tag">查看存量持仓</span>
   </summary>
   <div class="legacy-inner">
     <div class="intro"><p><strong>历史独立账本</strong> · 初始资金和持仓照录 2026-11-12 期初截图。</p><span id="period">读取交易安排…</span></div>

@@ -47,6 +47,8 @@ SIGNAL_HISTORY=OUT/'trade_signal_events.jsonl'
 EQUITY_JOURNAL=OUT/'equity_observations.jsonl'
 _CONTEXT_LOCK=threading.Lock()
 _CONTEXT_LAST=0.0
+_PULSE_LOCK=threading.Lock()
+_PULSE_LAST=0.0
 _THS_REFERENCE = ReferenceQuotes()
 _SECTOR_FLOW = SectorFundFlowMonitor()
 
@@ -132,6 +134,26 @@ def refresh_context_async(cfg, now, demo=False):
         finally:_CONTEXT_LOCK.release()
     threading.Thread(target=worker,daemon=True,name='market-context').start()
 
+
+def refresh_market_pulse_async(cfg, now, *, interval=120):
+    """Keep market_pulse.json fresh in the background so V1 pulse gates don't go stale when UI is closed."""
+    global _PULSE_LAST
+    moment = time.monotonic()
+    if moment - _PULSE_LAST < interval:
+        return
+    if not _PULSE_LOCK.acquire(blocking=False):
+        return
+    _PULSE_LAST = moment
+    def worker():
+        try:
+            from market_pulse import build_market_pulse
+            build_market_pulse(OUT, cfg, now=now, force=False)
+        except Exception as exc:
+            print('大盘情绪后台刷新失败:', repr(exc), file=sys.stderr, flush=True)
+        finally:
+            _PULSE_LOCK.release()
+    threading.Thread(target=worker, daemon=True, name='market-pulse').start()
+
 def verified_trading_date(today:dt.date, demo:bool):
     if demo:return True,'模拟模式：不验证交易日历'
     if today.weekday()>=5:return False,'周末休市'
@@ -193,7 +215,7 @@ def evaluate(cfg, feed, *, demo=False,strategy_account=None,execution_costs=None
         prev=valid_price(q[2]) if q and len(q)>2 and not demo else None
         if prev is not None and p:
             previous_closes[code]=prev
-        quotes[code]={'code':code,'name':name,'price':price,'held':bool(p),'asset_type':kind,
+        quotes[code]={'code':code,'name':name,'price':price,'previous_close':prev,'held':bool(p),'asset_type':kind,
                       'source_timestamp':q[3] if q and len(q)>3 and not demo else None}
         if q and len(q)>4 and isinstance(q[4],dict):quotes[code].update(q[4])
         if price is not None:
@@ -463,6 +485,8 @@ def single_cycle(*,mode,notify=False,force_demo=False,probe=False,interval=10):
     # Indicative auction prices are not used for risk estimates.
     if not demo and (preopen or market_open):
         refresh_context_async(cfg,now)
+        if market_open and cal_ok and not probe:
+            refresh_market_pulse_async(cfg, now)
     elif demo:
         store_json(CONTEXT_FILE,{'mode':'demo','phase':auction_phase,'status':'模拟数据',
             'auction':{'rows':[]},'global':{'rows':[]},'generated_at':now.isoformat(),

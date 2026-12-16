@@ -13,7 +13,9 @@ const FLOW_TABS = [
   { key: 'industries_inflow', label: '行业流入' },
   { key: 'industries_outflow', label: '行业流出' },
   { key: 'concepts_inflow', label: '概念流入' },
-  { key: 'divergence', label: '逆势低吸' }
+  { key: 'concepts_outflow', label: '概念流出' },
+  { key: 'divergence', label: '资金背离' },
+  { key: 'rs_rank', label: '5日主线RS' }
 ]
 
 Page({
@@ -39,6 +41,7 @@ Page({
   onShow() {
     time.startAuto(this, () => this.load(true), 30000)
     if (this.data.needSetup && api.hasToken()) this.load()
+    else if (this.data.d && this._lastLoadedAt && Date.now() - this._lastLoadedAt > 60000) this.load(true)
   },
 
   onHide() {
@@ -63,6 +66,7 @@ Page({
         const score = (d.sentiment && d.sentiment.score) || 0
         let tier = TIER[d.sentiment && d.sentiment.tier]
         if (!tier) tier = score >= 70 ? TIER.warm : score >= 45 ? TIER.neutral : TIER.cold
+        this._lastLoadedAt = Date.now()
         this.setData({
           d,
           tier,
@@ -71,7 +75,7 @@ Page({
           flowRows: (d.sectors && d.sectors[FLOW_TABS[this.data.flowTab].key]) || [],
           loading: false,
           needSetup: false,
-          error: null,
+          error: d._fromCache ? '当前为缓存快照（网络波动），请稍后下拉刷新' : null,
           trading: time.isTradingTime()
         })
       })

@@ -6,7 +6,7 @@
   <meta name="csrf-token" content="{{ csrf }}">
   <title>衡势 · A股量化研究台</title>
   <link rel="icon" type="image/svg+xml" href="/static/hengshi-logo.svg">
-  <link rel="stylesheet" href="/static/dashboard.css?v=3.6.1-recommendations">
+  <link rel="stylesheet" href="/static/dashboard.css?v=3.6.2-patterns">
   <script defer src="/static/dashboard.js?v=3.6.1-v2-risk-review"></script>
   <script defer src="/static/market_maxims.js?v=3"></script>
   {% include '_live_reminder_assets.html' %}
@@ -85,6 +85,7 @@
       </div>
       <div class="overview-shortcuts"><a class="btn primary" href="#risk">查看持仓</a><a class="btn ghost" href="/trade-reconcile#broker-sync">持仓同步</a><a class="btn ghost" href="/trade-reconcile">录入实际成交</a></div>
 
+      <div id="broker-sync-nudge" class="data-note warn" role="status" hidden></div>
       <div id="data-note" class="data-note">尚未加载行情</div>
       <div class="panel action-panel">
         <div class="panel-head"><div><h3>当前持仓行动</h3><p id="action-status">正在读取行情与持仓。</p></div><div class="btn-row"><button class="btn ghost" id="premarket-confirm-sellable" type="button" hidden>一键确认昨日老仓可卖</button><button class="btn ghost" id="action-refresh" type="button">更新行动卡</button></div></div>
@@ -113,6 +114,24 @@
         </div>
         <div id="pulse-indices" class="pulse-moat-grid"></div>
         <p id="pulse-note" class="tip">情绪温度与参考仓位上限仅为公开统计的透明规则参考，不替代账户风控预算或自动下单。</p>
+      </section>
+      <section class="panel" id="vix-panel" aria-label="美股 VIX 恐慌指数">
+        <div class="panel-head">
+          <div>
+            <h3>美股 VIX 恐慌指数（CBOE 隐含波动率）</h3>
+            <p id="vix-source" class="tip">来源：Yahoo Finance / CBOE 官方双源容灾；衡量未来 30 天标普 500 预期波动。</p>
+          </div>
+          <div class="btn-row">
+            <span id="vix-regime-pill" class="pill muted">读取中</span>
+            <button id="vix-test-popup" type="button" class="btn ghost">测试弹窗效果</button>
+            <button id="vix-refresh" type="button" class="btn ghost">↻ 刷新 VIX</button>
+          </div>
+        </div>
+        <div id="vix-card-body" class="vix-grid">
+          <p class="tip">正在读取美股 VIX 恐慌指数…</p>
+        </div>
+        <p class="tip">自动预警已启用：后台 24×7 监控，<strong>VIX ≥ 28 / 30 / 35</strong> 时同步触发「网页底部弹窗 + Mac 桌面通知 + 微信机器人推送（高优先级）」，每档每交易日去重提醒一次。</p>
+        <p id="vix-hint" class="tip">水位参考：&lt;18 风平浪静 ｜ 18~25 偏紧震荡 ｜ ≥28 恐慌脉冲 ｜ ≥35 极端恐慌（优先等见顶回落确认，严防金融危机肥尾风险）。</p>
       </section>
       <section class="panel calendar-panel" id="event-calendar-panel" aria-labelledby="event-calendar-title">
         <div class="panel-head">
@@ -303,11 +322,14 @@
         <div><h2 id="recommend-title">推荐股</h2><p>先看策略是否适合当前市场，再看候选和依据。</p></div>
         <button type="button" class="btn ghost" id="daily-refresh">↻ 更新推荐</button>
       </div>
+      <div id="recommend-gate-bar" class="gate-banner" role="status" hidden></div>
       <div class="recommend-tabs" role="tablist" aria-label="选股策略">
         <button type="button" role="tab" id="recommend-tab-short" aria-controls="recommend-panel" aria-selected="true" data-strategy="short">短线</button>
         <button type="button" role="tab" id="recommend-tab-mid" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="mid">中线</button>
-        <button type="button" role="tab" id="recommend-tab-portfolio" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="portfolio">组合</button>
+        <button type="button" role="tab" id="recommend-tab-portfolio" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="portfolio">打板</button>
         <button type="button" role="tab" id="recommend-tab-leader" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="leader">龙头</button>
+        <button type="button" role="tab" id="recommend-tab-bottom_fractal" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="bottom_fractal">底分型</button>
+        <button type="button" role="tab" id="recommend-tab-uptrend_pullback" aria-controls="recommend-panel" aria-selected="false" tabindex="-1" data-strategy="uptrend_pullback">回调再涨</button>
       </div>
       <div id="recommend-panel" role="tabpanel" aria-labelledby="recommend-tab-short">
         <div class="panel recommend-context" id="recommend-context" data-tone="muted">
@@ -324,7 +346,17 @@
           <p class="recommend-action" id="recommend-action" hidden></p>
           <p class="tip recommend-source" id="recommend-source" hidden></p>
         </div>
-        <div class="recommend-candidate-head"><h3>入选标的</h3><span id="recommend-count"></span></div>
+        <div class="recommend-candidate-head">
+          <h3>入选标的</h3>
+          <div class="recommend-filters" id="recommend-filters" role="group" aria-label="快速筛选">
+            <button type="button" class="filter-chip on" data-filter="all">全部</button>
+            <button type="button" class="filter-chip" data-filter="lot3k">1手≤3000</button>
+            <button type="button" class="filter-chip" data-filter="lot5k">1手≤5000</button>
+            <button type="button" class="filter-chip" data-filter="stop6">止损≤6%</button>
+            <button type="button" class="filter-chip" data-filter="mainline">主线流入</button>
+          </div>
+          <span id="recommend-count"></span>
+        </div>
         <div class="daily-grid recommend-grid" id="daily-list"></div>
         <p class="panel recommend-empty" id="recommend-empty">正在获取候选…</p>
       </div>
@@ -449,24 +481,6 @@
         <p class="tip">盘前分钟价是第三方来源的参考行情，<strong>不等于真实已成交价格或确定买卖盘</strong>。9:25最终撮合须由券商或交易所授权源验证；源缺少有效时间戳时显示不可用。</p>
         <h3>持仓及自选股竞价参考</h3><div id="auction-table" class="table-wrap">尚无当日竞价数据</div>
         <p id="auction-errors" class="tip"></p>
-      </div>
-      <div class="panel" id="vix-panel">
-        <div class="panel-head">
-          <div>
-            <h3>美股 VIX 恐慌指数（CBOE 隐含波动率）</h3>
-            <p id="vix-source" class="tip">来源：Yahoo Finance / CBOE 官方双源容灾；衡量未来 30 天标普 500 预期波动。</p>
-          </div>
-          <div class="btn-row">
-            <span id="vix-regime-pill" class="pill muted">读取中</span>
-            <button id="vix-test-popup" type="button" class="btn ghost">测试弹窗效果</button>
-            <button id="vix-refresh" type="button" class="btn ghost">↻ 刷新 VIX</button>
-          </div>
-        </div>
-        <div id="vix-card-body" class="vix-grid">
-          <p class="tip">正在读取美股 VIX 恐慌指数…</p>
-        </div>
-        <p class="tip">自动预警已启用：后台 24×7 监控，<strong>VIX ≥ 28 / 30 / 35</strong> 时同步触发「网页底部弹窗 + Mac 桌面通知 + 微信机器人推送（高优先级）」，每档每交易日去重提醒一次。</p>
-        <p id="vix-hint" class="tip">水位参考：&lt;18 风平浪静 ｜ 18~25 偏紧震荡 ｜ ≥28 恐慌脉冲 ｜ ≥35 极端恐慌（优先等见顶回落确认，严防金融危机肥尾风险）。</p>
       </div>
       <div class="panel"><div class="panel-head"><div><h3>海外市场比较</h3><p>美国：最近已完成交易日的现金指数；日本和韩国：当天市场报价，不同假日或数据延迟会标明。</p></div></div>
         <div id="global-market-grid" class="global-grid"></div>

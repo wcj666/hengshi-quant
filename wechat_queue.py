@@ -8,7 +8,9 @@ stored here.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, time, timedelta
+import fcntl
 import json
 import logging
 import os
@@ -98,20 +100,51 @@ def queue_ready(output) -> bool:
     return (Path(output) / QUEUE_DIRNAME).is_dir()
 
 
-def _already_sent(output, day_str, dedup_key) -> bool:
-    state = _read_json(Path(output) / SENT_LOG_FILE, {'date': day_str, 'keys': []})
-    if not isinstance(state, dict) or state.get('date') != day_str:
-        return False
-    return dedup_key in (state.get('keys') or [])
+@contextmanager
+def _notice_lock(output):
+    Path(output).mkdir(parents=True, exist_ok=True)
+    with (Path(output) / '.wechat-producer.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _sent_days(output):
+    state = _read_json(Path(output) / SENT_LOG_FILE, {})
+    if not isinstance(state, dict):
+        return {}
+    stored_days = state.get('days')
+    days = {day: keys for day, keys in stored_days.items() if isinstance(keys, list)} if isinstance(stored_days, dict) else {}
+    # Import the previous single-day format.
+    if isinstance(state.get('date'), str) and isinstance(state.get('keys'), list):
+        days.setdefault(state['date'], state['keys'])
+    return days
+
+
+def _already_sent(output, day_str, dedup_key):
+    return dedup_key in _sent_days(output).get(day_str, ())
 
 
 def _mark_sent(output, day_str, dedup_key):
-    path = Path(output) / SENT_LOG_FILE
-    state = _read_json(path, {'date': day_str, 'keys': []})
-    keys = list(state.get('keys') or []) if isinstance(state, dict) and state.get('date') == day_str else []
+    # All updates, including publication and receipt, are serialized by _notice_lock.
+    days = _sent_days(output)
+    keys = days.setdefault(day_str, [])
     if dedup_key not in keys:
         keys.append(dedup_key)
-    _write_json(path, {'date': day_str, 'keys': keys[-200:]})
+    recent = sorted(days)[-2:]
+    latest = recent[-1]
+    _write_json(Path(output) / SENT_LOG_FILE, {
+        'date': latest, 'keys': days[latest], 'days': {day: days[day] for day in recent},
+    })
+
+
+def send_desktop_once(output, day, key, sender, title, subtitle, body, *, sound=False):
+    with _notice_lock(output):
+        if _already_sent(output, day, key):
+            return False
+        submitted = sender(title, subtitle, body, sound=sound)
+        if submitted is not False:
+            _mark_sent(output, day, key)
+        return submitted
 
 
 def _record_log(output, category, title, subtitle, now, event_id):
@@ -137,22 +170,23 @@ def enqueue_wechat_notice(output, category, title, subtitle, body, *, dedup_key=
         return False
     clock = (now or datetime.now(CN)).astimezone(CN)
     day_str = clock.date().isoformat()
-    if dedup_key and _already_sent(out, day_str, dedup_key):
-        return False
-    if event_id is None:
-        event_id = (notification_event_id(category, day_str, dedup_key) if dedup_key
-                    else f'{category}:{secrets.token_hex(16)}')
-    published = queue_desktop_notification(out, category, title, subtitle, body,
-                                           event_id=event_id, expires_at=expires_at, now=clock)
-    if not published:
-        return False
-    try:
-        if dedup_key:
-            _mark_sent(out, day_str, dedup_key)
-        _record_log(out, category, title, subtitle, clock, event_id)
-    except OSError:
-        _LOGGER.exception('WeChat event published but producer receipt could not be saved (%s)', category)
-    return True
+    with _notice_lock(out):
+        if dedup_key and _already_sent(out, day_str, dedup_key):
+            return False
+        if event_id is None:
+            event_id = (notification_event_id(category, day_str, dedup_key) if dedup_key
+                        else f'{category}:{secrets.token_hex(16)}')
+        published = queue_desktop_notification(out, category, title, subtitle, body,
+                                               event_id=event_id, expires_at=expires_at, now=clock)
+        if not published:
+            return False
+        try:
+            if dedup_key:
+                _mark_sent(out, day_str, dedup_key)
+            _record_log(out, category, title, subtitle, clock, event_id)
+        except OSError:
+            _LOGGER.exception('WeChat event published but producer receipt could not be saved (%s)', category)
+        return True
 
 
 def format_trade_alert(row):
@@ -222,10 +256,9 @@ def dispatch_trade_alert(output, row, *, now=None):
             session_end = datetime.combine(clock.date(), time(11, 30) if clock.hour < 12 else time(15), CN)
             expires = min(source + timedelta(seconds=90), session_end)
         dedup = f'live-trade:{ident}:{round_number}'
-        if _already_sent(output, clock.date().isoformat(), dedup):
-            return True
-        return enqueue_wechat_notice(output, category, title, subtitle, body, dedup_key=dedup,
-                                     expires_at=expires.isoformat(), now=clock)
+        published = enqueue_wechat_notice(output, category, title, subtitle, body, dedup_key=dedup,
+                                          expires_at=expires.isoformat(), now=clock)
+        return published or _already_sent(output, clock.date().isoformat(), dedup)
     event_round = parse_provider_time(row.get('at')) or clock
     event_id = notification_event_id(category, ident, event_round.astimezone(CN).isoformat(timespec='seconds')) if ident else None
     return enqueue_wechat_notice(output, category, title, subtitle, body, event_id=event_id,
@@ -262,12 +295,8 @@ def _submit_timed_notice(out, category, title, subtitle, body, dedup, expires_at
     published = enqueue_wechat_notice(out, category, title, subtitle, body, dedup_key=dedup,
                                      expires_at=expires_at.isoformat(), now=clock)
     submitted = False
-    if send_desktop and not _already_sent(out, day_str, desktop_key):
-        submitted = send_desktop(title, subtitle, body, sound=sound)
-        if submitted is not False:
-            # The OS may show a notification when its reply times out.
-            # Keep this claim separate from successful WeChat queueing.
-            _mark_sent(out, day_str, desktop_key)
+    if send_desktop:
+        submitted = send_desktop_once(out, day_str, desktop_key, send_desktop, title, subtitle, body, sound=sound)
     return published or submitted is True
 
 
@@ -297,7 +326,9 @@ def dispatch_timed_reminders(output, cfg, state, book, *, now=None, send_desktop
     # 2) 14:40-14:55 closeout decision checklist summary (once per day)
     if time(14, 40) <= clock.time() < time(14, 55):
         dedup = f'closeout_summary|{day_str}'
-        if not _already_sent(out, day_str, dedup):
+        need_wechat = queue_ready(out) and not _already_sent(out, day_str, dedup)
+        need_desktop = bool(send_desktop) and not _already_sent(out, day_str, f'desktop:{dedup}')
+        if need_wechat or need_desktop:
             actions = build_actions(cfg, state, book or {}, now=clock, output=out)
             items = actions.get('closeout_checklist') or []
             if items:
@@ -337,16 +368,13 @@ def check_wechat_channel_health(output, cfg, *, now=None, cal_ok=True, delivery=
             slot = ('pm', '12:55 下午开盘前')
         if slot is not None:
             key = f'wechat_keepalive|{day_str}|{slot[0]}'
-            if not _already_sent(out, day_str, key):
-                ok = send_desktop(
-                    '衡势 · 【微信机器人开盘前续命】',
-                    f'{slot[1]} · 刷新会话凭证',
-                    '请顺手在微信里给机器人发个“1”刷新 context_token，避免盘中止损提醒报 ret=-2 拒收。',
-                    sound=sound,
-                )
-                if ok is not False:
-                    _mark_sent(out, day_str, key)
-                    sent += 1
+            ok = send_desktop_once(
+                out, day_str, key, send_desktop, '衡势 · 【微信机器人开盘前续命】',
+                f'{slot[1]} · 刷新会话凭证',
+                '请顺手在微信里给机器人发个“1”刷新 context_token，避免盘中止损提醒报 ret=-2 拒收。', sound=sound,
+            )
+            if ok is not False:
+                sent += 1
 
     # 2) Live session ret=-2 / consecutive failure desktop alert (15-min cooldown)
     if prefs.get('health_desktop_alert'):
@@ -356,32 +384,33 @@ def check_wechat_channel_health(output, cfg, *, now=None, cal_ok=True, delivery=
             deliv = delivery if delivery is not None else delivery_status(now=clock)
             health = channel_health(deliv)
             if health.get('needs_keepalive'):
-                state_path = out / HEALTH_ALERT_FILE
-                st = _read_json(state_path, {})
-                last_at = None
-                if isinstance(st, dict) and st.get('date') == day_str and st.get('last_alert_at'):
-                    try:
-                        last_at = datetime.fromisoformat(str(st['last_alert_at'])).astimezone(CN)
-                    except ValueError:
-                        last_at = None
-                cooldown_ok = last_at is None or (clock - last_at).total_seconds() >= HEALTH_COOLDOWN_SECONDS
-                if cooldown_ok:
-                    n = health.get('consecutive_failures', 1)
-                    urgent = health.get('failed_urgent_count', 0)
-                    sub = f'连续 {n} 条拒收/过期' + (f'（含 {urgent} 条高危止损）' if urgent else '（ret=-2）')
-                    ok = send_desktop(
-                        '衡势 · 【微信推送失效预警】',
-                        sub,
-                        '个人微信机器人会话已过期（ret=-2），盘中提醒可能无法送达手机！请立刻在微信里给机器人发个“1”恢复。',
-                        sound=True,
-                    )
-                    if ok is not False:
-                        _write_json(state_path, {
-                            'date': day_str,
-                            'last_alert_at': clock.isoformat(timespec='seconds'),
-                            'last_failed_at': health.get('last_failed_at'),
-                        })
-                        sent += 1
+                with _notice_lock(out):
+                    state_path = out / HEALTH_ALERT_FILE
+                    st = _read_json(state_path, {})
+                    last_at = None
+                    if isinstance(st, dict) and st.get('date') == day_str and st.get('last_alert_at'):
+                        try:
+                            last_at = datetime.fromisoformat(str(st['last_alert_at'])).astimezone(CN)
+                        except ValueError:
+                            last_at = None
+                    cooldown_ok = last_at is None or (clock - last_at).total_seconds() >= HEALTH_COOLDOWN_SECONDS
+                    if cooldown_ok:
+                        n = health.get('consecutive_failures', 1)
+                        urgent = health.get('failed_urgent_count', 0)
+                        sub = f'连续 {n} 条拒收/过期' + (f'（含 {urgent} 条高危止损）' if urgent else '（ret=-2）')
+                        ok = send_desktop(
+                            '衡势 · 【微信推送失效预警】',
+                            sub,
+                            '个人微信机器人会话已过期（ret=-2），盘中提醒可能无法送达手机！请立刻在微信里给机器人发个“1”恢复。',
+                            sound=True,
+                        )
+                        if ok is not False:
+                            _write_json(state_path, {
+                                'date': day_str,
+                                'last_alert_at': clock.isoformat(timespec='seconds'),
+                                'last_failed_at': health.get('last_failed_at'),
+                            })
+                            sent += 1
     return sent
 
 

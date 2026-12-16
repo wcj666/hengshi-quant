@@ -5,6 +5,7 @@
     "pages/picks/archive",
     "pages/stock/stock",
     "pages/portfolio/portfolio",
+    "pages/paper/paper",
     "pages/detail/detail",
     "pages/events/events",
     "pages/rules/rules",
@@ -53,6 +54,9 @@
     ]
   },
   "style": "v2",
+  "networkTimeout": {
+    "request": 60000
+  },
   "lazyCodeLoading": "requiredComponents",
   "sitemapLocation": "sitemap.json"
 }

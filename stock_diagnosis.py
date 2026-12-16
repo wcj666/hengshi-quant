@@ -105,8 +105,12 @@ def _tencent_symbol(code: str) -> str:
 
 
 def fetch_stock_fundamentals(code: str, output: Path | None = None, *, asset_type: str = 'stock',
-                             mode: str = 'live', ttl_seconds: int = 21600):
-    """Fetch valuation (PE/PB/Market Cap via Tencent) + financial quality (THS abstract), cached locally."""
+                             mode: str = 'live', ttl_seconds: int = 7 * 86400):
+    """Fetch valuation (PE/PB/Market Cap via Tencent) + financial quality (THS abstract), cached locally.
+
+    Full financial abstracts are cached for 7 days; valuation-only fallback (when THS times out)
+    is cached for 6 hours so repeated lookups stay fast without hammering the upstream endpoint.
+    """
     code = str(code).zfill(6)
     if mode != 'live' or asset_type != 'stock':
         return {'available': False, 'reason': '仅支持实盘模式下的沪深 A 股基本面体检'}
@@ -117,7 +121,8 @@ def fetch_stock_fundamentals(code: str, output: Path | None = None, *, asset_typ
         try:
             cached = json.loads(cache_path.read_text(encoding='utf-8'))
             ts = datetime.fromisoformat(cached.get('fetched_at', '')).astimezone(CST)
-            if cached.get('available') and 0 <= (now - ts).total_seconds() < ttl_seconds:
+            eff_ttl = ttl_seconds if cached.get('has_financials', True) else min(ttl_seconds, 21600)
+            if cached.get('available') and 0 <= (now - ts).total_seconds() < eff_ttl:
                 return cached
         except (OSError, ValueError):
             pass
@@ -183,21 +188,26 @@ def fetch_stock_fundamentals(code: str, output: Path | None = None, *, asset_typ
     except Exception:
         pass
 
-    has_any = any(
+    has_financials = any(
         result[k] is not None
-        for k in ('roe', 'gross_margin', 'profit_yoy', 'revenue_yoy', 'debt_ratio', 'pe_ttm')
+        for k in ('roe', 'gross_margin', 'profit_yoy', 'revenue_yoy', 'debt_ratio')
     )
+    has_any = has_financials or result.get('pe_ttm') is not None
+    result['has_financials'] = has_financials
     result['available'] = has_any
     if not has_any:
         result['reason'] = '暂未获取到最新财务摘要数据'
-    elif cache_path is not None:
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_name(cache_path.name + '.' + secrets.token_hex(4) + '.tmp')
-            tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-            os.replace(tmp, cache_path)
-        except OSError:
-            pass
+    else:
+        if not has_financials:
+            result['reason'] = '财务报表接口暂时不可用，已缓存腾讯实时估值参考'
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_name(cache_path.name + '.' + secrets.token_hex(4) + '.tmp')
+                tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
     return result
 
 
@@ -249,19 +259,21 @@ def build_stock_diagnosis(daily: list[dict], weekly: list[dict], technical: dict
         vol5 = sum(b['volume'] for b in daily[-6:-1]) / 5.0 if len(daily) >= 6 else 0.0
         vr = (last['volume'] / vol5) if vol5 > 0 else 1.0
         m_score = _clamp(15.0 + ret20 * 0.6, 2.0, 22.0)
-        if ret5 > 0 and vr >= 1.05:
+        if ret5 > 18.0:
+            m_score -= 4.0  # penalize vertical chase before rewarding short-term surge
+        elif ret5 > 0 and vr >= 1.05:
             m_score += 6.0
         elif ret5 < -5.0 and vr >= 1.3:
             m_score -= 6.0
-        elif ret5 > 18.0:
-            m_score -= 4.0  # avoid penalizing pullback, penalize vertical chase
         mom_pts = round(_clamp(m_score, 0.0, 30.0), 1)
         short_parts.append({'label': '20日动量与量价', 'score': mom_pts, 'max': 30,
                             'detail': f'5日 {ret5:+.1f}% · 20日 {ret20:+.1f}% · 量比 {vr:.2f}'})
 
     # 3. MACD & RSI (/20)
     macd_status = (tech.get('macd') or {}).get('status', '')
-    rsi14 = _finite((tech.get('rsi') or {}).get('rsi14'))
+    rsi14 = _finite(tech.get('rsi14'))
+    if rsi14 is None:
+        rsi14 = _finite((tech.get('rsi') or {}).get('rsi14'))
     ind_pts = 10.0
     if '多头' in macd_status or '金叉' in macd_status:
         ind_pts += 6.0
@@ -315,7 +327,12 @@ def build_stock_diagnosis(daily: list[dict], weekly: list[dict], technical: dict
     fund_pts = None
     val_pts = None
     med_parts = []
-    if fund.get('available'):
+    has_fin = (
+        fund.get('has_financials')
+        if 'has_financials' in fund
+        else any(_finite(fund.get(k)) is not None for k in ('roe', 'gross_margin', 'profit_yoy', 'revenue_yoy', 'debt_ratio'))
+    )
+    if fund.get('available') and has_fin:
         f_score = 0.0
         roe = _finite(fund.get('roe'))
         gm = _finite(fund.get('gross_margin'))

@@ -1,3 +1,4 @@
+<page-meta root-background-color="#0b0f17" />
 <wxs src="../../utils/fmt.wxs" module="f" />
 <view class="container">
   <view wx:if="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
@@ -8,14 +9,18 @@
   </block>
 
   <block wx:if="{{d}}">
+    <view wx:if="{{error}}" class="notice warn" bindtap="retry">{{error}}（点击重试）</view>
     <!-- 月份总览 -->
     <view class="card">
       <view class="between">
         <view class="month-btn" hover-class="btn-hover" bindtap="prevMonth">‹ 上月</view>
-        <view class="bold month-title">📅 {{d.month}} 核心事件</view>
+        <view class="bold month-title" bindtap="goCurrentMonth">📅 {{d.month}} {{loading ? '加载中…' : '核心事件'}}</view>
         <view class="month-btn" hover-class="btn-hover" bindtap="nextMonth">下月 ›</view>
       </view>
-      <view class="sub small mt12">自动追踪事件后首个 A 股交易日上证指数涨跌（红涨绿跌）</view>
+      <view class="between mt12">
+        <text class="sub small">自动追踪事件后首个 A 股交易日上证指数涨跌</text>
+        <text class="link small ml10" bindtap="goCurrentMonth">回本月</text>
+      </view>
       <view class="grid3 mt16">
         <view class="cell">
           <view class="k">本月共</view>

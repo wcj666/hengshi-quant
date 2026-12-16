@@ -9,6 +9,15 @@
 }
 .q-gold { border-left-color: var(--gold); background: linear-gradient(90deg, rgba(245, 184, 61, 0.08), var(--card) 55%); }
 .q-blue { border-left-color: #38bdf8; background: linear-gradient(90deg, rgba(56, 189, 248, 0.08), var(--card) 55%); }
+.q-green { border-left-color: #22c55e; background: linear-gradient(90deg, rgba(34, 197, 94, 0.09), var(--card) 55%); }
+.mb16 { margin-bottom: 16rpx; }
+.mt6 { margin-top: 6rpx; }
+.pos-card.near { border-left-color: var(--gold); }
+.stop-meter .bar { height: 10rpx; border-radius: 999rpx; background: #1e2738; overflow: hidden; }
+.stop-meter .fill { height: 100%; border-radius: 999rpx; }
+.stop-meter .fill.ok { background: linear-gradient(90deg, #22c55e, #38bdf8); }
+.stop-meter .fill.warn { background: #f5b83d; }
+.stop-meter .fill.danger { background: #f2495c; width: 100% !important; }
 .q-title { font-size: 28rpx; font-weight: 700; color: var(--text); }
 .q-sub { font-size: 22rpx; color: var(--sub); margin-top: 8rpx; }
 .q-badge {

@@ -414,7 +414,7 @@ def fetch_vix(now=None):
     }
 
 
-def get_vix_cached(output, *, force=False, now=None, ttl_seconds=90, fetch_fn=None):
+def get_vix_cached(output, *, force=False, now=None, ttl_seconds=150, fetch_fn=None):
     """Read cached VIX snapshot or refresh cleanly with cooldown protection."""
     global _VIX_LAST_MANUAL
     clock = (now or dt.datetime.now(CST)).astimezone(CST)
@@ -434,6 +434,18 @@ def get_vix_cached(output, *, force=False, now=None, ttl_seconds=90, fetch_fn=No
             return saved
 
     with _VIX_LOCK:
+        if not force:
+            try:
+                latest_saved = json.loads(cache_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                latest_saved = None
+            if isinstance(latest_saved, dict) and latest_saved.get('usable'):
+                try:
+                    age = (clock - dt.datetime.fromisoformat(str(latest_saved['fetched_at'])).astimezone(CST)).total_seconds()
+                except (KeyError, ValueError):
+                    age = 1e9
+                if 0 <= age <= ttl_seconds:
+                    return latest_saved
         mono = monotonic()
         if force and isinstance(saved, dict) and saved.get('usable') and (mono - _VIX_LAST_MANUAL) < 15:
             return saved
@@ -543,7 +555,7 @@ def load_active_vix_alert(output, *, now=None):
 
 def dispatch_vix_alert(output, vix, *, cfg=None, now=None, send_desktop=None):
     """Trigger bottom popup record + Mac desktop notification + WeChat queue when VIX >= 28."""
-    from wechat_queue import _already_sent, _mark_sent, enqueue_wechat_notice
+    from wechat_queue import enqueue_wechat_notice, send_desktop_once
 
     out = Path(output)
     clock = (now or dt.datetime.now(CST)).astimezone(CST)
@@ -582,12 +594,10 @@ def dispatch_vix_alert(output, vix, *, cfg=None, now=None, send_desktop=None):
     # 3) Mac desktop notification (separate dedup key so WeChat & desktop don't block each other)
     desktop_sent = False
     desktop_key = f'desktop:{dedup_key}'
-    if send_desktop is not None and not _already_sent(out, day_str, desktop_key):
+    if send_desktop is not None:
         sound = ((cfg or {}).get('execution_preferences') or {}).get('native_sound') is True
-        submitted = send_desktop(alert['title'], alert['subtitle'], alert['body'], sound=sound)
-        if submitted is not False:
-            _mark_sent(out, day_str, desktop_key)
-            desktop_sent = submitted is True
+        desktop_sent = send_desktop_once(out, day_str, desktop_key, send_desktop,
+                                         alert['title'], alert['subtitle'], alert['body'], sound=sound) is True
 
     return {**alert, 'wechat_enqueued': wx_sent, 'desktop_submitted': desktop_sent}
 

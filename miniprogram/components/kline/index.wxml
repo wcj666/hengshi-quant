@@ -1,9 +1,13 @@
 <view class="kl">
   <view class="kl-head">
     <text class="kl-title">{{title}}</text>
-    <view class="kl-ma">
-      <text wx:for="{{maItems}}" wx:key="k" style="color: {{item.color}}">{{item.k}} {{item.v}}</text>
+    <view wx:if="{{zoomable && bars.length > 30}}" class="kl-zoom">
+      <text wx:for="{{spans}}" wx:key="*this" class="kl-zbtn {{span === item ? 'on' : ''}}"
+        data-s="{{item}}" bindtap="switchSpan">{{item}}根</text>
     </view>
+  </view>
+  <view class="kl-ma-row">
+    <text wx:for="{{maItems}}" wx:key="k" style="color: {{item.color}}">{{item.k}} {{item.v}}</text>
   </view>
   <view class="kl-info">
     <block wx:if="{{info}}">

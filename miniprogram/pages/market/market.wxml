@@ -50,6 +50,12 @@
         <text class="tag {{tier.cls === 'up' ? 'red' : tier.cls === 'down' ? 'green' : 'gold'}}">{{tier.label}}</text>
         <text>{{d.sentiment.headline}}</text>
       </view>
+      <view wx:if="{{d.market_gate && d.market_gate.label}}" class="gate-box gate-{{d.market_gate.tone || 'muted'}} mt12">
+        <view class="row">
+          <text class="tag {{d.market_gate.tone === 'good' ? 'green' : (d.market_gate.tone === 'watch' ? 'gold' : 'red')}}" style="margin-top:0">闸门 · {{d.market_gate.label}}</text>
+        </view>
+        <view wx:if="{{d.market_gate.reason}}" class="small sub mt6">{{d.market_gate.reason}}</view>
+      </view>
       <view class="grid2 mt16">
         <view class="cell">
           <view class="k">建议仓位上限</view>
@@ -63,12 +69,12 @@
         </view>
         <view class="cell">
           <view class="k">涨 / 跌家数</view>
-          <view class="v num"><text class="up">{{d.stats.advancing || '--'}}</text> : <text class="down">{{d.stats.declining || '--'}}</text></view>
+          <view class="v num"><text class="up">{{f.has(d.stats.advancing) ? d.stats.advancing : '--'}}</text> : <text class="down">{{f.has(d.stats.declining) ? d.stats.declining : '--'}}</text></view>
           <view class="d">上涨占比 {{f.n(d.stats.up_pct, 1)}}%</view>
         </view>
         <view class="cell">
           <view class="k">涨停 / 跌停</view>
-          <view class="v num"><text class="up">{{d.stats.limit_up || 0}}</text> / <text class="down">{{d.stats.limit_down || 0}}</text></view>
+          <view class="v num"><text class="up">{{f.has(d.stats.limit_up) ? d.stats.limit_up : '--'}}</text> / <text class="down">{{f.has(d.stats.limit_down) ? d.stats.limit_down : '--'}}</text></view>
           <view class="d">昨涨停今均 {{f.p(d.stats.prev_zt_avg_pct)}}</view>
         </view>
       </view>
@@ -78,6 +84,43 @@
         <view class="dist-flat" style="width: {{flatW}}%"></view>
         <view class="dist-down"></view>
       </view>
+      <view wx:if="{{d.breadth && d.breadth.valid}}" class="between small mt12">
+        <text class="sub">市场宽度：{{d.breadth.label || '--'}}</text>
+        <text class="num sub">强涨 {{d.breadth.strong_up_count || 0}} / 强跌 {{d.breadth.strong_down_count || 0}}</text>
+      </view>
+    </view>
+
+    <!-- 美股 VIX 恐慌指数 -->
+    <view wx:if="{{d.vix && d.vix.valid}}" class="card vix-card vix-{{d.vix.regime_level || 'elevated'}}">
+      <view class="between">
+        <view class="flex1">
+          <view class="row">
+            <text class="card-title-t">美股 VIX 恐慌指数</text>
+            <text wx:if="{{d.vix.regime_label}}" class="tag {{d.vix.price >= 28 ? 'red' : (d.vix.price >= 18 ? 'gold' : 'green')}} ml10" style="margin-top:0">{{d.vix.regime_label}}</text>
+          </view>
+          <view class="sub small mt4">{{d.vix.source || 'CBOE ^VIX'}} · 更新 {{f.time(d.vix.fetched_at)}}</view>
+        </view>
+        <view class="vix-right">
+          <view class="num big vix-price {{d.vix.price >= 28 ? 'up' : (d.vix.price >= 18 ? 'gold' : 'down')}}">{{f.n(d.vix.price, 2)}}</view>
+          <view class="num small {{f.c(d.vix.pct)}}">{{f.s(d.vix.change)}} ({{f.p(d.vix.pct)}})</view>
+        </view>
+      </view>
+      <view class="grid2 mt16">
+        <view class="cell">
+          <view class="k">前收 / 日内高低</view>
+          <view class="v num sm-v">{{f.n(d.vix.prev_close, 2)}}</view>
+          <view class="d num">{{f.n(d.vix.day_high, 2)}} / {{f.n(d.vix.day_low, 2)}}</view>
+        </view>
+        <view class="cell">
+          <view class="k">近1月最高 / 最低</view>
+          <view class="v num sm-v">{{f.n(d.vix.high_30d, 2)}}</view>
+          <view class="d num">低 {{f.n(d.vix.low_30d, 2)}} · ≥28 共 {{d.vix.days_over_28 || 0}} 天</view>
+        </view>
+      </view>
+      <view wx:if="{{d.vix.days_over_28 != null}}" class="small muted mt12 num">
+        近1月脉冲：≥28 {{d.vix.days_over_28}}次 · ≥30 {{d.vix.days_over_30 || 0}}次 · ≥35 {{d.vix.days_over_35 || 0}}次（≥28/30/35 自动预警）
+      </view>
+      <view wx:if="{{d.vix.regime_hint}}" class="small sub mt8">{{d.vix.regime_hint}}</view>
     </view>
 
     <!-- 情绪分项 -->
@@ -120,6 +163,12 @@
         <text class="bold">📅 本月核心事件</text>
         <text class="link">全部 {{d.events.total_count || 0}} 项 ›</text>
       </view>
+      <view wx:if="{{d.events.near_high_risk && d.events.near_high_risk.length}}" class="notice warn mt12">
+        <view class="bold small">⚠ 临近高风险事件（注意控仓防跳空）</view>
+        <view wx:for="{{d.events.near_high_risk}}" wx:key="index" class="small mt4">
+          {{item.countdown}} · {{item.date}} {{item.time}} {{item.title}}
+        </view>
+      </view>
       <view wx:if="{{d.events.next}}" class="mt16">
         <view class="row">
           <text class="tag {{d.events.next.risk === 'high' ? 'red' : 'gold'}}">{{d.events.next.countdown}}</text>
@@ -131,19 +180,31 @@
       <view class="small muted mt8">高风险 {{d.events.high_risk_count || 0}} 项 · 待发生 {{d.events.upcoming_count || 0}} 项</view>
     </view>
 
-    <!-- 板块资金 -->
-    <view class="card" wx:if="{{d.sectors.valid}}">
-      <view class="card-title"><text class="t">同花顺板块资金</text><text class="s">{{f.time(d.sectors.asof)}}</text></view>
+    <!-- 板块资金与5日主线RS -->
+    <view class="card" wx:if="{{d.sectors.valid || (d.sectors.rs_rank && d.sectors.rs_rank.length)}}">
+      <view class="card-title"><text class="t">板块资金与主线强度</text><text class="s">{{f.time(d.sectors.asof)}}</text></view>
       <view class="seg">
         <view wx:for="{{flowTabs}}" wx:key="key" class="it {{flowTab === index ? 'on' : ''}}" data-i="{{index}}" bindtap="switchFlow">{{item.label}}</view>
       </view>
-      <view class="item between" wx:for="{{flowRows}}" wx:key="name">
-        <view class="flex1">
-          <view>{{item.name}} <text class="num small {{f.c(item.change_pct)}}">{{f.p(item.change_pct)}}</text></view>
-          <view class="small muted">领涨 {{item.leader_name || '--'}} {{f.p(item.leader_pct)}} <text wx:if="{{item.divergence_label}}" class="gold">· {{item.divergence_label}}</text></view>
+      <block wx:if="{{flowTab === 5}}">
+        <view class="item between" wx:for="{{flowRows}}" wx:key="index">
+          <view class="flex1">
+            <view>{{item.name}} <text class="num small {{f.c(item.pct)}}">{{f.p(item.pct)}}</text></view>
+            <view class="small muted">领涨 {{item.leader_name || '--'}} {{f.p(item.leader_pct)}} · 上涨占比 {{f.n(item.up_pct, 0)}}%</view>
+          </view>
+          <text class="num bold {{f.c(item.rs5)}}">5日RS {{f.p(item.rs5, 1)}}</text>
         </view>
-        <text class="num bold {{f.c(item.net_yi)}}">{{f.s(item.net_yi)}}亿</text>
-      </view>
+        <view wx:if="{{!flowRows.length}}" class="small muted mt12">运行一次盘后扫描后展示 5 日主线 RS 强度榜。</view>
+      </block>
+      <block wx:else>
+        <view class="item between" wx:for="{{flowRows}}" wx:key="index">
+          <view class="flex1">
+            <view>{{item.name}} <text class="num small {{f.c(item.change_pct)}}">{{f.p(item.change_pct)}}</text></view>
+            <view class="small muted">领涨 {{item.leader_name || '--'}} {{f.p(item.leader_pct)}} <text wx:if="{{item.divergence_label}}" class="{{item.divergence === 'up_outflow' ? 'down' : 'up'}}">· {{item.divergence_label}}</text></view>
+          </view>
+          <text class="num bold {{f.c(item.net_yi)}}">{{f.s(item.net_yi)}}亿</text>
+        </view>
+      </block>
     </view>
 
     <view class="footer-note">{{d.note}}</view>

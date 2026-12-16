@@ -2,12 +2,13 @@
 from __future__ import annotations
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import secrets
@@ -22,6 +23,7 @@ from strategy_v1 import enabled, strategy_prefs
 
 CST=ZoneInfo('Asia/Shanghai')
 DEFAULTS = V1_DEFAULTS
+_LOGGER = logging.getLogger(__name__)
 _EVIDENCE_LOCK=threading.Lock()
 _EVIDENCE_ATTEMPTS={}
 _PREPARE_POOL=ThreadPoolExecutor(max_workers=1,thread_name_prefix='v1-prepare')
@@ -206,6 +208,8 @@ def validate_v2_settings(body):
                  'progressive_exposure', 'dynamic_fee_reserve', 'adaptive_stop_cap',
                  'require_positive_rs', 'rank_by_strength'):
         v1_patch[flag] = body.get(flag) is True
+    if v1_patch['cppi_drawdown'] and v1_patch['drawdown_scaling']:
+        raise ValueError('CPPI平滑控回撤与阶梯回撤降速互斥，请仅开启其中一项（推荐开启CPPI并配合渐进式敞口）')
     t_patch = {
         'adaptive_atr': body.get('t_adaptive_atr') is True,
         'strong_trend_guard': body.get('t_strong_trend_guard') is True,
@@ -326,25 +330,71 @@ def _account_view(output,cfg,account,now):
     if raw_v1.get('correlation_guard') is True:
         account['entry_correlations'] = entry_correlations(output, cfg, now)
     if raw_v1.get('regime_sizing') is True or raw_v1.get('vol_target_pct'):
+        from market_breadth import breadth_for_regime
+        from portfolio_risk_overlay import market_regime, volatility_target_scale
+        from strategy_setup import completed_history
+
+        expected = latest_completed_day(output, now)
+        asof = None
         try:
-            bench=history_frame(evidence(output,'benchmark'))
-            if bench is not None and len(bench)>=21:
-                from market_breadth import breadth_for_regime
-                from portfolio_risk_overlay import market_regime, volatility_target_scale
-                bench_asof=str(bench['date'].iloc[-1].date()) if hasattr(bench['date'].iloc[-1],'date') else str(bench['date'].iloc[-1])[:10]
-                breadth_val,breadth_meta=breadth_for_regime(output,bench_asof)
-                if breadth_meta:
-                    account['market_breadth']=breadth_meta
-                if raw_v1.get('regime_sizing') is True and len(bench)>=60:
-                    account['market_regime']=market_regime(
-                        bench, breadth_pct=breadth_val, base_exposure_pct=settings(cfg)['max_exposure_pct'],
-                    )
-                if raw_v1.get('vol_target_pct'):
-                    account['vol_target']=volatility_target_scale(
-                        bench, target_annual_vol=float(raw_v1['vol_target_pct'])
-                    )
-        except Exception:
-            pass
+            bench, error = completed_history(evidence(output, 'benchmark').get('history'), now)
+            if error or bench.empty:
+                raise ValueError(error or '沪深300完整日线缺失')
+            asof = bench.date.iloc[-1].isoformat()
+            if not expected or asof != expected:
+                raise ValueError(f'沪深300最近完整日线 {asof}，应至 {expected or "待核验交易日"}')
+            if raw_v1.get('regime_sizing') is True:
+                breadth, meta = breadth_for_regime(output, asof)
+                regime = market_regime(bench, breadth_pct=breadth, base_exposure_pct=settings(cfg)['max_exposure_pct'])
+                if regime['regime'] == 'unknown':
+                    raise ValueError(regime['label'])
+                account['market_regime'] = regime
+                if meta:
+                    account['market_breadth'] = meta
+            if raw_v1.get('vol_target_pct'):
+                account['vol_target'] = volatility_target_scale(bench, target_annual_vol=float(raw_v1['vol_target_pct']))
+            account['benchmark_stale'] = False
+            account.pop('benchmark_error', None)
+        except Exception as exc:
+            label = f'大盘待核验（{exc}）'
+            account.update(benchmark_stale=True, benchmark_error=str(exc))
+            if raw_v1.get('regime_sizing') is True:
+                account['market_regime'] = dict(regime='stale', label=label, risk_multiplier=0.0,
+                                                exposure_cap_pct=0.0, stale=True, asof=asof, expected_asof=expected)
+            if raw_v1.get('vol_target_pct'):
+                account['vol_target'] = dict(enabled=True, stale=True, vol_multiplier=None, realized_annual_vol_pct=None,
+                                             reason=label, asof=asof, expected_asof=expected)
+        account.update(benchmark_asof=asof, benchmark_expected_asof=expected)
+        account.pop('market_pulse_blocker', None)
+        account.pop('market_pulse_info', None)
+        account.pop('tiered_market_gate', None)
+        if (raw_v1.get('regime_sizing') is True and today_str in calendar_dates(output, now)
+                and (time(9, 30) <= now.time() < time(11, 30) or time(13) <= now.time() < time(15))):
+            from market_pulse import PULSE_FILE, resolve_tiered_market_gate, verified_pulse_score
+            pulse_doc = read(Path(output) / PULSE_FILE)
+            pulse_score = verified_pulse_score(pulse_doc, now)
+            if pulse_score is None:
+                account['market_pulse_blocker'] = '大盘情绪缺失或过期，暂停新增'
+            else:
+                pulse_tier = str(pulse_doc.get('tier') or '') if isinstance(pulse_doc, dict) else ''
+                account['market_pulse_info'] = {'score': pulse_score, 'tier': pulse_tier}
+                if pulse_score < 30.0 or pulse_tier == 'freeze':
+                    account['market_pulse_blocker'] = f'大盘情绪冰点（{pulse_score:.0f}分），强制暂停新增'
+                # Re-evaluate bear_defensive under 3-tier gradient gate (allows <=35% oscillation trial when safe).
+                cur_reg = account.get('market_regime') or {}
+                v1_g = 'pass' if cur_reg.get('regime') in ('strong_bull', 'weak_rebound') else ('blocked' if cur_reg.get('regime') == 'bear_defensive' else None)
+                tg = resolve_tiered_market_gate(pulse_doc, v1_gate=v1_g)
+                account['tiered_market_gate'] = tg
+                if cur_reg.get('regime') == 'bear_defensive' and tg.get('tier') == 'cautious':
+                    cap = min(float(settings(cfg)['max_exposure_pct']), 35.0)
+                    account['market_regime'] = {
+                        **cur_reg,
+                        'regime': 'oscillation_trial',
+                        'label': f'震荡轻仓低吸（总仓 ≤{cap:g}% · 单笔风险 0.5×）',
+                        'risk_multiplier': 0.5,
+                        'exposure_cap_pct': round(cap, 2),
+                        'tiered_gate': tg,
+                    }
     pauses=[x for x in reviews if x.get('pause_trigger')]
     if pauses:
         last=pauses[-1]; ds=calendar_dates(output)
@@ -572,9 +622,18 @@ def refresh_evidence(output,cfg,code=None):
         try:
             store_evidence('benchmark',benchmark_history(begin,clock.strftime('%Y%m%d')))
         except Exception as exc:failed('benchmark','沪深300日线',exc)
-    items={str(p['code']):p for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0 and (cfg.get('strategy_v1',{}).get('exit_mode')=='price_first' or cfg.get('trade_plans',{}).get(str(p['code']),{}).get('buy_date'))}
+    raw_v1=cfg.get('strategy_v1',{}) if isinstance(cfg.get('strategy_v1'),dict) else {}
+    corr_guard=raw_v1.get('correlation_guard') is True
+    items={str(p['code']).zfill(6):p for p in cfg.get('positions',[]) if int(p.get('quantity',0))>0 and (corr_guard or raw_v1.get('exit_mode')=='price_first' or cfg.get('trade_plans',{}).get(str(p['code']),{}).get('buy_date'))}
+    watch_index={str(p['code']).zfill(6):p for p in cfg.get('positions',[])+cfg.get('watchlist',[])}
+    for plan_code,plan in (cfg.get('trade_plans') or {}).items():
+        if (isinstance(plan,dict) and plan.get('setup_verified') is True
+                and not plan.get('legacy_exit_only') and plan.get('valid_on')==today):
+            norm=str(plan_code).zfill(6)
+            items.setdefault(norm,watch_index.get(norm,{'code':norm,'type':'stock'}))
     if code:
-        items[code]=next((p for p in cfg.get('positions',[])+cfg.get('watchlist',[]) if str(p['code'])==code),{'code':code,'type':'stock'})
+        norm_code=str(code).zfill(6)
+        items[norm_code]=watch_index.get(norm_code,{'code':norm_code,'type':'stock'})
     for c,p in items.items():
         if ready(c):continue
         try:store_evidence(c,history_by_asset(c,p.get('type','stock'),begin))

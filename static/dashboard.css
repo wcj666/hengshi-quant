@@ -77,7 +77,7 @@
 .daily-card .daily-close-label,.daily-card .daily-stats{font-size:12px;color:#687c8f}
 .daily-card .daily-reason{font-size:13px;color:#475f74;line-height:1.55}
 .daily-card .daily-actions{display:flex;flex-wrap:wrap;gap:7px;margin-top:12px}
-.recommend-tabs{display:flex;gap:20px;border-bottom:1px solid var(--line,#dce5eb);margin-bottom:16px}
+.recommend-tabs{display:flex;flex-wrap:wrap;gap:6px 14px;border-bottom:1px solid var(--line,#dce5eb);margin-bottom:16px}
 .recommend-tabs button{appearance:none;border:0;border-bottom:3px solid transparent;background:transparent;padding:11px 15px 10px;color:#526779;font:inherit;font-weight:700;cursor:pointer}
 .recommend-tabs button:hover{color:#135f58;background:#f0f7f5}
 .recommend-tabs button[aria-selected="true"]{color:#135f58;border-bottom-color:#168a7a}
@@ -105,9 +105,14 @@
 .recommend-criteria ul{margin:7px 0 0;padding-left:1.4em}
 .recommend-context .recommend-action{font-weight:700;border-left:3px solid #429082;padding-left:10px}
 .recommend-context .recommend-source{margin:11px 0 0}
-.recommend-candidate-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:20px 0 10px}
+.recommend-candidate-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 12px;margin:20px 0 10px}
 .recommend-candidate-head h3,.recommend-empty{margin:0}
 .recommend-candidate-head span,.recommend-empty{color:#5d7386;font-size:13px}
+.recommend-filters{display:flex;flex-wrap:wrap;gap:6px;margin-right:auto}
+.filter-chip{appearance:none;border:1px solid #cddae2;background:#f7fafb;color:#3d5364;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:600;cursor:pointer}
+.filter-chip:hover{border-color:#168a7a;color:#135f58}
+.filter-chip.on{background:#168a7a;border-color:#168a7a;color:#fff}
+.recommend-tabs .tab-badge{display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:11px;background:#e6f0ee;color:#135f58;font-weight:700}
 .recommend-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr))}
 .recommend-card{display:flex;flex-direction:column}
 .recommend-card .daily-actions{margin-top:auto;padding-top:13px}
@@ -117,7 +122,7 @@
 .recommend-stock-metrics dd{font-size:12px;font-weight:750;color:#334f64}
 .recommend-management{margin-top:16px}
 .recommend-management form{margin-top:12px}
-@media(max-width:550px){.recommend-tabs{gap:4px}.recommend-tabs button{flex:1;padding-inline:6px}}
+@media(max-width:550px){.recommend-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.recommend-tabs button{padding-inline:6px}}
 .chan-study{margin-top:22px;padding:16px 0 0;border-top:1px solid #e3eaf0;scroll-margin-top:16px}
 .chan-chart{overflow:auto;margin:12px 0}.chan-chart svg{max-width:100%;background:#f8fafc;border:1px solid #e5ecf0;border-radius:10px}
 .chan-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
@@ -587,20 +592,13 @@ footer{padding-top:18px}
   #overview .hero-metrics .mini-kpi { padding: 12px; }
 }
 
-/* 盘中专注视图：保留账户温度计、安全距离表与行动卡片，隐藏次级研究模块 */
+/* 盘中专注视图：仅精简首页次级研究模块，不隐藏主导航对应的顶级板块（防止切栏白屏） */
 body.focus-mode #limit-up-playbook,
 body.focus-mode #market-maxims,
 body.focus-mode #market-activity,
+body.focus-mode #event-calendar-panel,
 body.focus-mode #strategy-panel,
 body.focus-mode #reduction-preview,
-body.focus-mode #risk,
-body.focus-mode #intraday,
-body.focus-mode #scanner,
-body.focus-mode #daily-observe,
-body.focus-mode #sectors,
-body.focus-mode #watch,
-body.focus-mode #settings,
-body.focus-mode #premarket,
 body.focus-mode #curve-panel {
   display: none !important;
 }
@@ -1202,3 +1200,23 @@ body.focus-mode #focus-mode-toggle {
 @media (max-width: 560px) {
   .cal-stats { grid-template-columns: 1fr; }
 }
+
+/* Three-tier gradient market gate banner */
+.gate-banner {
+  display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-radius: 10px; margin: 10px 0 14px;
+  border: 1px solid #d8e3ec; border-left: 4px solid #6c8094;
+  background: #f4f8fb; color: #364b60; font-size: 12.5px; line-height: 1.55;
+}
+.gate-banner[data-tone="good"] { background: #ecf8f3; border-color: #bfe7d8; border-left-color: #138a78; color: #195b4e; }
+.gate-banner[data-tone="watch"] { background: #fff8eb; border-color: #f0d7a8; border-left-color: #c8861d; color: #7a5216; }
+.gate-banner[data-tone="risk"] { background: #fff1f2; border-color: #f3c4c9; border-left-color: #c43d4b; color: #8c2632; }
+.gate-banner .gate-tag {
+  display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; white-space: nowrap;
+  background: rgba(20, 36, 55, 0.08); color: inherit;
+}
+.gate-banner[data-tone="good"] .gate-tag { background: #d4f1e6; color: #0f6b5c; }
+.gate-banner[data-tone="watch"] .gate-tag { background: #fbe6be; color: #80520d; }
+.gate-banner[data-tone="risk"] .gate-tag { background: #ffd8dc; color: #9c2230; }
+.gate-banner .gate-reason { flex: 1; min-width: 200px; }

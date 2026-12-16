@@ -124,7 +124,8 @@ def notification_policy(signal):
     if signal.get('portfolio_quote_limited'):
         return {'native': True, 'repeatable': False}
     if signal.get('sell_execution_blocker'):
-        return {'native': True, 'repeatable': False}
+        is_fixed_stop = signal.get('trigger') == 'stop' and signal.get('held') is True
+        return {'native': True, 'repeatable': bool(is_fixed_stop)}
     if signal.get('followup') is True and signal.get('shares') is None:
         return {'native': True, 'repeatable': False}
     strong = signal.get('priority') == 'high' or bool(side)

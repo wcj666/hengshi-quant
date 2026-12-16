@@ -8,6 +8,8 @@ Page({
     needSetup: false,
     d: null,
     brokerStamp: '',
+    brokerStaleDays: 0,
+    urgentPositions: [],
     expanded: true,
     trading: false,
     maximHits: 0
@@ -38,7 +40,9 @@ Page({
     const current = { refresh, pending: true }
     this._portfolioLoad = current
     if (!silent) this.setData({ loading: !this.data.d, error: null })
-    if (api.hasToken()) {
+    const now = Date.now()
+    if (api.hasToken() && (refresh || !this._lastMaximAt || now - this._lastMaximAt > 60000)) {
+      this._lastMaximAt = now
       api.get('maxims').then((m) => {
         if (this._portfolioLoad === current) {
           this.setData({ maximHits: (m && m.matches && m.matches.length) || 0 })
@@ -50,13 +54,28 @@ Page({
       .then((d) => {
         if (this._portfolioLoad !== current) return
         const app = getApp()
-        if (app && app.globalData) app.globalData.portfolio = d
+        if (app && app.globalData) {
+          app.globalData.portfolio = d
+          app.globalData.portfolioAt = Date.now()
+        }
+        const positions = (d.positions || []).map((p) => {
+          const dist = p.stop_distance_pct
+          let safePct = 0
+          if (dist != null) {
+            safePct = Math.max(0, Math.min(100, Math.round((dist / 10) * 100)))
+          }
+          return { ...p, safeBarPct: safePct }
+        })
+        const urgentPositions = positions.filter((p) => p.stop_breached || p.near_stop)
+        const enriched = { ...d, positions }
         this.setData({
-          d,
+          d: enriched,
           brokerStamp: (d.account?.broker_asof || '').slice(0, 16).replace('T', ' '),
+          brokerStaleDays: (d.account && d.account.broker_stale_days) || 0,
+          urgentPositions,
           loading: false,
           needSetup: false,
-          error: null,
+          error: d._fromCache ? '网络波动，当前展示本地缓存快照' : null,
           trading: time.isTradingTime()
         })
       })
@@ -89,7 +108,7 @@ Page({
 
   openDetail(e) {
     const { code, name, view } = e.currentTarget.dataset
-    if (!code) return
+    if (!code || !/^\d{6}$/.test(String(code))) return
     wx.navigateTo({
       url:
         '/pages/detail/detail?code=' +
@@ -106,6 +125,10 @@ Page({
 
   goMaxims() {
     wx.navigateTo({ url: '/pages/maxims/maxims' })
+  },
+
+  goPaper() {
+    wx.navigateTo({ url: '/pages/paper/paper' })
   },
 
   goSettings() {

@@ -19,3 +19,18 @@
 .idx-price { font-size: 40rpx; font-weight: 700; margin-top: 12rpx; }
 .idx-meta { margin-top: 14rpx; border-top: 1rpx solid var(--line); padding-top: 10rpx; line-height: 1.8; }
 .setup { text-align: center; padding: 50rpx 30rpx; }
+.ml10 { margin-left: 10rpx; }
+.mt4 { margin-top: 4rpx; }
+.mt12 { margin-top: 12rpx; }
+.vix-card { border-left: 6rpx solid #4c8dff; }
+.vix-card.vix-calm { border-left-color: #1fbf75; }
+.vix-card.vix-elevated { border-left-color: #f5b83d; }
+.vix-card.vix-fear, .vix-card.vix-panic, .vix-card.vix-extreme { border-left-color: #f2495c; }
+.vix-right { text-align: right; flex-shrink: 0; margin-left: 14rpx; }
+.vix-price { font-size: 46rpx; line-height: 1.1; }
+.sm-v { font-size: 30rpx; }
+.mt6 { margin-top: 6rpx; }
+.gate-box { background: var(--card-2); border-left: 6rpx solid #6c7a93; border-radius: 14rpx; padding: 14rpx 18rpx; }
+.gate-box.gate-good { border-left-color: #1fbf75; }
+.gate-box.gate-watch { border-left-color: #f5b83d; }
+.gate-box.gate-risk { border-left-color: #f2495c; }

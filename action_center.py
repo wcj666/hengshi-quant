@@ -305,11 +305,19 @@ def _closeout_checklist(now, cards, ledger_signals):
                     'detail': f'现价 {px:.3f} vs {t_lbl} {t_lv:.3f}（安全垫 {dist:+.2f}%）；14:45后若跌破建议收割残仓。',
                 })
             stop_row = next((r for r in (card.get('thresholds') or []) if r.get('label') == '固定止损'), None)
-            if stop_row and stop_row.get('distance_pct') is not None and 0 < stop_row['distance_pct'] <= 1.5:
-                items.append({
-                    'code': card['code'], 'name': card['name'], 'kind': '尾盘临近止损观察',
-                    'detail': f"现价距固定止损 {stop_row['price']:.3f} 仅剩 {stop_row['distance_pct']:.2f}%，收盘前评估是否控制隔夜跳空风险。",
-                })
+            if stop_row and stop_row.get('distance_pct') is not None:
+                if stop_row['distance_pct'] <= 0:
+                    seal_note = (f"（跌停卖一封单约 {card['limit_down_seal_yi']:.2f} 亿元）"
+                                 if card.get('limit_down_seal_yi') else '')
+                    items.append({
+                        'code': card['code'], 'name': card['name'], 'kind': '已破固定止损待处理',
+                        'detail': f"已跌破固定止损 {stop_row['price']:.3f}（偏离 {stop_row['distance_pct']:+.2f}%）{seal_note}，请立刻在券商核对可卖/跌停排队退出。",
+                    })
+                elif stop_row['distance_pct'] <= 1.5:
+                    items.append({
+                        'code': card['code'], 'name': card['name'], 'kind': '尾盘临近止损观察',
+                        'detail': f"现价距固定止损 {stop_row['price']:.3f} 仅剩 {stop_row['distance_pct']:.2f}%，收盘前评估是否控制隔夜跳空风险。",
+                    })
     return items
 
 
@@ -540,8 +548,13 @@ def build_actions(cfg, state, book, *, now=None, output=None):
                     card['quantity'], blocker = (None, inventory_blocker) if inventory_blocker else actionable_sell_quantity(shares, p, available, q)
                     if blocker:
                         card['blockers'] = list(dict.fromkeys([*card['blockers'], blocker]))
+            if q.get('at_limit_down') and positive(q.get('ask1_shares')) and positive(price):
+                card['limit_down_seal_yi'] = round(float(q['ask1_shares']) * float(price) / 1e8, 2)
             if not observation_only and not buy and card['quantity'] is None:
                 card.update(state='wait', side=None)
+                if trigger == 'stop':
+                    card['urgent_stop_blocked'] = True
+                    card['label'] = '已破止损 · 跌停受阻待排单' if q.get('at_limit_down') else '已破止损 · 卖出条件待核验'
             if category == 't' and t_expiry:
                 card['expires_at'] = min(t_expiry, t_cutoff).isoformat()
             if buy:

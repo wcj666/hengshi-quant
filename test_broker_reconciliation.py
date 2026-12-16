@@ -191,9 +191,27 @@ class BrokerReconciliationTests(TestCase):
         updated2, preview2 = prepare_snapshot(updated, data2, now=later)
         self.assertNotIn('588170', updated2['trade_plans'])
         self.assertEqual(preview2['cost_levels']['002080']['action'], 'updated')
-        self.assertEqual(updated2['trade_plans']['002080']['stop_loss'], 29.45)
+        # Anti-averaging-down discipline: stop_loss stays locked at 32.3 (never lowered to 29.45)
+        self.assertEqual(updated2['trade_plans']['002080']['stop_loss'], 32.3)
+        self.assertTrue(updated2['trade_plans']['002080'].get('stop_floor_locked'))
+        self.assertIn('破位补仓', updated2['trade_plans']['002080'].get('add_on_warning', ''))
         self.assertEqual(updated2['trade_plans']['002080']['take_profit_1'], 34.1)
         self.assertEqual(updated2['trade_plans']['002080']['take_profit_2'], 35.65)
+        # Verify stop DOES ratchet upward when cost increases on an existing holding
+        even_later = datetime.fromisoformat('2024-06-18T15:05:00+08:00')
+        data3 = {
+            **data2,
+            'asof': '2024-06-18T15:02:00',
+            'total_assets': 9500, 'total_market_value': 8300,
+            'holdings_table': (
+                '代码\t名称\t类型\t持仓\t可卖\t成本\t现价\t市值\n'
+                '600000\t\t股票\t100\t100\t10.5\t11\t1,100.00\n'
+                '002080\t中材科技\t股票\t200\t100\t36.00\t36.00\t7,200.00'
+            ),
+        }
+        updated3, preview3 = prepare_snapshot(updated2, data3, now=even_later)
+        self.assertEqual(updated3['trade_plans']['002080']['stop_loss'], 34.2)
+        self.assertFalse(updated3['trade_plans']['002080'].get('stop_floor_locked', False))
 
         # Confirm route + manual override of auto_cost_plan via PUT /api/trade-plan
         with TemporaryDirectory() as folder:

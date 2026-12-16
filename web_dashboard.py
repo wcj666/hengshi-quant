@@ -44,6 +44,7 @@ import strategy_runtime as strategy
 import t_runtime as t_runtime
 import trade_reconciliation as reconcile
 from suggested_exit import build_exit_suggestion
+from paper_short_term import PaperLedgerError
 
 ROOT = Path(__file__).resolve().parent
 CSRF = secrets.token_urlsafe(32)
@@ -105,7 +106,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         market_maxim_service = MarketMaxims()
     if market_activity_service is None:
         market_activity_service = MarketActivity(output)
-    daily_observe_service = LiveDailyObserve()
+    daily_observe_service = LiveDailyObserve(output=output)
     from stock_recommendations import RecommendationContext, build_recommendations
     recommendation_context = RecommendationContext(output)
     from paper_operations import PaperOperations
@@ -238,6 +239,10 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
 
     @app.errorhandler(ValueError)
     def validation_error(exc):return jsonify(error=str(exc)),400
+
+    @app.errorhandler(PaperLedgerError)
+    def unavailable_paper_ledger(exc):
+        return jsonify(error=str(exc), code='paper_ledger_unavailable'), 503
 
     @app.route('/')
     def index(): return render_template('dashboard.html', csrf=CSRF, release=release)
@@ -751,16 +756,43 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         fetch_sh = request.args.get('offline') not in ('1', 'true')
         return jsonify(build_event_calendar(output, month=month, fetch_sh=fetch_sh))
 
+    _bg_sector_refresh_lock = threading.Lock()
+    _bg_sector_refresh_running = {'active': False}
+
     @app.route('/api/sector-fund-flow')
     def sector_fund_flow_api():
-        from sector_fund_flow import load_saved_snapshot, public_snapshot, refresh_sector_fund_flow
+        from sector_fund_flow import (
+            INTERVAL_SECONDS,
+            load_saved_snapshot,
+            public_snapshot,
+            refresh_sector_fund_flow,
+        )
         with WRITE_LOCK:
             cfg = config()
-        if request.args.get('cached') in ('1', 'true'):
-            saved = load_saved_snapshot(output)
-            if saved:
-                return jsonify(public_snapshot(saved, output, cfg))
+        saved = load_saved_snapshot(output)
         force = request.args.get('refresh') in ('1', 'true')
+        if request.args.get('cached') in ('1', 'true') and saved:
+            return jsonify(public_snapshot(saved, output, cfg))
+        # Stale-while-revalidate: never block WSGI workers on slow THS scrapes when a snapshot exists.
+        if not force and saved and saved.get('status') == 'ready':
+            try:
+                age = (datetime.now(strategy.CST) - datetime.fromisoformat(str(saved['asof'])).astimezone(strategy.CST)).total_seconds()
+            except (ValueError, KeyError):
+                age = 1e9
+            if age > INTERVAL_SECONDS:
+                with _bg_sector_refresh_lock:
+                    if not _bg_sector_refresh_running['active']:
+                        _bg_sector_refresh_running['active'] = True
+
+                        def _bg_refresh():
+                            try:
+                                refresh_sector_fund_flow(output, cfg, force=False)
+                            finally:
+                                with _bg_sector_refresh_lock:
+                                    _bg_sector_refresh_running['active'] = False
+
+                        threading.Thread(target=_bg_refresh, daemon=True, name='sector-flow-bg').start()
+            return jsonify(public_snapshot(saved, output, cfg))
         snap = refresh_sector_fund_flow(output, cfg, force=force)
         return jsonify(public_snapshot(snap, output, cfg))
 
@@ -1335,7 +1367,10 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
             )
             if is_full_manual and not overwrite_manual:
                 raise ValueError('该持仓已有手工锁定的固定计划；如需按买入成本覆盖，请确认后再提交')
-            new_plan = build_cost_auto_plan(cfg, holding, prior_plan=prior)
+            new_plan = build_cost_auto_plan(
+                cfg, holding, prior_plan=prior,
+                preserve_stop_floor=bool(prior and prior.get('stop_loss') is not None),
+            )
             if not new_plan:
                 raise ValueError('当前持仓缺少有效买入成本价，无法自动测算止损止盈')
             if strategy.enabled(cfg):
@@ -1582,7 +1617,7 @@ def create_app(folder:Path=ROOT, *, market_maxim_service=None, market_activity_s
         with WRITE_LOCK:
             cfg = config()
             book = t_runtime.ledger(output, cfg, now=now)
-        state = strategy.read(output / 'intraday_state.json', {})
+        state = strategy.read(output / 'intraday_status.json', {})
         return jsonify(build_premarket_check(output, cfg, state, book, now=now))
 
     @app.route('/api/premarket-check/confirm-sellable', methods=['POST'])

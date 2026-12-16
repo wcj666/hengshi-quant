@@ -24,7 +24,7 @@ if __name__ == '__main__':
     stop_activity = start_market_activity_worker(activity, ROOT / 'config.json')
     stop_vix = start_vix_monitor_worker(ROOT / 'output', ROOT / 'config.json')
     try:
-        serve(app, host='127.0.0.1', port=8765, threads=4, connection_limit=50)
+        serve(app, host='127.0.0.1', port=8765, threads=12, connection_limit=100)
     finally:
         stop_vix.set()
         stop_activity.set()

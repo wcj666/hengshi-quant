@@ -25,12 +25,14 @@ Page({
     view: 'diag', // diag | kline
     loading: true,
     error: null,
+    needSetup: false,
     d: null,
+    chartLevels: null,
     isFav: false,
-    openPlan: false,
-    openFund: true,
+    openPlan: true,
+    openFund: false,
     openTech: true,
-    openChan: false
+    openChan: true
   },
 
   onLoad(opts) {
@@ -43,7 +45,11 @@ Page({
     } else if (code) {
       wx.setNavigationBarTitle({ title: code })
     }
-    if (code) this.load()
+    if (code) {
+      this.load()
+    } else {
+      this.setData({ loading: false, error: '缺少有效证券代码' })
+    }
   },
 
   onPullDownRefresh() {
@@ -71,18 +77,32 @@ Page({
   },
 
   load(refresh) {
-    this.setData({ loading: !this.data.d, error: null })
+    if (!this.data.code) return Promise.resolve()
+    this.setData({ loading: !this.data.d, error: null, needSetup: false })
     return api
-      .get('stock/' + this.data.code, refresh ? { refresh: 1 } : null, { timeout: 90000 })
+      .get('stock/' + this.data.code, refresh ? { refresh: 1 } : null, { timeout: 58000 })
       .then((d) => {
         const name = d.name || this.data.name || d.code
         wx.setNavigationBarTitle({ title: `${name} (${d.code})` })
         saveRecent(d.code, name)
-        this.setData({ d, name, loading: false, error: null })
+        const locked = d.plan && d.plan.locked_levels
+        const pivot = d.chan && d.chan.pivot
+        const chartLevels = {
+          stop: (locked && locked.stop_loss) || (d.plan && d.plan.stop) || null,
+          target1: (locked && locked.take_profit_1) || (d.plan && d.plan.target1) || null,
+          target2: (locked && locked.take_profit_2) || (d.plan && d.plan.target2) || null,
+          pivotLower: (pivot && pivot.lower) || null,
+          pivotUpper: (pivot && pivot.upper) || null
+        }
+        this.setData({ d, chartLevels, name, loading: false, error: null, needSetup: false })
       })
       .catch((e) => {
-        this.setData({ loading: false, error: e.message })
+        this.setData({ loading: false, error: e.message, needSetup: e.code === 'setup' || e.code === 'auth' })
       })
+  },
+
+  goSettings() {
+    wx.navigateTo({ url: '/pages/settings/settings' })
   },
 
   retry() {

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -64,9 +65,11 @@ WEB_ASSET_CSP = (
 )
 WEB_STRATEGY_METRICS = {
     'short': {'近期有效报价', '符合盘口条件'},
-    'mid': {'趋势研究样本'},
-    'portfolio': {'已核验行业', '沪深300市场条件'},
+    'mid': {'趋势研究样本', '通过盘中复筛'},
+    'portfolio': {'冲板候选', '涨停 / 跌停', '炸板率', '大盘情绪', '已核验行业', '沪深300市场条件'},
     'leader': {'涨停 / 跌停', '炸板率', '最高连板', '大盘情绪'},
+    'bottom_fractal': {'日线扫描样本', '底分型候选', '大盘情绪'},
+    'uptrend_pullback': {'日线扫描样本', '回调再涨候选', '大盘情绪'},
 }
 
 def _ssl_context():
@@ -236,15 +239,17 @@ def in_trading_session(clock=None):
 # 数据裁剪（纯函数，便于测试）
 # --------------------------------------------------------------------------
 
-def _flow_rows(rows, limit=5):
+def _flow_rows(rows, limit=10):
     out = []
     for r in (rows or [])[:limit]:
         out.append({
             'name': r.get('name'),
             'change_pct': num(r.get('change_pct'), 2),
             'net_yi': num(r.get('net_yi'), 2),
+            'delta_net_yi': num(r.get('delta_net_yi'), 2),
             'leader_name': r.get('leader_name'),
             'leader_pct': num(r.get('leader_pct'), 2),
+            'divergence': r.get('divergence') or '',
             'divergence_label': r.get('divergence_label') or '',
         })
     return out
@@ -287,11 +292,34 @@ def shape_events(cal):
     }
 
 
-def shape_market(pulse, breadth=None, flow=None, calendar=None):
+def _rs_rank_rows(rows, limit=10):
+    out = []
+    for r in (rows or [])[:limit]:
+        if not isinstance(r, dict):
+            continue
+        name = r.get('name') or r.get('行业')
+        if not name:
+            continue
+        out.append({
+            'name': str(name).strip(),
+            'pct': num(r.get('pct'), 2),
+            'rs5': num(r.get('近5日RS%') if r.get('近5日RS%') is not None else r.get('rs5'), 2),
+            'rs1': num(r.get('相对沪深300(RS%)'), 2),
+            'up_pct': num(r.get('上涨占比%'), 1),
+            'score': num(r.get('板块RS排名分') if r.get('板块RS排名分') is not None else r.get('板块强度分'), 1),
+            'leader_name': r.get('leader'),
+            'leader_pct': num(r.get('leader_pct'), 2),
+        })
+    return out
+
+
+def shape_market(pulse, breadth=None, flow=None, calendar=None, sectors_rs=None, vix=None):
     pulse = pulse if isinstance(pulse, dict) else {}
     breadth = breadth if isinstance(breadth, dict) else {}
     flow = flow if isinstance(flow, dict) else {}
     calendar = calendar if isinstance(calendar, dict) else {}
+    vix = vix if isinstance(vix, dict) else {}
+    vix_reg = vix.get('regime') if isinstance(vix.get('regime'), dict) else {}
     indices = []
     for idx in pulse.get('indices') or []:
         if not isinstance(idx, dict):
@@ -329,6 +357,7 @@ def shape_market(pulse, breadth=None, flow=None, calendar=None):
         },
         'stats': {
             'turnover_wan_yi': num(pulse.get('turnover_wan_yi'), 2),
+            'projected_turnover_wan_yi': num(pulse.get('projected_turnover_wan_yi'), 2),
             'advancing': pulse.get('advancing'),
             'declining': pulse.get('declining'),
             'flat': pulse.get('flat'),
@@ -357,7 +386,9 @@ def shape_market(pulse, breadth=None, flow=None, calendar=None):
             'industries_inflow': _flow_rows(flow.get('industries_inflow')),
             'industries_outflow': _flow_rows(flow.get('industries_outflow')),
             'concepts_inflow': _flow_rows(flow.get('concepts_inflow')),
-            'divergence': _flow_rows((flow.get('industries_divergence') or []) + (flow.get('concepts_divergence') or []), 8),
+            'concepts_outflow': _flow_rows(flow.get('concepts_outflow')),
+            'divergence': _flow_rows((flow.get('industries_divergence') or []) + (flow.get('concepts_divergence') or []), 10),
+            'rs_rank': _rs_rank_rows(sectors_rs, 10),
             'source': flow.get('source'),
         },
         'events': {
@@ -369,6 +400,29 @@ def shape_market(pulse, breadth=None, flow=None, calendar=None):
             'near_high_risk': [_event_row(e) for e in calendar.get('near_high_risk') or []
                                if isinstance(e, dict)][:3],
         },
+        'vix': {
+            'valid': bool(vix.get('usable')),
+            'price': num(vix.get('price'), 2),
+            'prev_close': num(vix.get('prev_close'), 2),
+            'change': num(vix.get('change'), 2),
+            'pct': num(vix.get('pct'), 2),
+            'day_high': num(vix.get('day_high'), 2),
+            'day_low': num(vix.get('day_low'), 2),
+            'high_30d': num(vix.get('high_30d'), 2),
+            'low_30d': num(vix.get('low_30d'), 2),
+            'days_over_28': vix.get('days_over_28'),
+            'days_over_30': vix.get('days_over_30'),
+            'days_over_35': vix.get('days_over_35'),
+            'regime_label': vix_reg.get('label'),
+            'regime_level': vix_reg.get('level'),
+            'regime_hint': vix_reg.get('hint'),
+            'source': vix.get('source'),
+            'source_time': vix.get('source_time'),
+            'fetched_at': vix.get('fetched_at'),
+        },
+        'market_gate': (pick(pulse.get('tiered_gate') or {}, ('tier', 'label', 'tone', 'exposure_cap_pct',
+                                                              'risk_multiplier', 'reason', 'allowed_strategies'))
+                        if isinstance(pulse.get('tiered_gate'), dict) else None),
         'errors': text_list(pulse.get('errors'), 5),
         'note': pulse.get('note'),
     }
@@ -393,17 +447,20 @@ def _pick_row(r):
 
 def _v1_row(r):
     code = r.get('code') or r.get('股票代码')
+    reasons = r.get('reasons')
+    if not reasons and r.get('entry_reason'):
+        reasons = [r.get('entry_reason')]
     return {
         'code': code,
         'name': r.get('name') or r.get('股票名称'),
-        'close': num(r.get('close') or r.get('收盘'), 3),
-        'pct': num(r.get('pct') or r.get('涨跌幅%'), 2),
-        'trigger': num(r.get('trigger') or r.get('触发下沿'), 3),
-        'entry_cap': num(r.get('entry_cap') or r.get('建仓上限'), 3),
-        'stop': num(r.get('stop') or r.get('止损参考'), 3),
-        'target1': num(r.get('target1') or r.get('第一止盈'), 3),
-        'label': r.get('label') or r.get('status_label') or r.get('kind_label'),
-        'reasons': text_list(r.get('reasons'), 6),
+        'close': num(r.get('close') if r.get('close') is not None else r.get('收盘'), 3),
+        'pct': num(r.get('pct') if r.get('pct') is not None else r.get('涨跌幅%'), 2),
+        'trigger': num(r.get('trigger') or r.get('trigger_price') or r.get('触发下沿'), 3),
+        'entry_cap': num(r.get('entry_cap') or r.get('entry_price') or r.get('建仓上限'), 3),
+        'stop': num(r.get('stop') or r.get('stop_loss') or r.get('止损参考'), 3),
+        'target1': num(r.get('target1') or r.get('take_profit_1') or r.get('第一止盈'), 3),
+        'label': r.get('label') or r.get('entry_status') or r.get('status_label') or r.get('kind_label'),
+        'reasons': text_list(reasons, 6),
     }
 
 
@@ -456,9 +513,13 @@ def _recommendation_candidate(row):
     return {
         'code': str(row['code']),
         **{key: _recommendation_text(row.get(key)) for key in ('name', 'sector', 'reason', 'source_timestamp')},
-        **{key: num(row.get(key)) for key in ('price', 'pct', 'score', 'ask_price', 'upper_limit', 'amount')},
-        'price_kind': price_kind if price_kind in ('live', 'close') else None,
+        **{key: num(row.get(key)) for key in ('price', 'pct', 'score', 'ask_price', 'upper_limit', 'amount',
+                                              'one_lot_cost', 'stop_loss', 'stop_dist_pct', 'sector_net_yi',
+                                              'pe_ttm', 'float_cap_yi', 'sector_sealed_count')},
+        'price_kind': price_kind if price_kind in ('live', 'close', 'review') else None,
         'tradeable': row.get('tradeable') is True,
+        'review_only': row.get('review_only') is True or price_kind == 'review',
+        'is_mainline': row.get('is_mainline') is True,
         'details': _recommendation_lines(row.get('details'), 4),
     }
 
@@ -480,7 +541,7 @@ def shape_recommendations(source):
     raw = source.get('strategies')
     raw = raw if isinstance(raw, dict) else {}
     strategies = {}
-    for key in ('short', 'mid', 'portfolio', 'leader'):
+    for key in ('short', 'mid', 'portfolio', 'leader', 'bottom_fractal', 'uptrend_pullback'):
         section = raw.get(key)
         section = section if isinstance(section, dict) else {}
         status = section.get('status')
@@ -488,7 +549,7 @@ def shape_recommendations(source):
         strategies[key] = {
             **{field: _recommendation_text(section.get(field)) for field in
                ('label', 'principle', 'headline', 'action', 'source', 'asof')},
-            'status': status if status in ('ready', 'watch', 'closed', 'unavailable') else 'unavailable',
+            'status': status if status in ('ready', 'watch', 'review', 'closed', 'unavailable') else 'unavailable',
             'tone': tone if tone in ('good', 'watch', 'risk', 'muted') else 'muted',
             'metrics': [metric for row in _recommendation_list(section.get('metrics'), 8)
                         if (metric := _recommendation_metric(row))],
@@ -497,8 +558,12 @@ def shape_recommendations(source):
                            if (candidate := _recommendation_candidate(row))],
         }
     delay = num(source.get('poll_seconds')) or 30
+    mg = source.get('market_gate') if isinstance(source.get('market_gate'), dict) else None
     return {'generated_at': _recommendation_text(source.get('generated_at')),
-            'poll_seconds': int(max(10, min(delay, 120))), 'strategies': strategies}
+            'poll_seconds': int(max(10, min(delay, 120))),
+            'market_gate': (pick(mg, ('tier', 'label', 'tone', 'exposure_cap_pct', 'risk_multiplier',
+                                      'reason', 'allowed_strategies')) if mg else None),
+            'strategies': strategies}
 
 
 def shape_web_market(market):
@@ -525,8 +590,10 @@ def shape_web_recommendations(recommendations):
             **pick(section, ('label', 'principle', 'headline', 'action', 'source', 'asof', 'status', 'criteria')),
             'metrics': [pick(metric, ('label', 'value')) for metric in section['metrics']
                         if metric['label'] in WEB_STRATEGY_METRICS[key]],
-            'candidates': [pick(row, ('code', 'name', 'sector', 'price', 'pct', 'reason',
-                                      'source_timestamp', 'ask_price')) for row in section['candidates']],
+            'candidates': [pick(row, ('code', 'name', 'sector', 'price', 'pct', 'reason', 'details',
+                                      'source_timestamp', 'ask_price', 'tradeable', 'price_kind',
+                                      'review_only', 'one_lot_cost', 'stop_loss', 'stop_dist_pct',
+                                      'is_mainline')) for row in section['candidates']],
         }
     return {'generated_at': recommendations['generated_at'], 'strategies': strategies}
 
@@ -633,6 +700,16 @@ def shape_stock(a, ths_quote=None, ths_board=None):
             'target1': num(levels.get('target1'), 3),
             'target2': num(levels.get('target2'), 3),
             'reward_risk': num(swing.get('reward_risk'), 2),
+            'one_lot_cost': num((quote_obj.get('price') or 0) * 100.0, 0) if quote_obj.get('price') else None,
+            'locked_levels': ({
+                'reference': num((a.get('levels') or {}).get('reference'), 3),
+                'stop_loss': num((a.get('levels') or {}).get('stop_loss'), 3),
+                'take_profit_1': num((a.get('levels') or {}).get('take_profit_1'), 3),
+                'take_profit_2': num((a.get('levels') or {}).get('take_profit_2'), 3),
+                'stop_source': (a.get('levels') or {}).get('stop_source'),
+                'manual': bool((a.get('levels') or {}).get('manual')),
+                'fixed': bool((a.get('levels') or {}).get('fixed')),
+            } if isinstance(a.get('levels'), dict) and (a.get('levels') or {}).get('stop_loss') is not None else None),
             'blockers': text_list(swing.get('blockers'), 8),
             'checks': [{'name': c.get('name'), 'passed': bool(c.get('passed')), 'detail': c.get('detail')}
                        for c in swing.get('checks') or [] if isinstance(c, dict)][:12],
@@ -642,6 +719,13 @@ def shape_stock(a, ths_quote=None, ths_board=None):
             **pick(tech, ('bias', 'trend', 'rsi_status')),
             'rsi14': num(tech.get('rsi14'), 1),
             'atr_pct': num(tech.get('atr_pct'), 2),
+            'macd': ({
+                'status': (tech.get('macd') or {}).get('status'),
+                'dif': num((tech.get('macd') or {}).get('dif'), 3),
+                'dea': num((tech.get('macd') or {}).get('dea'), 3),
+                'bar': num((tech.get('macd') or {}).get('bar'), 3),
+                'golden_cross': bool((tech.get('macd') or {}).get('golden_cross')),
+            } if isinstance(tech.get('macd'), dict) else None),
             'reasons': text_list(tech.get('reasons'), 6),
         },
         'chan': {
@@ -652,6 +736,28 @@ def shape_stock(a, ths_quote=None, ths_board=None):
             'invalidation': interp.get('invalidation'),
             'support': num(chan.get('support'), 3),
             'resistance': num(chan.get('resistance'), 3),
+            'zone': chan.get('zone'),
+            'latest_stroke': (pick(chan.get('latest_stroke') or {}, ('direction', 'start_date', 'end_date', 'start_price', 'end_price'))
+                              if isinstance(chan.get('latest_stroke'), dict) else None),
+            'pivot': ({
+                'lower': num((chan.get('pivot') or {}).get('lower'), 3),
+                'upper': num((chan.get('pivot') or {}).get('upper'), 3),
+                'start_date': (chan.get('pivot') or {}).get('start_date'),
+                'end_date': (chan.get('pivot') or {}).get('end_date'),
+            } if isinstance(chan.get('pivot'), dict) and (chan.get('pivot') or {}).get('lower') is not None else None),
+            'recent_fractals': [{
+                'kind': f.get('kind'),
+                'date': f.get('date'),
+                'confirmed_on': f.get('confirmed_on'),
+                'price': num(f.get('price'), 3),
+                'bars_ago': f.get('bars_ago'),
+            } for f in (chan.get('recent_fractals') or [])[-3:] if isinstance(f, dict)],
+            'recent_points': [{
+                'kind': pt.get('kind'),
+                'date': pt.get('date'),
+                'price': num(pt.get('price'), 3),
+                'note': pt.get('note'),
+            } for pt in (chan.get('recent_points') or [])[-4:] if isinstance(pt, dict)],
             'reasons': text_list(interp.get('reasons'), 6),
         },
         'integrated': {
@@ -701,10 +807,15 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
     holding_flows = flow.get('holding_flows') if isinstance(flow.get('holding_flows'), dict) else {}
     exits = {q.get('code'): q.get('strategy_exit') for q in display.get('quotes') or []
              if isinstance(q, dict) and isinstance(q.get('strategy_exit'), dict)}
+    display_quotes = {q.get('code'): q for q in display.get('quotes') or [] if isinstance(q, dict) and q.get('code')}
+    broker_pos_map = {str(r.get('code', '')).zfill(6): r for r in broker.get('positions') or []
+                      if isinstance(r, dict) and r.get('code')}
     cash = num(risk.get('cash'))
+    frozen_cash = num(risk.get('frozen_cash')) or 0.0
     equity = num(risk.get('equity'))
     positions = []
     used_ths = False
+    used_fallback_price = False
     for p in risk.get('positions') or []:
         if not isinstance(p, dict):
             continue
@@ -713,11 +824,19 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
         ex = exits.get(code) or {}
         hf = holding_flows.get(code) or {}
         bd = tb.get(code) or {}
+        dq = display_quotes.get(code) or {}
+        bp = broker_pos_map.get(str(code or '').zfill(6)) or {}
         q = tq.get(code) if isinstance(tq.get(code), dict) else None
         qty = num(p.get('quantity')) or 0
         cost = num(p.get('cost'), 3)
         price = num(q.get('price'), 3) if q and num(q.get('price')) else num(p.get('price'), 3)
-        prev = num(q.get('prev_close'), 3) if q and num(q.get('prev_close')) else num(p.get('previous_close'), 3)
+        if price is None:
+            fb_px = num(dq.get('price'), 3) or num(bp.get('screenshot_price'), 3)
+            if fb_px is not None:
+                price = fb_px
+                used_fallback_price = True
+        prev = (num(q.get('prev_close'), 3) if q and num(q.get('prev_close'))
+                else num(p.get('previous_close'), 3) or num(dq.get('previous_close'), 3))
         if q and num(q.get('price')):
             used_ths = True
             value = round(price * qty, 2)
@@ -725,10 +844,25 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             daily_pnl = round((price - prev) * qty, 2) if prev is not None else num(p.get('daily_pnl'), 2)
         else:
             value = num(p.get('value'))
+            if value is None and price is not None:
+                value = round(price * qty, 2)
             floating_pnl = num(p.get('floating_pnl'), 2)
+            if floating_pnl is None and price is not None and cost is not None:
+                floating_pnl = round((price - cost) * qty, 2)
             daily_pnl = num(p.get('daily_pnl'), 2)
+            if daily_pnl is None and price is not None and prev is not None:
+                daily_pnl = round((price - prev) * qty, 2)
         stop_loss = num(lv.get('stop_loss'), 3)
-        stop_breached = bool(p.get('stop_breached')) or (stop_loss is not None and price is not None and price <= stop_loss)
+        tp1 = num(lv.get('take_profit_1'), 3)
+        tp2 = num(lv.get('take_profit_2'), 3)
+        if stop_loss is not None and price is not None:
+            stop_breached = bool(price <= stop_loss)
+            stop_dist_pct = round((price - stop_loss) / price * 100, 2) if price > 0 else None
+        else:
+            stop_breached = bool(p.get('stop_breached'))
+            stop_dist_pct = None
+        tp1_dist_pct = round((tp1 - price) / price * 100, 2) if tp1 is not None and price is not None and price > 0 else None
+        near_stop = bool(stop_dist_pct is not None and 0 < stop_dist_pct <= 2.0)
         positions.append({
             'code': code,
             'name': p.get('name'),
@@ -744,8 +878,11 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             'daily_pnl': daily_pnl,
             'daily_pct': num(q.get('pct'), 2) if q and q.get('pct') is not None else pct_change(price, prev),
             'stop_loss': stop_loss,
-            'take_profit_1': num(lv.get('take_profit_1'), 3),
-            'take_profit_2': num(lv.get('take_profit_2'), 3),
+            'take_profit_1': tp1,
+            'take_profit_2': tp2,
+            'stop_distance_pct': stop_dist_pct,
+            'tp1_distance_pct': tp1_dist_pct,
+            'near_stop': near_stop,
             'stop_breached': stop_breached,
             'exit_action': ex.get('action'),
             'exit_reason': ex.get('reason'),
@@ -754,14 +891,15 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             'industry_risk': hf.get('risk_label'),
             'industry_net_yi': num(hf.get('industry_net_yi'), 2),
         })
-    if used_ths and positions:
-        exposure = round(sum(p['value'] or 0 for p in positions), 2)
+    all_priced = bool(positions) and all(p['value'] is not None for p in positions)
+    if (used_ths or used_fallback_price) and all_priced:
+        exposure = round(sum(p['value'] for p in positions), 2)
         if cash is not None:
-            equity = round(cash + exposure, 2)
+            equity = round(cash + frozen_cash + exposure, 2)
         total_float = round(sum(p['floating_pnl'] or 0 for p in positions), 2)
-        total_cost = sum((p['cost'] or 0) * (p['quantity'] or 0) for p in positions)
+        total_cost = sum((p['cost'] or 0) * (p['quantity'] or 0) for p in positions if p['cost'] is not None)
         total_daily = round(sum(p['daily_pnl'] or 0 for p in positions), 2)
-        total_prev = sum((p['previous_close'] or 0) * (p['quantity'] or 0) for p in positions)
+        total_prev = sum((p['previous_close'] or 0) * (p['quantity'] or 0) for p in positions if p['previous_close'] is not None)
         float_pct = round(total_float / total_cost * 100, 2) if total_cost > 0 else num(pnl.get('floating_pct'), 2)
         daily_pct = round(total_daily / total_prev * 100, 2) if total_prev > 0 else num(pnl.get('daily_pct'), 2)
         baseline = num(risk.get('baseline'), 2)
@@ -774,6 +912,13 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
         float_pct = num(pnl.get('floating_pct'), 2)
         baseline = num(risk.get('baseline'), 2)
         change_vs_base = num(risk.get('change'), 2)
+    broker_stale_days = None
+    if isinstance(broker.get('asof'), str):
+        try:
+            b_dt = datetime.fromisoformat(broker['asof'].replace('Z', '+00:00')).astimezone(CST)
+            broker_stale_days = max(0, (now.date() - b_dt.date()).days)
+        except ValueError:
+            pass
     daily_source = floating_source = 'estimate'
     broker_rows = _today_broker_positions(broker, positions, cash, now)
     if broker_rows:
@@ -835,7 +980,7 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             'pct': num(wq.get('pct'), 2) if wq and wq.get('pct') is not None else num(w.get('pct'), 2),
         })
     return {
-        'fresh': bool(state.get('fresh')) or used_ths,
+        'fresh': bool(state.get('fresh')) or (used_ths and (all_priced or not positions)),
         'fresh_reason': state.get('fresh_reason'),
         'asof': now.isoformat(timespec='seconds') if used_ths else (display.get('market_time') or display.get('asof')),
         'quote_source': '同花顺实时' if used_ths else None,
@@ -843,6 +988,7 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             'equity': num(equity, 2),
             'market_value': num(exposure, 2),
             'cash': num(cash, 2),
+            'frozen_cash': num(risk.get('frozen_cash'), 2),
             'position_pct': round(exposure / equity * 100, 1) if exposure is not None and equity else None,
             'daily_pnl': total_daily,
             'daily_pct': daily_pct,
@@ -855,6 +1001,7 @@ def shape_portfolio(state, ths_quotes=None, ths_boards=None, *, now=None):
             'change_vs_baseline_pct': pct_change(equity, baseline),
             'broker_total_pnl': num(broker.get('broker_total_pnl'), 2),
             'broker_asof': broker.get('asof'),
+            'broker_stale_days': broker_stale_days,
             'risk_status': risk.get('status'),
             'over_budget': bool(risk.get('over_budget')),
             'loss_budget': num(risk.get('budget'), 2),
@@ -916,6 +1063,104 @@ def shape_maxims(src):
         'indices': indices,
         'matches': matches,
         'rules': rules,
+    }
+
+
+def shape_short_term_paper(raw):
+    """Sanitize and project short-term auto-paper snapshot (strips NaN/Inf and internal fields)."""
+    raw = raw if isinstance(raw, dict) else {}
+    gate = raw.get('market_gate') if isinstance(raw.get('market_gate'), dict) else {}
+    positions = []
+    for p in raw.get('positions') or []:
+        if not isinstance(p, dict) or not p.get('code'):
+            continue
+        px = num(p.get('last_price'), 3)
+        stop = num(p.get('stop_loss'), 3)
+        stop_dist = round((px - stop) / px * 100.0, 2) if (px and stop and px > 0) else None
+        positions.append({
+            'code': str(p['code']),
+            'name': p.get('name') or str(p['code']),
+            'quantity': p.get('quantity'),
+            'sellable': p.get('sellable'),
+            'avg_cost': num(p.get('avg_cost'), 3),
+            'last_price': px,
+            'daily_pct': num(p.get('daily_pct'), 2),
+            'market_value': num(p.get('market_value'), 2),
+            'unrealized_pnl': num(p.get('unrealized_pnl'), 2),
+            'unrealized_pct': num(p.get('unrealized_pct'), 2),
+            'stop_loss': stop,
+            'stop_distance_pct': stop_dist,
+            'tp1': num(p.get('tp1'), 3),
+            'tp2': num(p.get('tp2'), 3),
+            'tp1_done': bool(p.get('tp1_done')),
+            'breakeven_raised': bool(p.get('breakeven_raised')),
+            'hold_days': p.get('hold_days'),
+            'buy_date': p.get('buy_date'),
+            'buy_reason': _recommendation_text(p.get('buy_reason'), 120),
+        })
+    trades = []
+    for t in (raw.get('trades') or [])[:25]:
+        if not isinstance(t, dict):
+            continue
+        trades.append({
+            'seq': t.get('seq'),
+            'at': t.get('at'),
+            'code': t.get('code'),
+            'name': t.get('name'),
+            'side': t.get('side'),
+            'quantity': t.get('quantity'),
+            'price': num(t.get('price'), 3),
+            'realized_pnl': num(t.get('realized_pnl'), 2),
+            'realized_pct': num(t.get('realized_pct'), 2),
+            'trigger': t.get('trigger'),
+            'reason': _recommendation_text(t.get('reason'), 120),
+        })
+    candidates = []
+    for c in (raw.get('candidates') or [])[:10]:
+        if not isinstance(c, dict) or not c.get('code'):
+            continue
+        candidates.append({
+            'code': str(c['code']),
+            'name': c.get('name') or str(c['code']),
+            'price': num(c.get('price'), 3),
+            'pct': num(c.get('pct'), 2),
+            'score': num(c.get('score'), 1),
+            'eligible': bool(c.get('eligible')),
+            'source': _recommendation_text(c.get('source'), 40),
+            'blockers': text_list(c.get('blockers'), 3),
+        })
+    return {
+        'mode': 'paper_short_term',
+        'in_session': bool(raw.get('in_session')),
+        'session_message': _recommendation_text(raw.get('session_message'), 120),
+        'updated_at': raw.get('updated_at'),
+        'last_tick_at': raw.get('last_tick_at'),
+        'last_tick_summary': _recommendation_text(raw.get('last_tick_summary'), 160),
+        'account': {
+            'initial_cash': num(raw.get('initial_cash'), 2),
+            'cash': num(raw.get('cash'), 2),
+            'market_value': num(raw.get('market_value'), 2),
+            'equity': num(raw.get('equity'), 2),
+            'net_pnl': num(raw.get('net_pnl'), 2),
+            'return_pct': num(raw.get('return_pct'), 2),
+            'exposure_pct': num(raw.get('exposure_pct'), 1),
+            'max_drawdown_pct': num(raw.get('max_drawdown_pct'), 2),
+            'realized_pnl': num(raw.get('realized_pnl'), 2),
+            'fees_paid': num(raw.get('fees_paid'), 2),
+            'closed_count': raw.get('closed_count') or 0,
+            'winning_count': raw.get('winning_count') or 0,
+            'win_rate_pct': num(raw.get('win_rate_pct'), 1),
+            'trade_count': raw.get('trade_count') or 0,
+        },
+        'market_gate': {
+            'pulse_score': num(gate.get('pulse_score'), 0),
+            'allow_new_buys': bool(gate.get('allow_new_buys')),
+            'max_exposure_pct': num(gate.get('max_exposure_pct'), 0),
+            'label': _recommendation_text(gate.get('label'), 120),
+        },
+        'positions': positions,
+        'candidates': candidates,
+        'trades': trades,
     }
 
 
@@ -1027,13 +1272,26 @@ class Gateway:
         if not symbols or not self.ths_key():
             return {}
         ttl = 10 if in_trading_session() else 120
+        now = time.time()
         out = {}
-        for i in range(0, len(symbols), 40):
-            chunk = tuple(symbols[i:i + 40])
-            part = self.cached(('ths_snap', chunk), ttl,
-                               lambda ch=chunk: parse_ths_snapshots(self._ths_get(THS_SNAPSHOT_URL, {'thscodes': ','.join(ch)})),
-                               force=force)
-            out.update(part or {})
+        missing = []
+        with self._cache_lock:
+            for sym in symbols:
+                c = sym[:6]
+                hit = self._cache.get(('ths_snap_one', c))
+                if hit and not force and now - hit[0] < ttl:
+                    out[c] = hit[1]
+                else:
+                    missing.append(sym)
+        for i in range(0, len(missing), 40):
+            chunk = missing[i:i + 40]
+            parsed = parse_ths_snapshots(self._ths_get(THS_SNAPSHOT_URL, {'thscodes': ','.join(chunk)}))
+            if parsed:
+                ts = time.time()
+                with self._cache_lock:
+                    for c, val in parsed.items():
+                        self._cache[('ths_snap_one', c)] = (ts, val)
+                        out[c] = val
         return out
 
     def ths_boards(self, codes):
@@ -1084,13 +1342,23 @@ class Gateway:
                 hit = self._cache.get(key)
                 if hit and not force and time.time() - hit[0] < ttl:
                     return hit[1]
-            value = loader()
+            try:
+                value = loader()
+            except UpstreamError:
+                with self._cache_lock:
+                    stale_hit = self._cache.get(key)
+                if stale_hit and time.time() - stale_hit[0] < 86400:
+                    return stale_hit[1]
+                raise
             with self._cache_lock:
                 self._cache[key] = (time.time(), value)
                 if len(self._cache) > 300:
                     oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]
                     for k, _ in oldest:
                         self._cache.pop(k, None)
+                        kl = self._key_locks.get(k)
+                        if kl is not None and not kl.locked():
+                            self._key_locks.pop(k, None)
             return value
 
     def fetch(self, path, timeout=60, optional=False):
@@ -1118,19 +1386,32 @@ class Gateway:
         ttl = 20 if in_trading_session() else 120
 
         def load():
+            from concurrent.futures import ThreadPoolExecutor
+
             q = '?refresh=1' if force else ''
-            pulse = self.fetch('/api/market-pulse' + q)
-            breadth = self.fetch('/api/market-breadth', optional=True)
-            flow = self.fetch('/api/sector-fund-flow?cached=1', optional=True)
-            cal = self.fetch('/api/event-calendar', optional=True)
-            return shape_market(pulse, breadth, flow, cal)
+            flow_path = '/api/sector-fund-flow' if force else '/api/sector-fund-flow?cached=1'
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                f_pulse = pool.submit(self.fetch, '/api/market-pulse' + q)
+                f_breadth = pool.submit(self.fetch, '/api/market-breadth', 60, True)
+                f_flow = pool.submit(self.fetch, flow_path, 60, True)
+                f_cal = pool.submit(self.fetch, '/api/event-calendar', 60, True)
+                f_state = pool.submit(self.fetch, '/api/state', 20, True)
+                f_vix = pool.submit(self.fetch, '/api/vix' + q, 15, True)
+                pulse = f_pulse.result()
+                breadth = f_breadth.result()
+                flow = f_flow.result()
+                cal = f_cal.result()
+                state_raw = f_state.result()
+                vix_raw = f_vix.result()
+            sectors_rs = (state_raw.get('sectors') if isinstance(state_raw, dict) else None) or []
+            return shape_market(pulse, breadth, flow, cal, sectors_rs=sectors_rs, vix=vix_raw)
         return self.cached('market', ttl, load, force)
 
-    def events(self, month=None):
+    def events(self, month=None, force=False):
         if month and not MONTH_RE.fullmatch(month):
             raise UpstreamError('月份格式须为 YYYY-MM', 400)
         path = '/api/event-calendar' + ('?' + urlencode({'month': month}) if month else '')
-        return self.cached(('events', month), 600, lambda: shape_events(self.fetch(path)))
+        return self.cached(('events', month), 600, lambda: shape_events(self.fetch(path)), force)
 
     def picks(self, force=False):
         def load():
@@ -1165,8 +1446,36 @@ class Gateway:
             watch = (st.get('watchlist') or []) if isinstance(st, dict) else []
             pos_codes = [p.get('code') for p in risk_pos if isinstance(p, dict)]
             all_codes = pos_codes + [w.get('code') for w in watch if isinstance(w, dict)]
-            return shape_portfolio(st, self.ths_snapshots(all_codes, force=force), self.ths_boards(pos_codes))
+            snaps = self.ths_snapshots(all_codes, force=force)
+            # Conditional /api/intraday fallback only when /api/state is stale or leaves positions unpriced.
+            needs_intraday = (
+                isinstance(st, dict)
+                and (not st.get('fresh') or any(
+                    isinstance(p, dict) and p.get('price') is None and p.get('code') not in snaps
+                    for p in risk_pos
+                ))
+            )
+            if needs_intraday:
+                intra = self.fetch('/api/intraday', timeout=10, optional=True)
+                if isinstance(intra, dict) and not intra.get('stale'):
+                    for q in intra.get('quotes') or []:
+                        if not isinstance(q, dict):
+                            continue
+                        qc = q.get('code')
+                        qpx = num(q.get('price'), 3)
+                        if qc and qpx and qc not in snaps:
+                            snaps[qc] = {
+                                'price': qpx,
+                                'prev_close': num(q.get('previous_close'), 3),
+                                'pct': num(q.get('pct'), 2),
+                            }
+            return shape_portfolio(st, snaps, self.ths_boards(pos_codes))
         return self.cached('portfolio', ttl, load, force)
+
+    def short_term_paper(self, force=False):
+        ttl = 15 if in_trading_session() else 120
+        return self.cached('short_term_paper', ttl,
+                           lambda: shape_short_term_paper(self.fetch('/api/paper-short-term')), force)
 
     def maxims(self, force=False):
         ttl = 20 if in_trading_session() else 120
@@ -1181,14 +1490,22 @@ class Gateway:
         else:
             local = []
 
-        def load():
-            url = 'https://smartbox.gtimg.cn/s3/?' + urlencode({'v': 2, 'q': q, 't': 'all'})
-            try:
-                with _WEB_OPENER.open(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=5) as res:
-                    return parse_smartbox(res.read().decode('utf-8', 'replace'))
-            except (URLError, TimeoutError, OSError):
-                return []
-        found = self.cached(('search', q.lower()), 3600, load)
+        cache_key = ('search', q.lower())
+        now = time.time()
+        with self._cache_lock:
+            hit = self._cache.get(cache_key)
+            if hit and now - hit[0] < 3600:
+                return hit[1] or local
+
+        url = 'https://smartbox.gtimg.cn/s3/?' + urlencode({'v': 2, 'q': q, 't': 'all'})
+        try:
+            with _WEB_OPENER.open(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=5) as res:
+                found = parse_smartbox(res.read().decode('utf-8', 'replace'))
+        except (URLError, TimeoutError, OSError):
+            # Do not poison the 1-hour cache on transient network errors.
+            return local
+        with self._cache_lock:
+            self._cache[cache_key] = (time.time(), found)
         return found or local
 
 
@@ -1198,23 +1515,41 @@ ROUTES = {
     'recommendations': 'recommendations',
     'portfolio': 'portfolio',
     'maxims': 'maxims',
+    'short-term-paper': 'short_term_paper',
 }
+
+
+_SCANNER_PATH_RE = re.compile(
+    r'(?:\.php$|^/(?:Public|public|wap|relayApi|ajax|dist_customer|common|client|site|index)/)',
+    re.IGNORECASE,
+)
 
 
 def make_handler(gw: Gateway):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'HengshiMP/' + VERSION
         protocol_version = 'HTTP/1.1'
+        timeout = 20  # Prevent idle HTTP/1.1 keep-alive connections from leaking worker threads.
 
         def log_message(self, fmt, *args):
+            path = getattr(self, 'path', '') or ''
+            if _SCANNER_PATH_RE.search(path.split('?', 1)[0]):
+                return
             sys.stderr.write('[%s] %s %s\n' % (datetime.now(CST).strftime('%H:%M:%S'),
                                                self.address_string(), fmt % args))
 
         def send_json(self, status, payload):
-            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            raw_body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            accept_enc = (self.headers.get('Accept-Encoding') or '').lower()
+            use_gzip = 'gzip' in accept_enc and len(raw_body) > 1024
+            body = gzip.compress(raw_body, compresslevel=5) if use_gzip else raw_body
             self.send_response(status)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
             self.send_header('Content-Length', str(len(body)))
+            self.send_header('Keep-Alive', 'timeout=15, max=100')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.end_headers()
@@ -1223,12 +1558,19 @@ def make_handler(gw: Gateway):
         def send_web_asset(self, asset):
             filename, content_type = asset
             try:
-                body = (ROOT / 'static' / filename).read_bytes()
+                raw_body = (ROOT / 'static' / filename).read_bytes()
             except OSError:
                 return self.send_json(503, {'ok': False, 'error': '网页正在更新'})
+            accept_enc = (self.headers.get('Accept-Encoding') or '').lower()
+            use_gzip = 'gzip' in accept_enc and len(raw_body) > 1024
+            body = gzip.compress(raw_body, compresslevel=5) if use_gzip else raw_body
             self.send_response(200)
             self.send_header('Content-Type', content_type)
+            if use_gzip:
+                self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Vary', 'Accept-Encoding')
             self.send_header('Content-Length', str(len(body)))
+            self.send_header('Keep-Alive', 'timeout=15, max=100')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
@@ -1237,7 +1579,8 @@ def make_handler(gw: Gateway):
             self.wfile.write(body)
 
         def send_public_market(self, path):
-            if not gw.allow(('kanpan',)):
+            client_ip = (self.headers.get('CF-Connecting-IP') or '').strip() or self.client_address[0]
+            if not gw.allow(('kanpan', client_ip)):
                 return self.send_json(429, {'ok': False, 'error': '请求过于频繁，请稍后再试'})
             try:
                 if path == '/kanpan/market':
@@ -1286,7 +1629,7 @@ def make_handler(gw: Gateway):
                 elif len(parts) == 1 and parts[0] in ROUTES:
                     data = getattr(gw, ROUTES[parts[0]])(force=force)
                 elif parts == ['events']:
-                    data = gw.events(qs.get('month'))
+                    data = gw.events(qs.get('month'), force=force)
                 elif parts == ['search']:
                     data = gw.search(qs.get('q'))
                 elif len(parts) == 2 and parts[0] == 'stock':

@@ -1,0 +1,132 @@
+<page-meta root-background-color="#0b0f17" />
+<wxs src="../../utils/fmt.wxs" module="f" />
+<view class="container">
+  <view wx:if="{{error && !d}}" class="notice danger" bindtap="retry">{{error}}（点击重试）</view>
+  <block wx:if="{{loading && !d}}">
+    <view class="skeleton" style="height: 280rpx"></view>
+    <view class="skeleton"></view>
+  </block>
+
+  <block wx:if="{{d}}">
+    <view wx:if="{{error}}" class="notice warn mb12">{{error}}</view>
+
+    <!-- 净值与状态卡 -->
+    <view class="card">
+      <view class="between">
+        <view>
+          <view class="small sub">虚拟短线总资产（元）</view>
+          <view class="num big mt4">{{f.money(d.account.equity, 2)}}</view>
+        </view>
+        <view class="right-col">
+          <view class="small sub">累计收益率</view>
+          <view class="num bold ret {{f.c(d.account.return_pct)}} mt4">{{f.p(d.account.return_pct, 2)}}</view>
+          <view class="small num {{f.c(d.account.net_pnl)}} mt4">{{f.money(d.account.net_pnl, 2, true)}}</view>
+        </view>
+      </view>
+
+      <view class="grid2 mt16">
+        <view class="cell">
+          <view class="k">持仓市值 / 仓位</view>
+          <view class="v num sm-v">{{f.money(d.account.market_value, 0)}} · {{f.n(d.account.exposure_pct, 1)}}%</view>
+          <view class="d">可用现金 {{f.money(d.account.cash, 0)}}</view>
+        </view>
+        <view class="cell">
+          <view class="k">胜率 / 最大回撤</view>
+          <view class="v num sm-v">{{f.has(d.account.win_rate_pct) ? (f.n(d.account.win_rate_pct, 1) + '%') : '--'}} / -{{f.n(d.account.max_drawdown_pct, 2)}}%</view>
+          <view class="d">完结 {{d.account.closed_count}} 笔（胜 {{d.account.winning_count}}）</view>
+        </view>
+      </view>
+
+      <view wx:if="{{d.market_gate && d.market_gate.label}}" class="gate-box mt16">
+        <text class="tag {{d.market_gate.allow_new_buys ? 'green' : 'gold'}}">
+          {{d.market_gate.allow_new_buys ? '允许开仓' : '暂停新开'}}
+        </text>
+        <text class="small sub ml10">{{d.market_gate.label}}</text>
+      </view>
+      <view wx:if="{{d.last_tick_summary}}" class="small muted mt10">{{d.last_tick_summary}}</view>
+    </view>
+
+    <!-- 子视图切换 -->
+    <view class="seg">
+      <view wx:for="{{tabs}}" wx:key="*this" class="it {{tab === index ? 'on' : ''}}" data-i="{{index}}" bindtap="switchTab">{{item}}</view>
+    </view>
+
+    <!-- Tab 0: 当前虚拟持仓 -->
+    <block wx:if="{{tab === 0}}">
+      <view wx:for="{{d.positions}}" wx:key="code" class="card pos-item"
+        data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="between">
+          <view class="row">
+            <text class="bold name">{{item.name}}</text>
+            <text class="sub small num ml10">{{item.code}}</text>
+            <text wx:if="{{item.tp1_done}}" class="tag gold ml10">已TP1</text>
+            <text wx:elif="{{item.breakeven_raised}}" class="tag green ml10">已保本</text>
+          </view>
+          <view class="right-col">
+            <text class="num bold {{f.c(item.unrealized_pct)}}">{{f.n(item.last_price, 2)}}</text>
+            <text class="num small {{f.c(item.unrealized_pct)}} ml10">{{f.p(item.unrealized_pct, 2)}}</text>
+          </view>
+        </view>
+        <view class="grid2 mt12">
+          <view class="small sub">数量/可卖：<text class="num text">{{item.quantity}} / {{item.sellable}}</text></view>
+          <view class="small sub">成本/浮盈：<text class="num {{f.c(item.unrealized_pnl)}}">{{f.n(item.avg_cost, 2)}} ({{f.money(item.unrealized_pnl, 1, true)}})</text></view>
+          <view class="small sub">止损/TP1：<text class="num down">{{f.n(item.stop_loss, 2)}}</text> / <text class="num up">{{f.n(item.tp1, 2)}}</text></view>
+          <view class="small sub">持有：<text class="num text">{{item.hold_days || 0}} 交易日</text></view>
+        </view>
+        <view wx:if="{{item.buy_reason}}" class="small muted mt8">▸ {{item.buy_reason}}</view>
+      </view>
+      <view wx:if="{{!d.positions.length}}" class="card state">当前短线模拟仓空仓观望中</view>
+    </block>
+
+    <!-- Tab 1: 成交记录 -->
+    <block wx:elif="{{tab === 1}}">
+      <view wx:for="{{d.trades}}" wx:key="seq" class="card trade-item"
+        data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="between">
+          <view class="row">
+            <text class="tag {{item.side === 'buy' ? 'red' : 'green'}}">{{item.side === 'buy' ? '买入' : '卖出'}}</text>
+            <text class="bold ml10">{{item.name || item.code}}</text>
+            <text class="sub small num ml10">{{item.code}}</text>
+          </view>
+          <view class="right-col">
+            <text class="num bold">{{f.n(item.price, 2)}} × {{item.quantity}}</text>
+            <view wx:if="{{f.has(item.realized_pnl)}}" class="num small {{f.c(item.realized_pnl)}}">
+              {{f.money(item.realized_pnl, 2, true)}} ({{f.p(item.realized_pct, 2)}})
+            </view>
+          </view>
+        </view>
+        <view class="between small muted mt8">
+          <text>{{item.reason || item.trigger || ''}}</text>
+          <text class="num">{{f.time(item.at)}}</text>
+        </view>
+      </view>
+      <view wx:if="{{!d.trades.length}}" class="card state">暂无模拟成交记录</view>
+    </block>
+
+    <!-- Tab 2: 候选监控 -->
+    <block wx:else>
+      <view wx:for="{{d.candidates}}" wx:key="code" class="card cand-item"
+        data-code="{{item.code}}" data-name="{{item.name}}" bindtap="openDetail" hover-class="btn-hover">
+        <view class="between">
+          <view class="row">
+            <text class="bold">{{item.name}}</text>
+            <text class="sub small num ml10">{{item.code}}</text>
+            <text class="tag {{item.eligible ? 'red' : 'gray'}} ml10">{{item.eligible ? '可触发' : '观望'}}</text>
+          </view>
+          <view class="right-col">
+            <text class="num bold {{f.c(item.pct)}}">{{f.n(item.price, 2)}}</text>
+            <text class="num small {{f.c(item.pct)}} ml10">{{f.p(item.pct, 2)}}</text>
+          </view>
+        </view>
+        <view class="small sub mt8">
+          <text wx:if="{{f.has(item.score)}}">综合分 {{f.n(item.score, 1)}} · </text>
+          <text>{{item.source || ''}}</text>
+        </view>
+        <view wx:for="{{item.blockers}}" wx:for-item="b" wx:key="*this" class="small muted mt4">· {{b}}</view>
+      </view>
+      <view wx:if="{{!d.candidates.length}}" class="card state">暂无短线模拟候选快照</view>
+    </block>
+
+    <view class="footer-note">仅虚拟模拟账本用于验证短线策略纪律，与实盘持仓完全隔离，不连接券商下单。</view>
+  </block>
+</view>

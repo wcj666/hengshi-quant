@@ -5,7 +5,12 @@
   "compileType": "miniprogram",
   "libVersion": "3.4.0",
   "packOptions": {
-    "ignore": [],
+    "ignore": [
+      {
+        "type": "file",
+        "value": "utils/local.js"
+      }
+    ],
     "include": []
   },
   "setting": {

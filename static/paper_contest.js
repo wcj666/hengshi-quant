@@ -124,6 +124,8 @@ function populateShortTermSettings(settings, force = false) {
   const el = sForm.elements;
   el.auto_enabled.checked = Boolean(settings.auto_enabled);
   el.follow_market_pulse.checked = Boolean(settings.follow_market_pulse);
+  el.overnight_stress_enabled.checked = Boolean(settings.overnight_stress_enabled);
+  el.previous_limit_up_observation_only.checked = Boolean(settings.previous_limit_up_observation_only);
   for (const key of [
     'stop_loss_pct', 'tp1_pct', 'tp2_pct', 'trailing_arm_pct', 'trailing_drawdown_pct',
     'max_hold_days', 'max_positions', 'max_single_pct', 'max_exposure_pct', 'max_daily_buys',
@@ -145,6 +147,67 @@ function jumpManualShortTrade(side, code, qty, reason) {
   setBoxStatus('st-manual-status', '');
   $('st-manual-form').scrollIntoView({behavior: 'smooth', block: 'center'});
   $('st-manual-qty').focus({preventScroll: true});
+}
+
+function renderShortTermRisk(risk, settings) {
+  $('st-entry-risk').hidden = !risk;
+  if (!risk) return;
+
+  const status = $('st-entry-risk-status');
+  status.className = 'badge ' + (risk.buy_block_reason ? 'warn-badge' : 'info-badge');
+  status.textContent = risk.buy_block_reason || `今日亏损卖出合计 ${cash(risk.day_stop_loss_yuan)}`;
+
+  const rules = [
+    `单笔计划风险上限 ${cash(risk.per_trade_yuan)}`,
+    `单票 ${percent(settings.max_single_pct)} · 总仓 ${percent(settings.max_exposure_pct)} · 每日最多新开 ${quantity(settings.max_daily_buys)} 笔`,
+    `止损后 ${risk.cooldown_minutes} 分钟停买`,
+    `当日亏损卖出合计达 ${cash(risk.day_stop_loss_limit_yuan)} 停买`,
+  ];
+  if (settings.overnight_stress_enabled) rules.push('开仓股数包含隔夜跳空压力');
+  if (risk.position_multiplier === 0.5) {
+    rules.push(`开仓额度减半（最近 5 笔完整交易中亏损 ${risk.recent_loss_count} 笔，当前回撤 ${percent(risk.current_drawdown_pct)}）`);
+  }
+  if (risk.cooldown_until) rules.push(`本轮冷却至 ${time(risk.cooldown_until)}`);
+  $('st-entry-risk-rules').textContent = rules.join(' · ');
+}
+
+function renderShortTermBaseline(baseline) {
+  $('st-baseline').hidden = !baseline;
+  if (!baseline) return;
+
+  $('st-baseline-asof').textContent = `封存于 ${time(baseline.asof)}`;
+  $('st-baseline-equity').textContent = cash(baseline.equity);
+  const pnl = $('st-baseline-pnl');
+  pnl.textContent = `${profit(baseline.net_pnl)}（${signedPct(baseline.return_pct)}）`;
+  pnl.className = tone(baseline.net_pnl);
+  $('st-baseline-drawdown').textContent = percent(baseline.max_drawdown_pct);
+  $('st-baseline-trades').textContent = `${quantity(baseline.trade_count)} 笔`;
+
+  $('st-baseline-comparison').hidden = baseline.equity_change == null;
+  const delta = $('st-baseline-delta');
+  delta.textContent = profit(baseline.equity_change);
+  delta.className = tone(baseline.equity_change);
+  $('st-baseline-trades-since').textContent = baseline.trades_since == null ? '' :
+    `含原有持仓涨跌 · 新增 ${quantity(baseline.trades_since)} 笔成交`;
+}
+
+function renderShortTermSources(sources, cohort) {
+  const after = cohort?.after;
+  $('st-cohort-status').textContent = after ?
+    `新版起点 ${time(cohort.since)} · ${quantity(after.closed_count)} 笔完整交易 · ${profit(after.net_pnl)}` :
+    '统计从开仓到清仓的含费用盈亏。启用隔夜跳空风控后开始记录新版样本。';
+  const newSources = new Map((after?.source_performance || []).map(row => [row.source, row]));
+  const rows = (sources || []).map(row => {
+    const tr = document.createElement('tr');
+    const current = newSources.get(row.source);
+    const pnl = cell(profit(row.net_pnl));
+    pnl.className = tone(row.net_pnl);
+    const newPnl = cell(after ? `${quantity(current?.closed_count ?? 0)} 笔 · ${profit(current?.net_pnl ?? 0)}` : '—');
+    if (current) newPnl.className = tone(current.net_pnl);
+    tr.append(cell(row.source), cell(`${quantity(row.closed_count)} 笔 · ${percent(row.win_rate_pct)}`), pnl, newPnl);
+    return tr;
+  });
+  table('st-source-performance', rows, '暂无从开仓到清仓的交易', 4);
 }
 
 function renderShortTerm(d) {
@@ -186,6 +249,9 @@ function renderShortTerm(d) {
 
   $('st-rule-summary').textContent =
     `纪律：止损 -${settings.stop_loss_pct}% · 一盈 +${settings.tp1_pct}%(半仓保本) · 二盈 +${settings.tp2_pct}% · 移动锁利 +${settings.trailing_arm_pct}%回撤${settings.trailing_drawdown_pct}% · 最长 ${settings.max_hold_days} 日`;
+  renderShortTermRisk(d.entry_risk, settings);
+  renderShortTermBaseline(d.baseline);
+  renderShortTermSources(d.source_performance, d.upgrade_cohort);
 
   const toggleBtn = $('st-toggle-auto');
   toggleBtn.textContent = settings.auto_enabled ? '自动短线：已开启（点此暂停）' : '自动短线：已暂停（点此开启）';
@@ -199,10 +265,12 @@ function renderShortTerm(d) {
   $('st-return').textContent = '累计收益率 ' + signedPct(d.return_pct) + ' · 本金 ' + cash(d.initial_cash);
   $('st-cash').textContent = cash(d.cash);
   $('st-exposure').textContent = `当前仓位 ${percent(d.exposure_pct)} · 情绪上限 ${gate.max_exposure_pct ?? settings.max_exposure_pct}%`;
-  $('st-winrate').textContent = d.win_rate_pct == null ? `${d.trade_count} 笔成交` : `${d.win_rate_pct}% (${d.closed_count}笔平仓)`;
-  $('st-realized').textContent = '已实现净盈亏 ' + profit(d.realized_pnl) + ' · 总成交 ' + d.trade_count + ' 笔';
+  $('st-winrate').textContent = d.win_rate_pct == null ? '0 笔完整交易' : `${d.win_rate_pct}%（${quantity(d.closed_count)} 笔）`;
+  $('st-realized').textContent = `完整交易净盈亏 ${profit(d.completed_pnl)} · 卖出 ${quantity(d.sell_fill_count)} 笔`;
   $('st-drawdown').textContent = cash(d.max_drawdown);
-  $('st-fees').textContent = `最大回撤 ${percent(d.max_drawdown_pct)} · 累计费用 ${cash(d.fees_paid)}`;
+  const interval = (peak, trough) => trough ? `（${peak || '峰值日期待核验'} → ${trough}）` : '';
+  $('st-drawdown').title = '最大金额回撤' + interval(d.max_drawdown_peak_date, d.max_drawdown_trough_date);
+  $('st-fees').textContent = `最大比例回撤 ${percent(d.max_drawdown_pct)}${interval(d.max_drawdown_pct_peak_date, d.max_drawdown_pct_trough_date)} · 累计费用 ${cash(d.fees_paid)}`;
 
   // Holdings table
   const positions = d.positions || [];
@@ -222,6 +290,7 @@ function renderShortTerm(d) {
       discTd.append(span);
     };
     addPill((pos.breakeven_raised ? '保本止损 ' : '止损 ') + price2(pos.stop_loss), pos.breakeven_raised ? 'pill-be' : 'pill-sl');
+    if (pos.pending_stop) addPill('止损待完成', 'pill-sl');
     if (pos.tp1_done) {
       addPill('已一盈半仓', 'pill-be');
     } else {
@@ -255,6 +324,8 @@ function renderShortTerm(d) {
   // Candidate pool table
   const candidates = d.candidates || [];
   const eligibleCount = candidates.filter(c => c.eligible).length;
+  $('st-limit-up-mode').textContent = settings.previous_limit_up_observation_only ?
+    '昨涨停接力候选仅观察，暂停自动开仓。' : '昨涨停接力来源降 10 分。';
   $('st-candidate-count').textContent = `${candidates.length} 只观察 · ${eligibleCount} 只达标`;
   const candRows = candidates.map(c => {
     const tr = document.createElement('tr');
@@ -267,7 +338,7 @@ function renderShortTerm(d) {
     sp.textContent = `${c.score} 分`;
     scoreTd.append(sp);
 
-    const statusText = c.held ? '已持有' : c.eligible ? '达标待买（满足短线入选条件）' : (c.blockers || []).join('；') || '等待信号';
+    const statusText = c.held ? '已持有' : c.eligible ? '入场信号已确认' : (c.blockers || []).join('；') || '等待信号';
     const reasonTd = cell(statusText);
     reasonTd.className = 'reason' + (c.eligible ? ' gain' : '');
 
@@ -280,10 +351,10 @@ function renderShortTerm(d) {
     actTd.append(buyBtn);
 
     tr.append(
-      cell(c.name, `${c.code} · ${c.source}`),
+      cell(c.name, [c.code, c.source, c.sector].filter(Boolean).join(' · ')),
       pxTd,
       cell(c.turnover != null ? c.turnover.toFixed(2) + '%' : '—'),
-      cell(c.vwap != null ? price2(c.vwap) : '—', c.ma5 != null ? 'MA5 ' + price2(c.ma5) : 'MA5 —'),
+      cell(price2(c.vwap), `MA5 ${price2(c.ma5)} · MA20 ${price2(c.ma20)} · 近5日 ${signedPct(c.ret5)}`),
       scoreTd,
       reasonTd,
       actTd,
@@ -305,7 +376,9 @@ function renderShortTerm(d) {
     const pnlTd = cell(pnlText, '费用 ' + cash(t.fee?.total));
     if (t.realized_pnl != null) pnlTd.className = tone(t.realized_pnl);
 
-    const reasonTd = cell(t.reason || '—');
+    const overnight = t.planned_overnight_loss_yuan == null ? null :
+      `隔夜跳空压力 ${cash(t.planned_overnight_loss_yuan)} · 跌幅 ${percent(t.overnight_stress_pct)} · ${quantity(t.overnight_stress_samples)} 个历史样本`;
+    const reasonTd = cell(t.reason || '—', overnight);
     reasonTd.className = 'reason';
 
     tr.append(
@@ -421,6 +494,8 @@ $('st-settings-form').addEventListener('submit', async event => {
   const payload = {
     auto_enabled: el.auto_enabled.checked,
     follow_market_pulse: el.follow_market_pulse.checked,
+    overnight_stress_enabled: el.overnight_stress_enabled.checked,
+    previous_limit_up_observation_only: el.previous_limit_up_observation_only.checked,
     stop_loss_pct: Number(el.stop_loss_pct.value),
     tp1_pct: Number(el.tp1_pct.value),
     tp2_pct: Number(el.tp2_pct.value),
@@ -1013,5 +1088,5 @@ $('paper-confirm-button').addEventListener('click', async () => {
 
 $('refresh').addEventListener('click', () => refresh(true));
 refresh();
-setInterval(() => refresh(), 15000);
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 setInterval(updateExpiry, 1000);

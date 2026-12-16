@@ -47,7 +47,11 @@ Page({
         this.applyData(d, null)
       })
       .catch((e) => {
-        this.applyData(null, e.message)
+        if (this.data.d) {
+          this.setData({ loading: false, error: e.message })
+        } else {
+          this.applyData(null, e.message)
+        }
       })
   },
 

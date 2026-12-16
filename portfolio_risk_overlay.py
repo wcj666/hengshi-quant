@@ -21,13 +21,15 @@ def _finite(value):
         return None
 
 
-def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEFAULTS['max_exposure_pct']):
-    """Classify market environment into strong_bull / weak_rebound / bear_defensive.
+def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEFAULTS['max_exposure_pct'],
+                  pulse_doc=None):
+    """Classify market environment into strong_bull / weak_rebound / oscillation_trial / bear_defensive.
 
-    Uses completed benchmark daily bars only:
-      - bear_defensive: close <= MA20 or MA20 not rising vs 5 sessions ago -> 0x risk / 0% exposure
-      - weak_rebound:   close > MA20 & MA20 rising, but MA20 <= MA60 or breadth < 45% -> 0.6x risk / half exposure
-      - strong_bull:    close > MA20 > MA60 & MA20 rising & healthy breadth -> 1.0x risk / configured exposure
+    Uses completed benchmark daily bars (and optional verified live market_pulse for the 3-tier gate):
+      - bear_defensive:    close <= MA20 or MA20 not rising, and tiered gate is blocked -> 0x risk / 0% exposure
+      - oscillation_trial: CSI300 below rising MA20, but tiered gate is cautious (non-panic oscillation) -> 0.5x risk / <=35% exposure
+      - weak_rebound:      close > MA20 & MA20 rising, but MA20 <= MA60 or breadth < 45% -> 0.6x risk / half exposure
+      - strong_bull:       close > MA20 > MA60 & MA20 rising & healthy breadth -> 1.0x risk / configured exposure
     """
     result = {
         'regime': 'unknown',
@@ -53,6 +55,20 @@ def market_regime(benchmark_frame, *, breadth_pct=None, base_exposure_pct=V1_DEF
     result.update(ma20=round(ma20, 4), ma60=round(ma60, 4))
 
     if not (last_close > ma20 and ma20 > ma20_prev5):
+        if isinstance(pulse_doc, dict) and pulse_doc.get('valid'):
+            from market_pulse import resolve_tiered_market_gate
+            tg = resolve_tiered_market_gate(pulse_doc, v1_gate='blocked')
+            if tg.get('tier') == 'cautious':
+                base_exp = _finite(base_exposure_pct)
+                cap = min(base_exp if (base_exp is not None and base_exp > 0) else 80.0, 35.0)
+                result.update(
+                    regime='oscillation_trial',
+                    label=f'震荡轻仓低吸（总仓 ≤{cap:g}% · 单笔风险 0.5×）',
+                    risk_multiplier=0.5,
+                    exposure_cap_pct=round(cap, 2),
+                    tiered_gate=tg,
+                )
+                return result
         result.update(regime='bear_defensive', label='空头防守（指数未站稳上升MA20，禁新开）',
                       risk_multiplier=0.0, exposure_cap_pct=0.0)
         return result
@@ -178,33 +194,54 @@ def correlation_check(candidate_frame, held_frames, *, benchmark_frame=None,
 
 def combine_risk_scaling(settings, *, regime_info=None, dd_info=None, corr_info=None,
                          vol_info=None, progressive_info=None, cppi_info=None,
-                         regime_sizing=False, correlation_action=V2_RECOMMENDED['correlation_action']):
+                         pulse_info=None,
+                         regime_sizing=False, correlation_action=V2_RECOMMENDED['correlation_action'],
+                         fee_floor=None):
     """Combine active overlays into tightened per-trade risk and max exposure caps."""
     base_risk = float(settings['per_trade_risk'])
     base_exp = float(settings['max_exposure_pct'])
-    fee_floor = float(settings['fee_reserve'])
+    floor = float(settings['fee_reserve']) if fee_floor is None else max(0.0, float(fee_floor))
 
     risk_mult = 1.0
     exp_cap = base_exp
     reasons = []
     blocked = False
 
-    if regime_sizing and regime_info and regime_info.get('regime') in ('strong_bull', 'weak_rebound', 'bear_defensive'):
+    if regime_sizing:
+        if not regime_info or regime_info.get('regime') not in ('strong_bull', 'weak_rebound', 'oscillation_trial', 'bear_defensive', 'stale'):
+            regime_info = {'regime': 'stale', 'label': '大盘待核验，暂停新增',
+                           'risk_multiplier': 0.0, 'exposure_cap_pct': 0.0}
         risk_mult = min(risk_mult, float(regime_info['risk_multiplier']))
         exp_cap = min(exp_cap, float(regime_info['exposure_cap_pct']))
-        if regime_info['regime'] == 'bear_defensive':
+        if regime_info['regime'] in ('bear_defensive', 'stale'):
             blocked = True
             reasons.append(regime_info['label'])
-        elif regime_info['regime'] == 'weak_rebound':
+        elif regime_info['regime'] in ('weak_rebound', 'oscillation_trial'):
             reasons.append(regime_info['label'])
 
-    if vol_info and vol_info.get('enabled') and vol_info.get('vol_multiplier') is not None:
-        vm = float(vol_info['vol_multiplier'])
-        if vm < 1.0:
-            risk_mult = min(risk_mult, vm)
-            exp_cap = min(exp_cap, round(base_exp * vm, 2))
-            if vol_info.get('reason'):
-                reasons.append(vol_info['reason'])
+    if pulse_info and isinstance(pulse_info, dict) and pulse_info.get('score') is not None:
+        pscore = float(pulse_info['score'])
+        ptier = str(pulse_info.get('tier') or '')
+        if pscore < 30.0 or ptier == 'freeze':
+            blocked = True
+            risk_mult = 0.0
+            exp_cap = 0.0
+            reasons.append(f'大盘情绪冰点（{pscore:.0f}分），暂停新增')
+        elif pscore < 45.0 or ptier == 'cold':
+            risk_mult = min(risk_mult, 0.5)
+            exp_cap = min(exp_cap, 35.0)
+            reasons.append(f'大盘情绪低迷（{pscore:.0f}分），风险缩至50%/总仓上限35%')
+
+    if vol_info and vol_info.get('enabled'):
+        if vol_info.get('stale') and vol_info.get('reason'):
+            reasons.append(vol_info['reason'])
+        elif vol_info.get('vol_multiplier') is not None:
+            vm = float(vol_info['vol_multiplier'])
+            if vm < 1.0:
+                risk_mult = min(risk_mult, vm)
+                exp_cap = min(exp_cap, round(base_exp * vm, 2))
+                if vol_info.get('reason'):
+                    reasons.append(vol_info['reason'])
 
     if cppi_info and cppi_info.get('enabled'):
         cm = float(cppi_info['risk_multiplier'])
@@ -250,7 +287,7 @@ def combine_risk_scaling(settings, *, regime_info=None, dd_info=None, corr_info=
             missing += '，暂停新增'
         reasons.append(missing)
 
-    effective_risk = 0.0 if blocked else max(fee_floor + 1.0, round(base_risk * risk_mult, 2))
+    effective_risk = 0.0 if blocked else max(floor + 1.0, round(base_risk * risk_mult, 2))
     effective_risk = min(base_risk, effective_risk)
     return {
         'blocked': blocked,

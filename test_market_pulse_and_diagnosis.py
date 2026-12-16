@@ -235,6 +235,61 @@ vm.runInContext(`
         res = subprocess.run(['node', '-e', harness], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_intraday_volume_projection_and_missing_indices_degradation(self):
+        from market_pulse import _intraday_volume_fraction
+
+        morning = datetime(2026, 12, 14, 9, 46, tzinfo=CST)
+        frac = _intraday_volume_fraction(morning)
+        self.assertIsNotNone(frac)
+        self.assertTrue(0.18 <= frac <= 0.28, frac)
+        self.assertIsNone(_intraday_volume_fraction(datetime(2026, 12, 14, 15, 10, tzinfo=CST)))
+
+        # Intraday projection avoids falsely labeling early-session volume as 缩量
+        bars = _synthetic_bars(3600, 1.0, vol_last=150.0, vol_prev=150.0)
+        moat = evaluate_index_moat(
+            'sh000001', '000001', '上证指数', bars,
+            {'price': 3680.0, 'pct': 0.5, 'volume': 40.0},
+            today_str='2026-12-08', intraday_vol_scale=1.0 / frac,
+        )
+        self.assertTrue(moat['vol_projected'])
+        self.assertGreater(moat['vol_ratio'], 1.0)
+        self.assertEqual(moat['vol_label'], '放量')
+
+        # Missing index bars must NOT masquerade as 0/4 or clamp trend_cap to 30%
+        degraded = compute_sentiment_score(
+            {'up_pct': 70.0, 'limit_up': 45, 'limit_down': 5},
+            [{'symbol': 'sh000001', 'valid': False}],
+            3900.0, max_exposure_pct=80.0, projected_turnover_yi=17200.0,
+        )
+        by_key = {b['key']: b for b in degraded['breakdown']}
+        self.assertEqual(by_key['index_position']['detail'], '指数日线待核验')
+        self.assertEqual(degraded['trend_position_pct'], 60)
+        self.assertGreater(by_key['volume_energy']['score'], 8.0)
+        self.assertIn('预估 1.72万亿', by_key['volume_energy']['detail'])
+
+    def test_diagnosis_flat_rsi14_chase_penalty_and_partial_fundamentals(self):
+        days = pd.bdate_range(end='2026-12-07', periods=160)
+        closes = [15.0 + i * 0.03 for i in range(155)] + [20.5, 22.0, 23.5, 25.0, 26.8]
+        hist = pd.DataFrame({
+            'date': days, 'open': [c - 0.1 for c in closes], 'high': [c + 0.2 for c in closes],
+            'low': [c - 0.2 for c in closes], 'close': closes, 'volume': [50000] * 159 + [120000],
+        })
+        daily, weekly = build_ohlcv_series(hist)
+
+        # Flat top-level rsi14 from technical_engine.py must be recognized and rendered
+        diag = build_stock_diagnosis(
+            daily, weekly,
+            {'macd': {'status': '多头柱'}, 'rsi14': 58.2},
+            {'interpretation': {'action': '继续观察', 'phase': '上升笔'}},
+            {'available': True, 'has_financials': False, 'pe_ttm': 30.0},
+        )
+        ind_part = [p for p in diag['short_term']['parts'] if p['label'] == 'MACD与RSI动能'][0]
+        self.assertIn('RSI 58.2', ind_part['detail'])
+        self.assertEqual(ind_part['score'], 20.0)
+        # Valuation-only payload without financial statements falls back to weekly trend (no 0/50 Grade D poisoning)
+        self.assertIsNone(diag['medium_term']['fundamental_score'])
+        self.assertGreaterEqual(diag['medium_term']['score'], 80)
+
 
 if __name__ == '__main__':
     unittest.main()

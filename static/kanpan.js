@@ -8,7 +8,7 @@
     hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai',
   });
   const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
-  const strategyStatus = { ready: '已就绪', watch: '观察中', closed: '已休市', unavailable: '暂不可用' };
+  const strategyStatus = { ready: '已就绪', watch: '观察中', review: '休市复盘', closed: '已休市', unavailable: '暂不可用' };
   let strategyData;
   let selected = 'short';
   let request;
@@ -142,7 +142,18 @@
       head.append(name, values);
       card.append(head);
       if (row.reason) card.append(element('p', '', row.reason));
-      const caption = [row.sector, timeLabel(row.source_timestamp), row.ask_price ? '卖一 ' + number(row.ask_price, ' 元') : ''].filter(Boolean).join(' · ');
+      if (Array.isArray(row.details) && row.details.length) {
+        for (const detail of row.details.slice(0, 3)) {
+          card.append(element('p', 'muted', '· ' + detail));
+        }
+      }
+      const caption = [
+        row.sector,
+        timeLabel(row.source_timestamp),
+        row.review_only || row.price_kind === 'review' ? '休市复盘 · 不可下单' : (row.tradeable === false ? '仅观察' : ''),
+        row.tradeable === true && row.ask_price > 0 ? '卖一 ' + number(row.ask_price, ' 元') : '',
+        row.one_lot_cost > 0 ? '1手约 ¥' + Math.round(row.one_lot_cost) : '',
+      ].filter(Boolean).join(' · ');
       if (caption) card.append(element('p', 'muted', caption));
       candidates.append(card);
     }
@@ -171,18 +182,18 @@
     $('refresh').disabled = true;
     $('dashboard').setAttribute('aria-busy', 'true');
     announce('正在读取行情…');
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 25000);
     try {
       const result = await Promise.allSettled([
         load('market', controller.signal), load('recommendations', controller.signal),
       ]);
       if (request !== controller) return;
       const [market, recommendations] = result.map(item => item.status === 'fulfilled' ? item.value : null);
-      strategyData = recommendations;
+      if (recommendations) strategyData = recommendations;
       renderMarket(market, !market);
       renderStrategy();
       if (market && recommendations) announce('');
-      else announce(market || recommendations ? '部分数据暂不可用，请稍后刷新。' : '未能读取行情，请检查网络连接后刷新。');
+      else announce(market || recommendations ? '部分数据暂不可用，已保留上次有效快照，请稍后刷新。' : '未能读取行情，请检查网络连接后刷新。');
     } finally {
       clearTimeout(timer);
       if (request === controller) {

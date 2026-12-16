@@ -1,5 +1,6 @@
 {
   "navigationBarTitleText": "智能诊股",
+  "enablePullDownRefresh": true,
   "backgroundColorContent": "#0b0f17ff",
   "initialRenderingCache": "static"
 }

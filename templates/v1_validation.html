@@ -7,7 +7,7 @@
   <link rel="icon" href="/static/hengshi-logo.svg">
   <link rel="stylesheet" href="/static/v1_backtest.css">
   <link rel="stylesheet" href="/static/reminder_validation.css">
-  <script src="/static/v1_validation.js?v=account-fees" defer></script>
+  <script src="/static/v1_validation.js?v=rolling-stability" defer></script>
   <script src="/static/reminder_validation.js?v=account-fees" defer></script>
   <script src="/static/history_collection.js" defer></script>
   {% include '_live_reminder_assets.html' %}
@@ -91,7 +91,7 @@
     </div>
     <section class="panel" aria-labelledby="results-title">
       <div class="section-head">
-        <div><h2 id="results-title">分段结果</h2><p id="initial-cash"></p></div>
+        <div><h2 id="results-title">分段结果</h2><p id="initial-cash"></p><p id="rule-freeze"></p><p id="holdout-sample"></p></div>
         <a href="/backtest/validation/download">下载对照 JSON</a>
       </div>
       <div class="table-wrap" tabindex="0" aria-label="回测分段结果">
@@ -105,8 +105,8 @@
     <section class="panel" aria-labelledby="analytics-title">
       <div class="section-head">
         <div>
-          <h2 id="analytics-title">深度风险归因、水下回撤与滚动样本外（QuantStats / WFO）</h2>
-          <p>展示净值与水下回撤双图、索提诺/VaR/CVaR/尾部比、月度收益热力图及滚动窗口稳定性，防止过拟合。</p>
+          <h2 id="analytics-title">风险归因、回撤与滚动窗口稳定性</h2>
+          <p>滚动窗口取自选定区间的同一条净值曲线，相邻窗口可能重叠。</p>
         </div>
         <div class="toolbar">
           <select id="analytics-period" aria-label="选择归因区间"></select>
@@ -141,9 +141,9 @@
           </div>
         </div>
         <div>
-          <h3 class="subhead">滚动样本外窗口稳定性（Walk-Forward）</h3>
+          <h3 class="subhead">滚动窗口稳定性</h3>
           <p id="analytics-wf-summary" class="subtle"></p>
-          <div class="table-wrap" tabindex="0" aria-label="滚动样本外窗口">
+          <div class="table-wrap" tabindex="0" aria-label="滚动窗口">
             <table>
               <thead><tr><th>滚动区间</th><th>窗口收益</th><th>最大回撤</th><th>局部夏普</th></tr></thead>
               <tbody id="analytics-wf-rows"></tbody>
